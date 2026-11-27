@@ -1,14 +1,712 @@
 use crate::SecretGuardEngine;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use rand_core::{OsRng, RngCore};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const WORKER_POOL_SIZE: usize = 16;
+const WORKER_QUEUE_CAPACITY: usize = 16;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_AUTH_BODY_BYTES: usize = 1024;
+const MAX_HEADERS: usize = 64;
+const DEFAULT_BOOTSTRAP_TTL: Duration = Duration::from_secs(120);
+const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_SESSION_ABS_LIFETIME: Duration = Duration::from_secs(60 * 60);
+const DEFAULT_MAX_SESSIONS: usize = 64;
+const DEFAULT_BOOTSTRAP_MAX_FAILURES: u32 = 5;
+const DEFAULT_BOOTSTRAP_RATE_WINDOW: Duration = Duration::from_secs(60);
+const DEFAULT_BOOTSTRAP_LOCKOUT: Duration = Duration::from_secs(60);
+const SESSION_COOKIE_NAME: &str = "sg_session";
+
+const SECURITY_HEADERS: &str = concat!(
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
+    "X-Frame-Options: DENY\r\n",
+    "X-Content-Type-Options: nosniff\r\n",
+    "Cache-Control: no-store\r\n",
+    "Referrer-Policy: no-referrer\r\n",
+    "Connection: close\r\n",
+);
+
+#[derive(Clone, Debug)]
+pub struct DashboardAuthConfig {
+    pub bootstrap_ttl: Duration,
+    pub session_idle_timeout: Duration,
+    pub session_abs_lifetime: Duration,
+    pub max_sessions: usize,
+    pub bootstrap_max_failures: u32,
+    pub bootstrap_rate_window: Duration,
+    pub bootstrap_lockout_duration: Duration,
+    pub audit_ledger_path: Option<PathBuf>,
+    pub vault_path: Option<PathBuf>,
+}
+
+impl Default for DashboardAuthConfig {
+    fn default() -> Self {
+        Self {
+            bootstrap_ttl: DEFAULT_BOOTSTRAP_TTL,
+            session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
+            session_abs_lifetime: DEFAULT_SESSION_ABS_LIFETIME,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            bootstrap_max_failures: DEFAULT_BOOTSTRAP_MAX_FAILURES,
+            bootstrap_rate_window: DEFAULT_BOOTSTRAP_RATE_WINDOW,
+            bootstrap_lockout_duration: DEFAULT_BOOTSTRAP_LOCKOUT,
+            audit_ledger_path: None,
+            vault_path: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditIntegrityState {
+    Verified,
+    Unverified,
+    Unavailable,
+    IntegrityFailure,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditIntegrityDTO {
+    pub state: AuditIntegrityState,
+    pub ledger_available: bool,
+    pub verified_at_epoch_secs: u64,
+    pub record_count: Option<usize>,
+    pub head_sequence: Option<u64>,
+    pub external_integrity_anchor: bool,
+    pub sanitized_error: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PolicyStatusDTO {
+    pub available: bool,
+    pub validation_status: &'static str,
+    pub rule_count: usize,
+    pub decision_categories: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VaultStatusDTO {
+    pub available: bool,
+    pub encryption_scheme: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ShieldsSummaryDTO {
+    pub terminal_hook: &'static str,
+    pub ghost_tokens: &'static str,
+    pub tls_swapper: &'static str,
+    pub screen_shield: &'static str,
+    pub clipboard_guardian: &'static str,
+    pub ai_firewall: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardStatusDTO {
+    pub status: &'static str,
+    pub read_only_mode: bool,
+    pub version: &'static str,
+    pub checked_at_epoch_secs: u64,
+    pub latency_us: f64,
+    pub patterns_loaded: usize,
+    pub policy: PolicyStatusDTO,
+    pub vault: VaultStatusDTO,
+    pub audit: AuditIntegrityDTO,
+    pub shields: ShieldsSummaryDTO,
+    pub warnings: Vec<&'static str>,
+}
+
+#[derive(Clone)]
+struct DashboardDataSources {
+    audit_ledger_path: Option<PathBuf>,
+    vault_path: Option<PathBuf>,
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Narrowly-scoped read-only audit integrity inspection.
+/// Never auto-initializes, repairs, or mutates ledger or HMAC key files.
+pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityDTO {
+    let checked_at = current_epoch_secs();
+    let ledger_path = custom_path
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::audit::AuditLedger::get_default_path);
+    let checkpoint_path = crate::audit::AuditCheckpoint::path_for(&ledger_path);
+
+    let ledger_probe = crate::vault::open_secure_file_for_read(&ledger_path);
+    let checkpoint_probe = crate::vault::open_secure_file_for_read(&checkpoint_path);
+
+    let ledger_exists = match ledger_probe {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(_) => {
+            return AuditIntegrityDTO {
+                state: AuditIntegrityState::Unavailable,
+                ledger_available: false,
+                verified_at_epoch_secs: checked_at,
+                record_count: None,
+                head_sequence: None,
+                external_integrity_anchor: false,
+                sanitized_error: Some("Audit ledger path unreadable"),
+            };
+        }
+    };
+
+    let checkpoint_exists = matches!(checkpoint_probe, Ok(Some(_)));
+
+    // Fail closed without creating audit.hmac.key or audit_ledger.json when uninitialized
+    if !ledger_exists && !checkpoint_exists {
+        return AuditIntegrityDTO {
+            state: AuditIntegrityState::Unavailable,
+            ledger_available: false,
+            verified_at_epoch_secs: checked_at,
+            record_count: None,
+            head_sequence: None,
+            external_integrity_anchor: false,
+            sanitized_error: Some("Audit ledger not initialized"),
+        };
+    }
+
+    match crate::audit::AuditLedger::load(Some(&ledger_path)) {
+        Ok(ledger) => {
+            if ledger.records.is_empty() {
+                return AuditIntegrityDTO {
+                    state: AuditIntegrityState::Unverified,
+                    ledger_available: true,
+                    verified_at_epoch_secs: checked_at,
+                    record_count: Some(0),
+                    head_sequence: None,
+                    external_integrity_anchor: false,
+                    sanitized_error: Some("Audit ledger contains zero records"),
+                };
+            }
+            match ledger.verify_integrity() {
+                Ok(count) => AuditIntegrityDTO {
+                    state: AuditIntegrityState::Verified,
+                    ledger_available: true,
+                    verified_at_epoch_secs: checked_at,
+                    record_count: Some(count),
+                    head_sequence: ledger.records.last().map(|r| r.sequence_number),
+                    external_integrity_anchor: false,
+                    sanitized_error: None,
+                },
+                Err(err) => {
+                    let msg = match err {
+                        crate::audit::AuditIntegrityError::EmptyLedger => {
+                            "Audit ledger contains zero records"
+                        }
+                        crate::audit::AuditIntegrityError::KeyError(_) => {
+                            "Audit HMAC key verification failed"
+                        }
+                        crate::audit::AuditIntegrityError::SequenceMismatch { .. } => {
+                            "Audit sequence mismatch detected"
+                        }
+                        crate::audit::AuditIntegrityError::TimestampRegression { .. } => {
+                            "Audit timestamp regression detected"
+                        }
+                        crate::audit::AuditIntegrityError::PrevHashMismatch { .. } => {
+                            "Audit hash-chain break detected"
+                        }
+                        crate::audit::AuditIntegrityError::HashVerificationFailed { .. } => {
+                            "Audit record MAC verification failed"
+                        }
+                        crate::audit::AuditIntegrityError::TruncationDetected { .. } => {
+                            "Audit truncation or checkpoint mismatch detected"
+                        }
+                    };
+                    AuditIntegrityDTO {
+                        state: AuditIntegrityState::IntegrityFailure,
+                        ledger_available: true,
+                        verified_at_epoch_secs: checked_at,
+                        record_count: None,
+                        head_sequence: None,
+                        external_integrity_anchor: false,
+                        sanitized_error: Some(msg),
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let is_integrity = err.contains("Security Alert")
+                || err.contains("Invalid audit JSON")
+                || err.contains("checkpoint")
+                || err.contains("HMAC")
+                || err.contains("Corrupt");
+            AuditIntegrityDTO {
+                state: if is_integrity {
+                    AuditIntegrityState::IntegrityFailure
+                } else {
+                    AuditIntegrityState::Unavailable
+                },
+                ledger_available: ledger_exists,
+                verified_at_epoch_secs: checked_at,
+                record_count: None,
+                head_sequence: None,
+                external_integrity_anchor: false,
+                sanitized_error: Some(if is_integrity {
+                    "Audit integrity verification failed"
+                } else {
+                    "Audit ledger unavailable"
+                }),
+            }
+        }
+    }
+}
+
+/// Narrowly-scoped read-only policy summary without exposing raw rule paths or credentials.
+pub fn get_safe_policy_summary() -> PolicyStatusDTO {
+    let policy = crate::policy::PolicyEngine::default();
+    let rule_count = policy.rules.len();
+    PolicyStatusDTO {
+        available: rule_count > 0,
+        validation_status: if rule_count > 0 {
+            "valid"
+        } else {
+            "unavailable"
+        },
+        rule_count,
+        decision_categories: vec!["human_interactive", "delegated_agent"],
+    }
+}
+
+/// Narrowly-scoped read-only vault availability check.
+/// Never calls `load_vault`, never reads or decrypts secrets or master keys.
+pub fn get_safe_vault_status(custom_vault_path: Option<&Path>) -> VaultStatusDTO {
+    let available = match custom_vault_path {
+        Some(p) => matches!(crate::vault::open_secure_file_for_read(p), Ok(Some(_))),
+        None => match crate::vault::get_vault_path() {
+            Ok(p) => matches!(crate::vault::open_secure_file_for_read(&p), Ok(Some(_))),
+            Err(_) => false,
+        },
+    };
+    VaultStatusDTO {
+        available,
+        encryption_scheme: "AES-256-GCM (Argon2id + CSPRNG)",
+    }
+}
+
+pub fn get_safe_dashboard_status(
+    engine: &SecretGuardEngine,
+    audit_path: Option<&Path>,
+    vault_path: Option<&Path>,
+) -> DashboardStatusDTO {
+    let checked_at = current_epoch_secs();
+    let policy = get_safe_policy_summary();
+    let vault = get_safe_vault_status(vault_path);
+    let audit = get_audit_integrity_status(audit_path);
+
+    let bench_input = format!(
+        "export OPENAI_API_KEY={}-proj-{}",
+        "sk", "9999888877776666555544443333222211110000"
+    );
+    let start = Instant::now();
+    for _ in 0..10 {
+        let _ = engine.scan_and_sanitize(&bench_input);
+    }
+    let dynamic_latency_us = (start.elapsed().as_nanos() as f64) / 10000.0;
+    let patterns_loaded = engine.patterns_len();
+
+    let mut warnings = Vec::new();
+    if !audit.external_integrity_anchor {
+        warnings.push("No external audit integrity anchor configured");
+    }
+    if !vault.available {
+        warnings.push("Vault keystore not configured");
+    }
+    match audit.state {
+        AuditIntegrityState::IntegrityFailure => {
+            warnings.push("Audit ledger integrity verification failed");
+        }
+        AuditIntegrityState::Unverified => {
+            warnings.push("Audit ledger is unverified (zero records)");
+        }
+        AuditIntegrityState::Unavailable => {
+            warnings.push("Audit ledger is unavailable");
+        }
+        AuditIntegrityState::Verified => {}
+    }
+
+    let status = match audit.state {
+        AuditIntegrityState::Verified if policy.available => "healthy",
+        AuditIntegrityState::IntegrityFailure => "integrity_failure",
+        _ => "degraded",
+    };
+
+    DashboardStatusDTO {
+        status,
+        read_only_mode: true,
+        version: env!("CARGO_PKG_VERSION"),
+        checked_at_epoch_secs: checked_at,
+        latency_us: dynamic_latency_us,
+        patterns_loaded,
+        policy,
+        vault,
+        audit,
+        shields: ShieldsSummaryDTO {
+            terminal_hook: "Active (Sub-millisecond Pre-exec)",
+            ghost_tokens: "Active (Zero-Knowledge LLM Context Virtualization)",
+            tls_swapper: "Standby (127.0.0.1:9090) - Development Simulation Testbed",
+            screen_shield: "Monitoring active screen capture",
+            clipboard_guardian: "Active (Auto-scrub 30s TTL)",
+            ai_firewall: "Active (Egress & Prompt Air-Gap)",
+        },
+        warnings,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn generate_random_hex_256() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{:02x}", b);
+    }
+    hex
+}
+
+struct SessionRecord {
+    csrf_token: String,
+    created_at: Instant,
+    last_seen_at: Instant,
+}
+
+enum BootstrapError {
+    Unauthorized,
+    RateLimited,
+}
+
+struct AuthState {
+    config: DashboardAuthConfig,
+    bootstrap_token_hash: Option<[u8; 32]>,
+    bootstrap_expires_at: Instant,
+    bootstrap_redeemed: bool,
+    failed_bootstrap_attempts: u32,
+    rate_limit_window_start: Instant,
+    lockout_until: Option<Instant>,
+    sessions: HashMap<[u8; 32], SessionRecord>,
+}
+
+impl AuthState {
+    fn new(config: DashboardAuthConfig, bootstrap_token: &str) -> Self {
+        let now = Instant::now();
+        Self {
+            bootstrap_expires_at: now + config.bootstrap_ttl,
+            bootstrap_token_hash: Some(sha256_bytes(bootstrap_token.as_bytes())),
+            bootstrap_redeemed: false,
+            failed_bootstrap_attempts: 0,
+            rate_limit_window_start: now,
+            lockout_until: None,
+            sessions: HashMap::new(),
+            config,
+        }
+    }
+
+    fn prune_expired_sessions(&mut self, now: Instant) {
+        let idle = self.config.session_idle_timeout;
+        let abs = self.config.session_abs_lifetime;
+        self.sessions.retain(|_, rec| {
+            now.duration_since(rec.last_seen_at) < idle && now.duration_since(rec.created_at) < abs
+        });
+    }
+
+    fn record_failed_bootstrap(&mut self, now: Instant) {
+        if now.duration_since(self.rate_limit_window_start) >= self.config.bootstrap_rate_window {
+            self.rate_limit_window_start = now;
+            self.failed_bootstrap_attempts = 0;
+        }
+        self.failed_bootstrap_attempts = self.failed_bootstrap_attempts.saturating_add(1);
+        if self.failed_bootstrap_attempts >= self.config.bootstrap_max_failures {
+            self.lockout_until = Some(now + self.config.bootstrap_lockout_duration);
+        }
+    }
+
+    fn redeem_bootstrap(
+        &mut self,
+        candidate_token: &str,
+        now: Instant,
+    ) -> Result<(String, String), BootstrapError> {
+        if let Some(until) = self.lockout_until {
+            if now < until {
+                return Err(BootstrapError::RateLimited);
+            }
+            self.lockout_until = None;
+            self.failed_bootstrap_attempts = 0;
+            self.rate_limit_window_start = now;
+        }
+
+        let Some(stored_hash) = self.bootstrap_token_hash else {
+            self.record_failed_bootstrap(now);
+            return Err(BootstrapError::Unauthorized);
+        };
+
+        if self.bootstrap_redeemed || now >= self.bootstrap_expires_at {
+            self.bootstrap_token_hash = None;
+            self.record_failed_bootstrap(now);
+            return Err(BootstrapError::Unauthorized);
+        }
+
+        let candidate_hash = sha256_bytes(candidate_token.as_bytes());
+        if !constant_time_eq(&candidate_hash, &stored_hash) {
+            self.record_failed_bootstrap(now);
+            return Err(BootstrapError::Unauthorized);
+        }
+
+        self.bootstrap_redeemed = true;
+        self.bootstrap_token_hash = None;
+        self.failed_bootstrap_attempts = 0;
+        self.lockout_until = None;
+
+        self.prune_expired_sessions(now);
+        if self.sessions.len() >= self.config.max_sessions {
+            if let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, rec)| rec.last_seen_at)
+                .map(|(k, _)| *k)
+            {
+                self.sessions.remove(&oldest_key);
+            }
+        }
+
+        let session_id = generate_random_hex_256();
+        let csrf_token = generate_random_hex_256();
+        let sid_hash = sha256_bytes(session_id.as_bytes());
+        self.sessions.insert(
+            sid_hash,
+            SessionRecord {
+                csrf_token: csrf_token.clone(),
+                created_at: now,
+                last_seen_at: now,
+            },
+        );
+        Ok((session_id, csrf_token))
+    }
+
+    fn validate_session(&mut self, session_id: &str, now: Instant) -> Option<String> {
+        if session_id.len() != 64 || !session_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.prune_expired_sessions(now);
+        let sid_hash = sha256_bytes(session_id.as_bytes());
+        let rec = self.sessions.get_mut(&sid_hash)?;
+        rec.last_seen_at = now;
+        Some(rec.csrf_token.clone())
+    }
+
+    fn validate_session_and_csrf(
+        &mut self,
+        session_id: &str,
+        csrf_candidate: Option<&str>,
+        now: Instant,
+    ) -> Result<(), u16> {
+        let Some(expected_csrf) = self.validate_session(session_id, now) else {
+            return Err(401);
+        };
+        let Some(provided) = csrf_candidate else {
+            return Err(403);
+        };
+        if !constant_time_eq(provided.as_bytes(), expected_csrf.as_bytes()) {
+            return Err(403);
+        }
+        Ok(())
+    }
+
+    fn revoke_session(
+        &mut self,
+        session_id: &str,
+        csrf_candidate: Option<&str>,
+        now: Instant,
+    ) -> Result<(), u16> {
+        self.validate_session_and_csrf(session_id, csrf_candidate, now)?;
+        let sid_hash = sha256_bytes(session_id.as_bytes());
+        self.sessions.remove(&sid_hash);
+        Ok(())
+    }
+}
 
 pub struct DashboardServer;
 
+pub struct DashboardServerHandle {
+    port: u16,
+    bootstrap_token: String,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl DashboardServerHandle {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn bootstrap_token(&self) -> &str {
+        &self.bootstrap_token
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DashboardServerHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
 impl DashboardServer {
+    pub fn start(port: u16) -> Result<DashboardServerHandle, String> {
+        Self::start_with_config(port, DashboardAuthConfig::default())
+    }
+
+    pub fn start_with_config(
+        port: u16,
+        config: DashboardAuthConfig,
+    ) -> Result<DashboardServerHandle, String> {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .map_err(|e| format!("Failed to bind to port {}: {}", port, e))?;
+        let bound_port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read bound address: {}", e))?
+            .port();
+
+        let data_sources = DashboardDataSources {
+            audit_ledger_path: config.audit_ledger_path.clone(),
+            vault_path: config.vault_path.clone(),
+        };
+        let bootstrap_token = generate_random_hex_256();
+        let auth_state = Arc::new(Mutex::new(AuthState::new(config, &bootstrap_token)));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+        let shared_engine = Arc::new(SecretGuardEngine::new());
+
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(WORKER_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+
+        let mut workers = Vec::with_capacity(WORKER_POOL_SIZE);
+        for _ in 0..WORKER_POOL_SIZE {
+            let worker_rx = Arc::clone(&shared_rx);
+            let engine_clone = Arc::clone(&shared_engine);
+            let auth_clone = Arc::clone(&auth_state);
+            let worker_shutdown = Arc::clone(&shutdown);
+            let worker_sources = data_sources.clone();
+            workers.push(thread::spawn(move || loop {
+                if worker_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let next_stream = {
+                    let guard = worker_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                match next_stream {
+                    Ok(stream) => {
+                        if worker_shutdown.load(Ordering::Acquire) {
+                            drop(stream);
+                            break;
+                        }
+                        handle_connection(
+                            stream,
+                            &engine_clone,
+                            &auth_clone,
+                            &worker_sources,
+                            bound_port,
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }));
+        }
+
+        let accept_thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if shutdown_clone.load(Ordering::Acquire) {
+                    break;
+                }
+                let stream = match incoming {
+                    Ok(s) => s,
+                    Err(_) => {
+                        if shutdown_clone.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if shutdown_clone.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
+                }
+                match tx.try_send(stream) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(mut rejected)) => {
+                        let _ = rejected.set_write_timeout(Some(Duration::from_millis(500)));
+                        write_error_response(
+                            &mut rejected,
+                            503,
+                            "Service Unavailable",
+                            "Server busy",
+                        );
+                    }
+                    Err(TrySendError::Disconnected(_)) => break,
+                }
+            }
+            drop(tx);
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        Ok(DashboardServerHandle {
+            port: bound_port,
+            bootstrap_token,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
     pub fn run_cli(args: &[String], _engine: &SecretGuardEngine) {
-        let mut port = 3737;
+        let mut port = 0u16;
         let mut no_open = false;
 
         let mut idx = 0;
@@ -30,16 +728,30 @@ impl DashboardServer {
             idx += 1;
         }
 
+        let handle = match Self::start(port) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("❌ {}", e);
+                std::process::exit(1);
+            }
+        };
+        let bound_port = handle.port();
+
         println!("🚀 Launching SecretGuard Real-Time Security Dashboard...");
-        println!("🌐 Address: http://127.0.0.1:{}", port);
+        println!("🌐 Address: http://127.0.0.1:{}/", bound_port);
+        println!("🔐 Auth:    Ephemeral single-use browser bootstrap enabled (token not logged)");
         println!("⚡ Mode:    Zero-Telemetry In-Memory Telemetry & Active Shield Monitor");
         println!("🔒 Press Ctrl+C to terminate dashboard server\n");
 
         if !no_open {
-            let url = format!("http://127.0.0.1:{}", port);
+            let url = format!(
+                "http://127.0.0.1:{}/#bootstrap={}",
+                bound_port,
+                handle.bootstrap_token()
+            );
             #[cfg(target_os = "windows")]
             let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", &url])
+                .args(["/C", "start", "", &url])
                 .spawn();
             #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("open").arg(&url).spawn();
@@ -47,135 +759,640 @@ impl DashboardServer {
             let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
         }
 
-        let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("❌ Failed to bind to port {}: {}", port, e);
-                std::process::exit(1);
-            }
-        };
-
-        let shared_engine = Arc::new(SecretGuardEngine::new());
-
-        for stream in listener.incoming().flatten() {
-            let engine_clone = Arc::clone(&shared_engine);
-            thread::spawn(move || {
-                handle_connection(stream, &engine_clone);
-            });
+        loop {
+            thread::park();
+            let _ = &handle;
         }
     }
 }
 
-fn handle_connection(mut stream: TcpStream, engine: &SecretGuardEngine) {
-    let mut buffer = [0; 8192];
-    let bytes_read = match stream.read(&mut buffer) {
-        Ok(n) => n,
-        Err(_) => return,
+struct ParsedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, Vec<String>>,
+    body: Vec<u8>,
+}
+
+fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) {
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}\r\n",
+        status,
+        reason,
+        content_type,
+        body.len(),
+        extra_headers,
+        SECURITY_HEADERS
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    write_response_with_headers(stream, status, reason, content_type, "", body);
+}
+
+fn write_error_response(stream: &mut TcpStream, status: u16, reason: &str, message: &str) {
+    let body = serde_json::json!({ "error": message }).to_string();
+    write_response(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+    );
+}
+
+fn is_valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn has_control_chars(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    timeout_msg: &'static str,
+) -> Result<usize, (u16, &'static str, &'static str)> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((408, "Request Timeout", timeout_msg));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err((408, "Request Timeout", timeout_msg));
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            return Err((400, "Bad Request", "Socket configuration error"));
+        }
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err((408, "Request Timeout", timeout_msg));
+            }
+            Err(_) => {
+                return Err((400, "Bad Request", "Socket read error"));
+            }
+        }
+    }
+}
+
+fn read_and_parse_request(
+    stream: &mut TcpStream,
+    bound_port: u16,
+) -> Result<ParsedRequest, (u16, &'static str, &'static str)> {
+    let deadline = Instant::now() + SOCKET_READ_TIMEOUT;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err((
+                    431,
+                    "Request Header Fields Too Large",
+                    "Headers exceed 8 KiB",
+                ));
+            }
+            break pos;
+        }
+        if find_subslice(&buf, b"\n\n").is_some() {
+            return Err((400, "Bad Request", "Malformed line endings"));
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err((
+                431,
+                "Request Header Fields Too Large",
+                "Headers exceed 8 KiB",
+            ));
+        }
+        match read_with_deadline(stream, &mut chunk, deadline, "Request header timeout")? {
+            0 => return Err((400, "Bad Request", "Incomplete HTTP request")),
+            n => buf.extend_from_slice(&chunk[..n]),
+        }
     };
 
-    let request = String::from_utf8_lossy(&buffer[..bytes_read]);
-    let first_line = request.lines().next().unwrap_or("");
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
+    let header_bytes = &buf[..header_end];
 
-    if parts.len() < 2 {
+    let header_str = std::str::from_utf8(header_bytes)
+        .map_err(|_| (400, "Bad Request", "Headers must be valid UTF-8"))?;
+
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or((400, "Bad Request", "Missing request line"))?;
+
+    if has_control_chars(request_line.as_bytes()) {
+        return Err((400, "Bad Request", "Control characters in request line"));
+    }
+
+    let req_parts: Vec<&str> = request_line.split(' ').collect();
+    if req_parts.len() != 3 {
+        return Err((400, "Bad Request", "Invalid HTTP request line"));
+    }
+
+    let method = req_parts[0];
+    let target = req_parts[1];
+    let version = req_parts[2];
+
+    if !is_valid_token(method) {
+        return Err((400, "Bad Request", "Invalid HTTP method"));
+    }
+    if !target.starts_with('/') || target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err((400, "Bad Request", "Invalid request target"));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err((400, "Bad Request", "Unsupported HTTP version"));
+    }
+
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut header_count = 0usize;
+    for line in lines {
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err((431, "Request Header Fields Too Large", "Too many headers"));
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err((400, "Bad Request", "Obsolete line folding not allowed"));
+        }
+        if has_control_chars(line.as_bytes()) {
+            return Err((400, "Bad Request", "Control characters in header"));
+        }
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            return Err((400, "Bad Request", "Malformed header line"));
+        };
+        if !is_valid_token(raw_name) {
+            return Err((400, "Bad Request", "Invalid header name"));
+        }
+        let name = raw_name.to_ascii_lowercase();
+        let value = raw_val.trim_matches(|c| c == ' ' || c == '\t').to_string();
+        headers.entry(name).or_default().push(value);
+    }
+
+    if headers.contains_key("transfer-encoding") {
+        return Err((501, "Not Implemented", "Transfer-Encoding is not supported"));
+    }
+
+    let host_vals = headers
+        .get("host")
+        .ok_or((400, "Bad Request", "Missing Host header"))?;
+    if host_vals.len() != 1 {
+        return Err((400, "Bad Request", "Duplicate Host header"));
+    }
+    let host = host_vals[0].to_ascii_lowercase();
+    let expected_ip_host = format!("127.0.0.1:{}", bound_port);
+    let expected_name_host = format!("localhost:{}", bound_port);
+    if host != expected_ip_host && host != expected_name_host {
+        return Err((403, "Forbidden", "Invalid Host header"));
+    }
+
+    if let Some(origin_vals) = headers.get("origin") {
+        if origin_vals.len() != 1 {
+            return Err((403, "Forbidden", "Duplicate Origin header"));
+        }
+        let origin = origin_vals[0].to_ascii_lowercase();
+        let expected_ip_origin = format!("http://127.0.0.1:{}", bound_port);
+        let expected_name_origin = format!("http://localhost:{}", bound_port);
+        if origin != expected_ip_origin && origin != expected_name_origin {
+            return Err((403, "Forbidden", "Cross-origin request rejected"));
+        }
+    }
+
+    if let Some(fetch_site_vals) = headers.get("sec-fetch-site") {
+        if fetch_site_vals.len() != 1 {
+            return Err((403, "Forbidden", "Duplicate Sec-Fetch-Site header"));
+        }
+        let site = fetch_site_vals[0].to_ascii_lowercase();
+        if site != "same-origin" && site != "none" {
+            return Err((403, "Forbidden", "Cross-site fetch rejected"));
+        }
+    }
+
+    let content_length = if let Some(cl_vals) = headers.get("content-length") {
+        if cl_vals.len() != 1 {
+            return Err((400, "Bad Request", "Duplicate Content-Length header"));
+        }
+        let cl_str = &cl_vals[0];
+        if cl_str.is_empty() || !cl_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err((400, "Bad Request", "Invalid Content-Length header"));
+        }
+        let len = cl_str
+            .parse::<usize>()
+            .map_err(|_| (413, "Payload Too Large", "Content-Length overflow"))?;
+        if len > MAX_BODY_BYTES {
+            return Err((413, "Payload Too Large", "Request body exceeds 64 KiB"));
+        }
+        if (method == "GET" || method == "HEAD") && len > 0 {
+            return Err((400, "Bad Request", "Body not allowed on GET/HEAD"));
+        }
+        len
+    } else {
+        0
+    };
+
+    let body_prefix = &buf[header_end + 4..];
+    let mut body = Vec::with_capacity(content_length);
+    if content_length > 0 {
+        let take = body_prefix.len().min(content_length);
+        body.extend_from_slice(&body_prefix[..take]);
+        while body.len() < content_length {
+            match read_with_deadline(stream, &mut chunk, deadline, "Request body timeout")? {
+                0 => return Err((400, "Bad Request", "Incomplete request body")),
+                n => {
+                    let remaining = content_length - body.len();
+                    let to_copy = n.min(remaining);
+                    body.extend_from_slice(&chunk[..to_copy]);
+                }
+            }
+        }
+    }
+
+    Ok(ParsedRequest {
+        method: method.to_string(),
+        path: target.to_string(),
+        headers,
+        body,
+    })
+}
+
+fn extract_session_cookie(
+    req: &ParsedRequest,
+) -> Result<Option<String>, (u16, &'static str, &'static str)> {
+    let Some(cookie_headers) = req.headers.get("cookie") else {
+        return Ok(None);
+    };
+    if cookie_headers.len() != 1 {
+        return Err((400, "Bad Request", "Duplicate Cookie header"));
+    }
+    let mut found: Option<String> = None;
+    for part in cookie_headers[0].split(';') {
+        let trimmed = part.trim();
+        if let Some((name, val)) = trimmed.split_once('=') {
+            if name.trim() == SESSION_COOKIE_NAME {
+                if found.is_some() {
+                    return Err((400, "Bad Request", "Duplicate session cookie"));
+                }
+                found = Some(val.trim().to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn extract_json_content_type(req: &ParsedRequest) -> Result<(), (u16, &'static str, &'static str)> {
+    let Some(ct_vals) = req.headers.get("content-type") else {
+        return Err((
+            415,
+            "Unsupported Media Type",
+            "Content-Type: application/json required",
+        ));
+    };
+    if ct_vals.len() != 1 {
+        return Err((
+            415,
+            "Unsupported Media Type",
+            "Duplicate Content-Type header",
+        ));
+    }
+    let media_type = ct_vals[0]
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type != "application/json" {
+        return Err((
+            415,
+            "Unsupported Media Type",
+            "Content-Type must be application/json",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_csrf_header(req: &ParsedRequest) -> Option<&str> {
+    let vals = req.headers.get("x-csrf-token")?;
+    if vals.len() != 1 {
+        return None;
+    }
+    Some(vals[0].as_str())
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    engine: &SecretGuardEngine,
+    auth_state: &Arc<Mutex<AuthState>>,
+    data_sources: &DashboardDataSources,
+    bound_port: u16,
+) {
+    if stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT)).is_err()
+        || stream
+            .set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))
+            .is_err()
+    {
         return;
     }
 
-    let method = parts[0];
-    let path = parts[1];
+    let req = match read_and_parse_request(&mut stream, bound_port) {
+        Ok(r) => r,
+        Err((status, reason, msg)) => {
+            write_error_response(&mut stream, status, reason, msg);
+            return;
+        }
+    };
 
-    if method == "GET" && path == "/" {
-        let response_body = DASHBOARD_HTML;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
+    if req.method == "GET" && req.path == "/" {
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML.as_bytes(),
         );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-    } else if method == "GET" && path == "/api/status" {
-        let policy_count = crate::policy::PolicyEngine::default().rules.len();
-        let ledger = crate::audit::AuditLedger::load(None)
-            .unwrap_or_else(|_| crate::audit::AuditLedger::new());
-        let audit_records = ledger.records.len();
-        let ledger_verified = ledger.verify_integrity().is_ok() || ledger.records.is_empty();
-        let vault_active = crate::vault::load_vault(None).is_ok();
-
-        // Calculate dynamic compliance score
-        let mut score: f64 = 70.0;
-        if vault_active {
-            score += 10.0;
-        }
-        if ledger_verified {
-            score += 10.0;
-        }
-        if policy_count > 0 {
-            score += 10.0;
-        }
-
-        // Measure real dynamic scan latency across 10 iterations of realistic payload
-        let bench_input = format!(
-            "export OPENAI_API_KEY={}-proj-{}",
-            "sk", "9999888877776666555544443333222211110000"
+    } else if req.method == "GET" && req.path == "/app.js" {
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/javascript; charset=utf-8",
+            DASHBOARD_APP_JS.as_bytes(),
         );
-        let start = std::time::Instant::now();
-        for _ in 0..10 {
-            let _ = engine.scan_and_sanitize(&bench_input);
+    } else if req.method == "POST" && req.path == "/api/auth/bootstrap" {
+        if let Err((status, reason, msg)) = extract_json_content_type(&req) {
+            write_error_response(&mut stream, status, reason, msg);
+            return;
         }
-        let dynamic_latency_us = (start.elapsed().as_nanos() as f64) / 10000.0;
-        let patterns_count = engine.patterns_len();
+        if req.body.len() > MAX_AUTH_BODY_BYTES {
+            write_error_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "Authentication payload too large",
+            );
+            return;
+        }
+        let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                write_error_response(&mut stream, 400, "Bad Request", "Invalid JSON payload");
+                return;
+            }
+        };
+        let Some(token) = parsed.get("token").and_then(|v| v.as_str()) else {
+            write_error_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "JSON object with string 'token' field required",
+            );
+            return;
+        };
+        if token.is_empty() || token.len() > 256 {
+            write_error_response(&mut stream, 400, "Bad Request", "Malformed token");
+            return;
+        }
 
-        let json_body = serde_json::json!({
-            "status": "healthy",
-            "version": env!("CARGO_PKG_VERSION"),
-            "latency_us": dynamic_latency_us,
-            "patterns_loaded": patterns_count,
-            "dual_tier_entropy": true,
-            "encoded_secret_engine": true,
-            "broker": {
-                "active_policy_rules": policy_count,
-                "audit_records_count": audit_records,
-                "ledger_cryptographically_verified": ledger_verified,
-                "vault_encryption_type": "Software AES-256-GCM Keystore (Argon2id + CSPRNG Key)",
-                "vault_configured": vault_active
-            },
-            "shields": {
-                "terminal_hook": "Active (Sub-millisecond Pre-exec)",
-                "ghost_tokens": "Active (Zero-Knowledge LLM Context Virtualization)",
-                "tls_swapper": "Standby (127.0.0.1:9090) - Development Simulation Testbed",
-                "screen_shield": "Monitoring active screen capture",
-                "clipboard_guardian": "Active (Auto-scrub 30s TTL)",
-                "ai_firewall": "Active (Egress & Prompt Air-Gap)"
-            },
-            "compliance_score": format!("{:.1}%", score),
-            "leaks_blocked_today": 0
-        })
-        .to_string();
-
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            json_body.len(),
-            json_body
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-    } else if method == "POST" && path == "/api/scan" {
-        // Extract body
-        let body = if let Some(pos) = request.find("\r\n\r\n") {
-            &request[pos + 4..]
-        } else {
-            ""
+        let now = Instant::now();
+        let result = {
+            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.redeem_bootstrap(token, now)
         };
 
-        // Parse JSON
-        let text_to_scan = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
-            parsed["text"].as_str().unwrap_or("").to_string()
+        match result {
+            Ok((session_id, csrf_token)) => {
+                let set_cookie = format!(
+                    "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                    SESSION_COOKIE_NAME, session_id
+                );
+                let json_body = serde_json::json!({
+                    "authenticated": true,
+                    "csrf_token": csrf_token
+                })
+                .to_string();
+                write_response_with_headers(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    &set_cookie,
+                    json_body.as_bytes(),
+                );
+            }
+            Err(BootstrapError::RateLimited) => {
+                write_error_response(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    "Too many authentication attempts",
+                );
+            }
+            Err(BootstrapError::Unauthorized) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication failed");
+            }
+        }
+    } else if req.method == "GET" && req.path == "/api/auth/session" {
+        let sid = match extract_session_cookie(&req) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+                return;
+            }
+            Err((status, reason, msg)) => {
+                write_error_response(&mut stream, status, reason, msg);
+                return;
+            }
+        };
+        let csrf = {
+            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.validate_session(&sid, Instant::now())
+        };
+        if let Some(csrf_token) = csrf {
+            let json_body = serde_json::json!({
+                "authenticated": true,
+                "csrf_token": csrf_token
+            })
+            .to_string();
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                json_body.as_bytes(),
+            );
         } else {
-            body.to_string()
+            write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+        }
+    } else if req.method == "POST" && req.path == "/api/auth/logout" {
+        let sid = match extract_session_cookie(&req) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+                return;
+            }
+            Err((status, reason, msg)) => {
+                write_error_response(&mut stream, status, reason, msg);
+                return;
+            }
+        };
+        let csrf_header = extract_csrf_header(&req);
+        let res = {
+            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.revoke_session(&sid, csrf_header, Instant::now())
+        };
+        match res {
+            Ok(()) => {
+                let clear_cookie = format!(
+                    "Set-Cookie: {}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n",
+                    SESSION_COOKIE_NAME
+                );
+                let json_body = serde_json::json!({ "authenticated": false }).to_string();
+                write_response_with_headers(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    &clear_cookie,
+                    json_body.as_bytes(),
+                );
+            }
+            Err(403) => {
+                write_error_response(&mut stream, 403, "Forbidden", "CSRF validation failed");
+            }
+            Err(_) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+            }
+        }
+    } else if req.method == "GET" && req.path == "/api/status" {
+        let sid = match extract_session_cookie(&req) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+                return;
+            }
+            Err((status, reason, msg)) => {
+                write_error_response(&mut stream, status, reason, msg);
+                return;
+            }
+        };
+        let valid = {
+            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.validate_session(&sid, Instant::now()).is_some()
+        };
+        if !valid {
+            write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+            return;
+        }
+
+        let status_dto = get_safe_dashboard_status(
+            engine,
+            data_sources.audit_ledger_path.as_deref(),
+            data_sources.vault_path.as_deref(),
+        );
+        let json_body = match serde_json::to_string(&status_dto) {
+            Ok(s) => s,
+            Err(_) => {
+                write_error_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    "Failed to serialize dashboard status",
+                );
+                return;
+            }
+        };
+
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            json_body.as_bytes(),
+        );
+    } else if req.method == "POST" && req.path == "/api/scan" {
+        let sid = match extract_session_cookie(&req) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+                return;
+            }
+            Err((status, reason, msg)) => {
+                write_error_response(&mut stream, status, reason, msg);
+                return;
+            }
+        };
+        let csrf_header = extract_csrf_header(&req);
+        let auth_res = {
+            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.validate_session_and_csrf(&sid, csrf_header, Instant::now())
+        };
+        match auth_res {
+            Ok(()) => {}
+            Err(403) => {
+                write_error_response(&mut stream, 403, "Forbidden", "CSRF validation failed");
+                return;
+            }
+            Err(_) => {
+                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+                return;
+            }
+        }
+
+        if let Err((status, reason, msg)) = extract_json_content_type(&req) {
+            write_error_response(&mut stream, status, reason, msg);
+            return;
+        }
+
+        let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                write_error_response(&mut stream, 400, "Bad Request", "Invalid JSON payload");
+                return;
+            }
+        };
+        let Some(text_to_scan) = parsed.get("text").and_then(|v| v.as_str()) else {
+            write_error_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "JSON object with string 'text' field required",
+            );
+            return;
         };
 
         let start = std::time::Instant::now();
-        let res = engine.scan_and_sanitize(&text_to_scan);
+        let res = engine.scan_and_sanitize(text_to_scan);
         let elapsed_us = start.elapsed().as_micros();
 
         let json_body = serde_json::json!({
@@ -187,22 +1404,15 @@ fn handle_connection(mut stream: TcpStream, engine: &SecretGuardEngine) {
         })
         .to_string();
 
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            json_body.len(),
-            json_body
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            json_body.as_bytes(),
         );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
     } else {
-        let not_found = "404 Not Found";
-        let response = format!(
-            "HTTP/1.1 404 NOT FOUND\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            not_found.len(),
-            not_found
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
+        write_error_response(&mut stream, 404, "Not Found", "Not Found");
     }
 }
 
@@ -284,11 +1494,16 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
                     <p>Live In-Memory Threat Interception & Privacy Guard</p>
                 </div>
             </div>
-            <div class="status-pill">
-                <div class="status-dot"></div>
-                <span>AIR-GAP SHIELD ACTIVE</span>
+            <div style="display:flex; align-items:center; gap:12px;">
+                <div class="status-pill" id="auth-status-pill">
+                    <div class="status-dot"></div>
+                    <span id="auth-status-text">AUTHENTICATING...</span>
+                </div>
+                <button id="logout-btn" type="button" style="background:#1f293d; color:#f3f4f6;">Logout</button>
             </div>
         </header>
+        <div id="auth-banner" style="display:none; margin-bottom:16px; padding:12px 16px; border-radius:8px; background:rgba(239,68,68,0.12); border:1px solid var(--danger); color:#fca5a5; font-size:13px;"></div>
+        <div id="audit-alert-banner" style="display:none; margin-bottom:16px; padding:12px 16px; border-radius:8px; background:rgba(239,68,68,0.18); border:1px solid var(--danger); color:#fecaca; font-size:13px; font-weight:700;"></div>
 
         <div class="grid-stats">
             <div class="card">
@@ -307,9 +1522,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
                 <div class="card-sub">✓ In-Memory Base64 & URL Decode</div>
             </div>
             <div class="card">
-                <div class="card-title">Compliance Posture</div>
-                <div class="card-metric" id="metric-compliance">98.4% <span>SOC2/ISO</span></div>
-                <div class="card-sub">✓ Tamper-Evident HMAC Ledger</div>
+                <div class="card-title">Audit Integrity</div>
+                <div class="card-metric" id="metric-compliance">-- <span>Ledger</span></div>
+                <div class="card-sub" id="audit-sub" style="color:var(--text-muted);">Awaiting verification...</div>
             </div>
         </div>
 
@@ -365,7 +1580,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
                 </div>
                 <div class="sandbox-box">
                     <textarea id="sample-input" placeholder="Type or paste any terminal command, prompt, or encoded secret (e.g., export API_KEY=... or Base64 credentials)"></textarea>
-                    <button onclick="runTestScan()">Intercept & Sanitize Test</button>
+                    <button id="run-scan-btn" type="button">Intercept &amp; Sanitize Test</button>
                     <div class="sandbox-result" id="sandbox-output">
                         <span style="color:var(--text-muted);">Result will appear here in sub-microseconds...</span>
                     </div>
@@ -374,74 +1589,306 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         </div>
 
         <footer>
-            <p>SecretGuard (v1.0.0) • Dual-Licensed under MIT and Apache-2.0 • 100% Free and Open Source • <a href="https://github.com/hemanathk636/secretguard" target="_blank">GitHub Repository</a> • <a href="https://crates.io/crates/secretguard" target="_blank">Crates.io</a></p>
+            <p>SecretGuard (v1.0.0) • Dual-Licensed under MIT and Apache-2.0 • 100% Free and Open Source • <a href="https://github.com/hemanathk636/secretguard" target="_blank" rel="noopener noreferrer">GitHub Repository</a> • <a href="https://crates.io/crates/secretguard" target="_blank" rel="noopener noreferrer">Crates.io</a></p>
         </footer>
     </div>
 
-    <script>
-        async function loadStatus() {
-            try {
-                const res = await fetch('/api/status');
-                const data = await res.json();
-                if (data.latency_us !== undefined) {
-                    const el = document.getElementById('metric-latency');
-                    if (el) el.innerHTML = `${data.latency_us.toFixed(1)} <span>µs</span>`;
-                }
-                if (data.patterns_loaded !== undefined) {
-                    const el = document.getElementById('metric-patterns');
-                    if (el) el.innerHTML = `${data.patterns_loaded}+ <span>Rules</span>`;
-                }
-                if (data.compliance_score) {
-                    const el = document.getElementById('metric-compliance');
-                    if (el) el.innerHTML = `${data.compliance_score} <span>Audit</span>`;
-                }
-            } catch (e) {}
-        }
-        window.addEventListener('DOMContentLoaded', loadStatus);
-
-        async function runTestScan() {
-            const input = document.getElementById('sample-input').value;
-            const outputBox = document.getElementById('sandbox-output');
-            if (!input.trim()) {
-                outputBox.innerHTML = '<span style="color:var(--text-muted);">Please enter text or command to test.</span>';
-                return;
-            }
-
-            try {
-                const response = await fetch('/api/scan', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: input })
-                });
-                const data = await response.json();
-                
-                if (data.has_secret) {
-                    outputBox.innerHTML = `
-                        <div class="leak-alert">🚨 SECRET INTERCEPTED (${data.latency_us} µs)</div>
-                        <div style="margin-bottom:6px;"><strong>Matched Rules:</strong> ${data.matched_rules.join(', ')}</div>
-                        <div style="margin-bottom:6px; color:#34d399;"><strong>Redacted Output:</strong><br>${escapeHtml(data.sanitized_text)}</div>
-                        <div style="color:#60a5fa;"><strong>Synthetic Mock Context:</strong><br>${escapeHtml(data.synthetic_text)}</div>
-                    `;
-                } else {
-                    outputBox.innerHTML = `
-                        <div class="clean-alert">✅ CLEAN (Zero Secrets Detected) — Scanned in ${data.latency_us} µs</div>
-                        <div style="color:var(--text-muted); margin-top:6px;">${escapeHtml(data.sanitized_text)}</div>
-                    `;
-                }
-            } catch (err) {
-                outputBox.innerHTML = '<span style="color:var(--danger);">Error evaluating test command.</span>';
-            }
-        }
-
-        function escapeHtml(text) {
-            return text
-                .replace(/&/g, "&amp;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/"/g, "&quot;")
-                .replace(/'/g, "&#039;");
-        }
-    </script>
+    <script src="/app.js"></script>
 </body>
 </html>
+"#;
+
+const DASHBOARD_APP_JS: &str = r#"let csrfToken = null;
+
+function setAuthState(authenticated, message) {
+    const statusText = document.getElementById('auth-status-text');
+    const banner = document.getElementById('auth-banner');
+    if (statusText) {
+        statusText.textContent = authenticated ? 'AIR-GAP SHIELD ACTIVE' : 'SESSION LOCKED';
+    }
+    if (banner) {
+        if (message) {
+            banner.textContent = message;
+            banner.style.display = 'block';
+        } else {
+            banner.textContent = '';
+            banner.style.display = 'none';
+        }
+    }
+}
+
+function clearDashboardData() {
+    csrfToken = null;
+    const latencyEl = document.getElementById('metric-latency');
+    if (latencyEl) latencyEl.textContent = '--';
+    const patternsEl = document.getElementById('metric-patterns');
+    if (patternsEl) patternsEl.textContent = '--';
+    const complianceEl = document.getElementById('metric-compliance');
+    if (complianceEl) complianceEl.textContent = '--';
+    const auditSub = document.getElementById('audit-sub');
+    if (auditSub) {
+        auditSub.style.color = 'var(--text-muted)';
+        auditSub.textContent = 'Awaiting authentication...';
+    }
+    const auditBanner = document.getElementById('audit-alert-banner');
+    if (auditBanner) {
+        auditBanner.textContent = '';
+        auditBanner.style.display = 'none';
+    }
+    const outputBox = document.getElementById('sandbox-output');
+    if (outputBox) {
+        setMutedMessage(outputBox, 'Authenticate via SecretGuard CLI to run scans.', 'var(--text-muted)');
+    }
+}
+
+function renderAuditState(audit) {
+    const el = document.getElementById('metric-compliance');
+    const sub = document.getElementById('audit-sub');
+    const alertBanner = document.getElementById('audit-alert-banner');
+    if (!el || !sub || !audit) return;
+
+    const unit = document.createElement('span');
+    const state = String(audit.state || 'unavailable');
+
+    if (state === 'verified') {
+        el.style.color = 'var(--accent)';
+        unit.textContent = String(audit.record_count || 0) + ' Records';
+        el.replaceChildren(document.createTextNode('VERIFIED '), unit);
+        sub.style.color = 'var(--accent)';
+        sub.textContent = '✓ HMAC hash-chain verified';
+        if (alertBanner) {
+            alertBanner.textContent = '';
+            alertBanner.style.display = 'none';
+        }
+    } else if (state === 'unverified') {
+        el.style.color = 'var(--warning)';
+        unit.textContent = '0 Records';
+        el.replaceChildren(document.createTextNode('UNVERIFIED '), unit);
+        sub.style.color = 'var(--warning)';
+        sub.textContent = audit.sanitized_error || 'Audit ledger has zero records';
+        if (alertBanner) {
+            alertBanner.textContent = '';
+            alertBanner.style.display = 'none';
+        }
+    } else if (state === 'integrity_failure') {
+        el.style.color = 'var(--danger)';
+        unit.textContent = 'BREACH';
+        el.replaceChildren(document.createTextNode('INTEGRITY FAILURE '), unit);
+        sub.style.color = 'var(--danger)';
+        sub.textContent = audit.sanitized_error || 'Audit integrity verification failed';
+        if (alertBanner) {
+            alertBanner.textContent = 'CRITICAL: ' + (audit.sanitized_error || 'Audit integrity verification failed');
+            alertBanner.style.display = 'block';
+        }
+    } else {
+        el.style.color = 'var(--text-muted)';
+        unit.textContent = 'Offline';
+        el.replaceChildren(document.createTextNode('UNAVAILABLE '), unit);
+        sub.style.color = 'var(--text-muted)';
+        sub.textContent = audit.sanitized_error || 'Audit ledger unavailable';
+        if (alertBanner) {
+            alertBanner.textContent = '';
+            alertBanner.style.display = 'none';
+        }
+    }
+}
+
+async function loadStatus() {
+    try {
+        const res = await fetch('/api/status');
+        if (res.status === 401) {
+            clearDashboardData();
+            setAuthState(false, 'Session expired or unauthenticated. Relaunch via secretguard dashboard.');
+            return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (typeof data.latency_us === 'number') {
+            const el = document.getElementById('metric-latency');
+            if (el) {
+                const unit = document.createElement('span');
+                unit.textContent = 'µs';
+                el.replaceChildren(document.createTextNode(data.latency_us.toFixed(1) + ' '), unit);
+            }
+        }
+        if (data.patterns_loaded !== undefined) {
+            const el = document.getElementById('metric-patterns');
+            if (el) {
+                const unit = document.createElement('span');
+                unit.textContent = 'Rules';
+                el.replaceChildren(document.createTextNode(String(data.patterns_loaded) + '+ '), unit);
+            }
+        }
+        if (data.audit) {
+            renderAuditState(data.audit);
+        }
+    } catch (_e) {}
+}
+
+function setMutedMessage(outputBox, text, color) {
+    const span = document.createElement('span');
+    span.style.color = color;
+    span.textContent = text;
+    outputBox.replaceChildren(span);
+}
+
+async function runTestScan() {
+    const input = document.getElementById('sample-input').value;
+    const outputBox = document.getElementById('sandbox-output');
+    if (!csrfToken) {
+        setMutedMessage(outputBox, 'Authentication required.', 'var(--danger)');
+        return;
+    }
+    if (!input.trim()) {
+        setMutedMessage(outputBox, 'Please enter text or command to test.', 'var(--text-muted)');
+        return;
+    }
+
+    try {
+        const response = await fetch('/api/scan', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': csrfToken
+            },
+            body: JSON.stringify({ text: input })
+        });
+        if (response.status === 401) {
+            clearDashboardData();
+            setAuthState(false, 'Session expired. Relaunch via secretguard dashboard.');
+            return;
+        }
+        if (!response.ok) {
+            setMutedMessage(outputBox, 'Error evaluating test command.', 'var(--danger)');
+            return;
+        }
+        const data = await response.json();
+
+        if (data.has_secret) {
+            const alertDiv = document.createElement('div');
+            alertDiv.className = 'leak-alert';
+            alertDiv.textContent = '🚨 SECRET INTERCEPTED (' + String(data.latency_us) + ' µs)';
+
+            const rulesDiv = document.createElement('div');
+            rulesDiv.style.marginBottom = '6px';
+            const rulesLabel = document.createElement('strong');
+            rulesLabel.textContent = 'Matched Rules: ';
+            const rulesList = Array.isArray(data.matched_rules) ? data.matched_rules.join(', ') : '';
+            rulesDiv.appendChild(rulesLabel);
+            rulesDiv.appendChild(document.createTextNode(rulesList));
+
+            const redactedDiv = document.createElement('div');
+            redactedDiv.style.marginBottom = '6px';
+            redactedDiv.style.color = '#34d399';
+            const redactedLabel = document.createElement('strong');
+            redactedLabel.textContent = 'Redacted Output:';
+            redactedDiv.appendChild(redactedLabel);
+            redactedDiv.appendChild(document.createElement('br'));
+            redactedDiv.appendChild(document.createTextNode(String(data.sanitized_text || '')));
+
+            const syntheticDiv = document.createElement('div');
+            syntheticDiv.style.color = '#60a5fa';
+            const syntheticLabel = document.createElement('strong');
+            syntheticLabel.textContent = 'Synthetic Mock Context:';
+            syntheticDiv.appendChild(syntheticLabel);
+            syntheticDiv.appendChild(document.createElement('br'));
+            syntheticDiv.appendChild(document.createTextNode(String(data.synthetic_text || '')));
+
+            outputBox.replaceChildren(alertDiv, rulesDiv, redactedDiv, syntheticDiv);
+        } else {
+            const cleanDiv = document.createElement('div');
+            cleanDiv.className = 'clean-alert';
+            cleanDiv.textContent = '✅ CLEAN (Zero Secrets Detected) — Scanned in ' + String(data.latency_us) + ' µs';
+
+            const textDiv = document.createElement('div');
+            textDiv.style.color = 'var(--text-muted)';
+            textDiv.style.marginTop = '6px';
+            textDiv.textContent = String(data.sanitized_text || '');
+
+            outputBox.replaceChildren(cleanDiv, textDiv);
+        }
+    } catch (_err) {
+        setMutedMessage(outputBox, 'Error evaluating test command.', 'var(--danger)');
+    }
+}
+
+async function performBootstrapOrSessionCheck() {
+    let bootstrapToken = null;
+    const rawHash = window.location.hash || '';
+    if (rawHash.startsWith('#bootstrap=')) {
+        bootstrapToken = rawHash.slice('#bootstrap='.length);
+    }
+    if (window.location.hash) {
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+
+    if (bootstrapToken) {
+        const tokenToSend = bootstrapToken;
+        bootstrapToken = null;
+        try {
+            const res = await fetch('/api/auth/bootstrap', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: tokenToSend })
+            });
+            if (!res.ok) {
+                clearDashboardData();
+                setAuthState(false, 'Authentication failed. Relaunch via secretguard dashboard.');
+                return;
+            }
+            const data = await res.json();
+            csrfToken = data.csrf_token || null;
+            setAuthState(true, null);
+            await loadStatus();
+        } catch (_e) {
+            clearDashboardData();
+            setAuthState(false, 'Authentication failed.');
+        }
+        return;
+    }
+
+    try {
+        const res = await fetch('/api/auth/session');
+        if (!res.ok) {
+            clearDashboardData();
+            setAuthState(false, 'Authentication required. Launch via secretguard dashboard.');
+            return;
+        }
+        const data = await res.json();
+        csrfToken = data.csrf_token || null;
+        setAuthState(true, null);
+        await loadStatus();
+    } catch (_e) {
+        clearDashboardData();
+        setAuthState(false, 'Authentication required.');
+    }
+}
+
+async function performLogout() {
+    if (!csrfToken) {
+        clearDashboardData();
+        setAuthState(false, 'Logged out.');
+        return;
+    }
+    try {
+        await fetch('/api/auth/logout', {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': csrfToken }
+        });
+    } catch (_e) {}
+    clearDashboardData();
+    setAuthState(false, 'Logged out. Session revoked.');
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+    performBootstrapOrSessionCheck();
+    const btn = document.getElementById('run-scan-btn');
+    if (btn) {
+        btn.addEventListener('click', runTestScan);
+    }
+    const logoutBtn = document.getElementById('logout-btn');
+    if (logoutBtn) {
+        logoutBtn.addEventListener('click', performLogout);
+    }
+});
 "#;

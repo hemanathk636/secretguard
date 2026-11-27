@@ -20,13 +20,13 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum allowed IPC JSON request line size (64 KiB) to prevent memory exhaustion DoS
 const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
@@ -571,29 +571,133 @@ where
     });
 }
 
-/// Reads a single newline-delimited IPC JSON request bounded to `max_bytes`.
-fn read_bounded_ipc_line<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<Option<String>> {
-    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
-    let mut line = String::new();
-    let bytes_read = limited.read_line(&mut line)?;
-    if bytes_read == 0 {
-        return Ok(None);
-    }
-    if line.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "IPC request exceeds maximum allowed size of {} bytes",
-                max_bytes
-            ),
-        ));
-    }
-    Ok(Some(line))
+trait DeadlineRead: Read {
+    fn set_deadline_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
 }
 
-/// Handles a single IPC client stream with bounded request size and explicit error responses.
-fn handle_ipc_stream<S: Read + Write>(server: &IpcServer, mut stream: S, peer_pid: Option<u32>) {
-    match read_bounded_ipc_line(&mut stream, MAX_IPC_REQUEST_BYTES) {
+impl DeadlineRead for TcpStream {
+    fn set_deadline_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+#[cfg(unix)]
+impl DeadlineRead for std::os::unix::net::UnixStream {
+    fn set_deadline_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+#[cfg(test)]
+impl DeadlineRead for &[u8] {
+    fn set_deadline_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn read_bounded_ipc_line<R: DeadlineRead>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    read_bounded_ipc_line_with_deadline(
+        &mut reader,
+        max_bytes,
+        Instant::now() + Duration::from_secs(IPC_IO_TIMEOUT_SECS),
+    )
+}
+
+/// Reads a single newline-delimited IPC JSON request bounded to `max_bytes`
+/// and an absolute `deadline` that is never reset when trickle bytes arrive.
+fn read_bounded_ipc_line_with_deadline<R: DeadlineRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    deadline: Instant,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC request deadline exceeded",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC request deadline exceeded",
+            ));
+        }
+        reader.set_deadline_read_timeout(Some(remaining))?;
+
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "Incomplete IPC request before newline",
+                ));
+            }
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                    let total_len = buf.len() + nl_pos + 1;
+                    if total_len > max_bytes {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "IPC request exceeds maximum allowed size of {} bytes",
+                                max_bytes
+                            ),
+                        ));
+                    }
+                    buf.extend_from_slice(&slice[..=nl_pos]);
+                    let line = String::from_utf8(buf).map_err(|_| {
+                        std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "IPC request must be valid UTF-8",
+                        )
+                    })?;
+                    return Ok(Some(line));
+                }
+
+                if buf.len() + n > max_bytes {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "IPC request exceeds maximum allowed size of {} bytes",
+                            max_bytes
+                        ),
+                    ));
+                }
+                buf.extend_from_slice(slice);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "IPC request deadline exceeded",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Handles a single IPC client stream with bounded request size, absolute deadline, and explicit error responses.
+fn handle_ipc_stream<S: DeadlineRead + Write>(
+    server: &IpcServer,
+    mut stream: S,
+    peer_pid: Option<u32>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(IPC_IO_TIMEOUT_SECS);
+    match read_bounded_ipc_line_with_deadline(&mut stream, MAX_IPC_REQUEST_BYTES, deadline) {
         Ok(Some(line)) => {
             let resp_msg = match serde_json::from_str::<IpcMessage>(line.trim()) {
                 Ok(req_msg) => server.handle_message_with_peer(&req_msg, peer_pid),
@@ -1054,8 +1158,8 @@ mod tests {
         let _ = fast_client.flush();
 
         let mut resp_line = String::new();
-        let mut reader = BufReader::new(fast_client);
-        let _ = reader.read_line(&mut resp_line);
+        let mut reader = std::io::BufReader::new(fast_client);
+        let _ = std::io::BufRead::read_line(&mut reader, &mut resp_line);
         assert!(
             resp_line.contains("-32600") && resp_line.contains("exceeds maximum allowed size"),
             "Expected oversized rejection error, got: {}",
@@ -1063,6 +1167,150 @@ mod tests {
         );
 
         drop(slow_clients);
+        std::env::remove_var("SECRETGUARD_DIR");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ipc_trickle_slowloris_enforces_absolute_deadline() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir = std::env::temp_dir().join(format!("sg_ipc_trickle_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+
+        let server = Arc::new(IpcServer::new());
+        let port = Arc::clone(&server)
+            .start_background()
+            .expect("Background IPC pool should bind");
+
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+
+        let start = Instant::now();
+        // Trickle 1 byte every 400ms for 4.8s without sending '\n'.
+        // Without an absolute deadline, a 5s per-read timeout would reset at 4.8s to ~9.8s.
+        let partial = b"{\"Authenticate\":{\"token\":\"abc\"";
+        for &b in partial.iter().take(12) {
+            if stream.write_all(&[b]).is_err() || stream.flush().is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+
+        let mut resp_line = String::new();
+        let mut reader = std::io::BufReader::new(stream);
+        let _ = std::io::BufRead::read_line(&mut reader, &mut resp_line);
+        let elapsed = start.elapsed();
+
+        assert!(
+            resp_line.contains("-32600") && resp_line.contains("deadline"),
+            "Expected -32600 deadline error on trickle Slowloris, got: {}",
+            resp_line
+        );
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(8),
+            "Expected bounded deadline near 5s, elapsed: {:?}",
+            elapsed
+        );
+
+        std::env::remove_var("SECRETGUARD_DIR");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ipc_framing_valid_invalid_json_eof_and_incomplete_timeout() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir = std::env::temp_dir().join(format!("sg_ipc_frame_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+
+        let server = Arc::new(IpcServer::new());
+        let token = IpcServer::get_or_create_token().expect("load IPC token");
+        let port = Arc::clone(&server)
+            .start_background()
+            .expect("Background IPC pool should bind");
+
+        // 1. Multiple valid requests across connections within deadline
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let msg = IpcMessage::Authenticate {
+                token: token.clone(),
+                client_name: "test-ide".to_string(),
+                pid: std::process::id(),
+            };
+            let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+            s.write_all(line.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            let mut r = std::io::BufReader::new(s);
+            std::io::BufRead::read_line(&mut r, &mut resp).unwrap();
+            assert!(
+                resp.contains("AuthenticateResponse"),
+                "Expected AuthenticateResponse for valid framed JSON, got: {}",
+                resp
+            );
+        }
+
+        // 2. Invalid JSON with newline -> -32700
+        {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            s.write_all(b"{invalid-json\n").unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            let mut r = std::io::BufReader::new(s);
+            std::io::BufRead::read_line(&mut r, &mut resp).unwrap();
+            assert!(resp.contains("-32700"), "Expected -32700, got: {}", resp);
+        }
+
+        // 3. EOF before newline -> -32600
+        {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            s.write_all(b"{\"partial\":1").unwrap();
+            s.flush().unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            let mut r = std::io::BufReader::new(s);
+            std::io::BufRead::read_line(&mut r, &mut resp).unwrap();
+            assert!(
+                resp.contains("-32600") && resp.contains("Incomplete"),
+                "Expected -32600 incomplete request error, got: {}",
+                resp
+            );
+        }
+
+        // 4. Incomplete request with no EOF until deadline expires -> -32600
+        {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            s.write_all(b"{\"partial\":1").unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            let mut r = std::io::BufReader::new(s);
+            std::io::BufRead::read_line(&mut r, &mut resp).unwrap();
+            assert!(
+                resp.contains("-32600") && resp.contains("deadline"),
+                "Expected -32600 deadline error, got: {}",
+                resp
+            );
+        }
+
         std::env::remove_var("SECRETGUARD_DIR");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
