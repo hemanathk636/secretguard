@@ -1,7 +1,7 @@
 mod common;
 
 use secretguard::audit::{AuditIntegrityError, AuditLedger};
-use secretguard::broker::{ApprovalToken, SecurityBroker};
+use secretguard::broker::{ApprovalManager, ApprovalToken, SecurityBroker};
 use secretguard::identity::{IdentityContext, RequesterType, TrustTier};
 use secretguard::policy::{
     AuthorizationDecision, OperationRequest, OperationType, PolicyEngine, PolicyRule,
@@ -846,6 +846,907 @@ fn test_kernel_lock_multiprocess_concurrent_appenders_and_verifiers() {
     assert_eq!(ledger.records.len(), 12);
     assert_eq!(ledger.verify_integrity().unwrap(), 12);
     assert!(dir.join(".audit_ledger.lock").exists());
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_03_approval_fingerprint_canonical_framing_prevents_collisions() {
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_03_fp");
+    let broker = SecurityBroker::try_new().unwrap();
+
+    use secretguard::broker::ApprovalManager;
+    let base_agent = IdentityContext::mock(
+        "claude",
+        RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        None,
+    );
+
+    // 1. Credential / target delimiter collision (`|` shifted between credential_name and target_resource)
+    let req_cred_target_1 = OperationRequest::new(
+        base_agent.clone(),
+        "GITHUB_TOKEN|https://api.github.com/repos/org/repo",
+        OperationType::HttpPost,
+        "pulls",
+    );
+    let req_cred_target_2 = OperationRequest::new(
+        base_agent.clone(),
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo|pulls",
+    );
+    assert_ne!(
+        ApprovalManager::compute_request_fingerprint(&req_cred_target_1),
+        ApprovalManager::compute_request_fingerprint(&req_cred_target_2),
+        "credential_name/target_resource delimiter shift must not collide"
+    );
+
+    // 2. executable_path / binary_hash delimiter collision
+    let mut id_exe_1 = base_agent.clone();
+    id_exe_1.executable_path = Some(PathBuf::from("/opt/bin/agent|abc"));
+    id_exe_1.binary_hash = Some("def".to_string());
+    let mut id_exe_2 = base_agent.clone();
+    id_exe_2.executable_path = Some(PathBuf::from("/opt/bin/agent"));
+    id_exe_2.binary_hash = Some("abc|def".to_string());
+    let req_exe_1 = OperationRequest::new(
+        id_exe_1,
+        "GITHUB_TOKEN",
+        OperationType::HttpGet,
+        "https://api.github.com/user",
+    );
+    let req_exe_2 = OperationRequest::new(
+        id_exe_2,
+        "GITHUB_TOKEN",
+        OperationType::HttpGet,
+        "https://api.github.com/user",
+    );
+    assert_ne!(
+        ApprovalManager::compute_request_fingerprint(&req_exe_1),
+        ApprovalManager::compute_request_fingerprint(&req_exe_2),
+        "executable_path/binary_hash delimiter shift must not collide"
+    );
+
+    // 3. None vs Some("") for optional executable_path and binary_hash
+    let mut id_none = base_agent.clone();
+    id_none.executable_path = None;
+    id_none.binary_hash = None;
+    let mut id_empty_path = base_agent.clone();
+    id_empty_path.executable_path = Some(PathBuf::from(""));
+    id_empty_path.binary_hash = None;
+    let mut id_empty_hash = base_agent.clone();
+    id_empty_hash.executable_path = None;
+    id_empty_hash.binary_hash = Some(String::new());
+    let mut id_exe_name_collision = base_agent.clone();
+    id_exe_name_collision.executable_path = Some(PathBuf::from(&base_agent.executable_name));
+    id_exe_name_collision.binary_hash = None;
+
+    let fp_none = ApprovalManager::compute_request_fingerprint(&OperationRequest::new(
+        id_none,
+        "GITHUB_TOKEN",
+        OperationType::HttpGet,
+        "https://api.github.com/user",
+    ));
+    let fp_empty_path = ApprovalManager::compute_request_fingerprint(&OperationRequest::new(
+        id_empty_path,
+        "GITHUB_TOKEN",
+        OperationType::HttpGet,
+        "https://api.github.com/user",
+    ));
+    let fp_empty_hash = ApprovalManager::compute_request_fingerprint(&OperationRequest::new(
+        id_empty_hash,
+        "GITHUB_TOKEN",
+        OperationType::HttpGet,
+        "https://api.github.com/user",
+    ));
+    let fp_exe_name_as_path = ApprovalManager::compute_request_fingerprint(&OperationRequest::new(
+        id_exe_name_collision,
+        "GITHUB_TOKEN",
+        OperationType::HttpGet,
+        "https://api.github.com/user",
+    ));
+    assert_ne!(fp_none, fp_empty_path);
+    assert_ne!(fp_none, fp_empty_hash);
+    assert_ne!(fp_empty_path, fp_empty_hash);
+    assert_ne!(fp_none, fp_exe_name_as_path);
+
+    // 4. Token issued for req_cred_target_1 MUST be rejected for req_cred_target_2,
+    //    accepted once for req_cred_target_1, and rejected on replay
+    let challenge = broker
+        .approval_manager
+        .issue_challenge(&req_cred_target_1, Some(120));
+    let token = broker
+        .approval_manager
+        .approve_challenge(&challenge)
+        .unwrap();
+
+    assert!(
+        broker
+            .approval_manager
+            .consume_approval(&req_cred_target_2, &token)
+            .is_err(),
+        "substituted delimiter-collision request must be rejected by ApprovalManager"
+    );
+    assert!(
+        broker
+            .approval_manager
+            .consume_approval(&req_cred_target_1, &token)
+            .is_ok(),
+        "original request must be accepted once"
+    );
+    assert!(
+        broker
+            .approval_manager
+            .consume_approval(&req_cred_target_1, &token)
+            .is_err(),
+        "replayed token must be rejected"
+    );
+
+    // 5. End-to-end SecurityBroker::authorize_with_approval binding on policy-matched GITHUB_TOKEN
+    //    (same SECRETGUARD_DIR as step 4, verifying SG-P5-04 sequential cleanup)
+    let req_policy_1 = OperationRequest::new(
+        base_agent.clone(),
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo/pulls",
+    );
+    let mut agent_shifted = base_agent;
+    agent_shifted.executable_path = Some(PathBuf::from("/opt/bin/claude|shifted"));
+    let req_policy_2 = OperationRequest::new(
+        agent_shifted,
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo/pulls",
+    );
+    let ch_policy = broker
+        .approval_manager
+        .issue_challenge(&req_policy_1, Some(120));
+    let tok_policy = broker
+        .approval_manager
+        .approve_challenge(&ch_policy)
+        .unwrap();
+
+    let d_sub = broker.authorize_with_approval(&req_policy_2, Some(&tok_policy));
+    assert!(
+        matches!(d_sub, AuthorizationDecision::Deny { .. }),
+        "substituted request must be denied by SecurityBroker"
+    );
+
+    let d_ok = broker.authorize_with_approval(&req_policy_1, Some(&tok_policy));
+    assert_eq!(d_ok, AuthorizationDecision::AllowDelegated);
+
+    let d_replay = broker.authorize_with_approval(&req_policy_1, Some(&tok_policy));
+    assert!(
+        matches!(d_replay, AuthorizationDecision::Deny { .. }),
+        "replayed token must be denied by SecurityBroker"
+    );
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_04_sequential_approvals_and_restart_replay_in_same_dir() {
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_04_seq");
+    let lock_path = dir.join("approval_nonces.lock");
+    let store_path = dir.join("approval_nonces.json");
+
+    let mgr1 = ApprovalManager::default();
+    let agent = IdentityContext::mock(
+        "claude",
+        RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        None,
+    );
+
+    let mut consumed_pairs = Vec::new();
+    for i in 0..4 {
+        let req = OperationRequest::new(
+            agent.clone(),
+            "GITHUB_TOKEN",
+            OperationType::HttpGet,
+            &format!("https://api.github.com/repos/org/repo/issues/{}", i),
+        );
+        let ch = mgr1.issue_challenge(&req, Some(120));
+        let tok = mgr1.approve_challenge(&ch).unwrap();
+        mgr1.consume_approval(&req, &tok)
+            .unwrap_or_else(|e| panic!("sequential consumption {} failed: {}", i, e));
+        assert!(
+            !lock_path.exists(),
+            "approval_nonces.lock must be cleaned up after consumption {}",
+            i
+        );
+        consumed_pairs.push((req, tok));
+    }
+
+    let raw_store = std::fs::read_to_string(&store_path).unwrap();
+    let store: std::collections::HashMap<String, u64> = serde_json::from_str(&raw_store).unwrap();
+    assert_eq!(store.len(), 4, "all 4 distinct nonces must be persisted");
+
+    // Simulate process restart with fresh ApprovalManager instance
+    let mgr2 = ApprovalManager::default();
+    for (i, (req, tok)) in consumed_pairs.iter().enumerate() {
+        let err = mgr2
+            .consume_approval(req, tok)
+            .expect_err("replay across fresh ApprovalManager must be rejected");
+        assert!(
+            err.contains("replay"),
+            "expected replay error for token {}, got: {}",
+            i,
+            err
+        );
+        assert!(
+            !lock_path.exists(),
+            "lock file must not remain after replay rejection"
+        );
+    }
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_04_multiprocess_same_nonce_exactly_one_succeeds() {
+    if std::env::var("SG_CHILD_P5_04_SAME_NONCE").is_ok() {
+        let dir = PathBuf::from(std::env::var("SECRETGUARD_DIR").unwrap());
+        let tok: ApprovalToken =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("shared_token.json")).unwrap())
+                .unwrap();
+        let req: OperationRequest =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("shared_req.json")).unwrap())
+                .unwrap();
+        let start_flag = dir.join("start.flag");
+        while !start_flag.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mgr = ApprovalManager::default();
+        match mgr.consume_approval(&req, &tok) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_04_mp_same");
+
+    let mgr = ApprovalManager::default();
+    let agent = IdentityContext::mock(
+        "claude",
+        RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        None,
+    );
+    let req = OperationRequest::new(
+        agent,
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo/pulls",
+    );
+    let ch = mgr.issue_challenge(&req, Some(120));
+    let tok = mgr.approve_challenge(&ch).unwrap();
+    std::fs::write(
+        dir.join("shared_token.json"),
+        serde_json::to_string(&tok).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shared_req.json"),
+        serde_json::to_string(&req).unwrap(),
+    )
+    .unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut children = Vec::new();
+    for _ in 0..6 {
+        children.push(
+            Command::new(&exe)
+                .env("SECRETGUARD_DIR", &dir)
+                .env("SG_CHILD_P5_04_SAME_NONCE", "1")
+                .args([
+                    "--exact",
+                    "test_sg_p5_04_multiprocess_same_nonce_exactly_one_succeeds",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(dir.join("start.flag"), "go").unwrap();
+
+    let mut successes = 0usize;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            successes += 1;
+        }
+    }
+
+    assert_eq!(
+        successes, 1,
+        "exactly one process may consume a single-use approval nonce"
+    );
+    assert!(
+        !dir.join("approval_nonces.lock").exists(),
+        "lock file must not remain after multiprocess contention"
+    );
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_04_multiprocess_distinct_nonces_no_lost_records() {
+    if let Ok(worker_id) = std::env::var("SG_CHILD_P5_04_DISTINCT") {
+        let dir = PathBuf::from(std::env::var("SECRETGUARD_DIR").unwrap());
+        let pairs: Vec<(OperationRequest, ApprovalToken)> = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("worker_{}.json", worker_id))).unwrap(),
+        )
+        .unwrap();
+        let start_flag = dir.join("start.flag");
+        while !start_flag.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mgr = ApprovalManager::default();
+        for (req, tok) in &pairs {
+            mgr.consume_approval(req, tok).unwrap();
+        }
+        return;
+    }
+
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_04_mp_distinct");
+    let mgr = ApprovalManager::default();
+    let agent = IdentityContext::mock(
+        "claude",
+        RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        None,
+    );
+    for idx in 0..6 {
+        let mut pairs = Vec::new();
+        for i in 0..2 {
+            let req = OperationRequest::new(
+                agent.clone(),
+                "GITHUB_TOKEN",
+                OperationType::HttpGet,
+                &format!("https://api.github.com/mp/{}/{}", idx, i),
+            );
+            let ch = mgr.issue_challenge(&req, Some(120));
+            let tok = mgr.approve_challenge(&ch).unwrap();
+            pairs.push((req, tok));
+        }
+        std::fs::write(
+            dir.join(format!("worker_{}.json", idx)),
+            serde_json::to_string(&pairs).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut children = Vec::new();
+    for idx in 0..6 {
+        children.push(
+            Command::new(&exe)
+                .env("SECRETGUARD_DIR", &dir)
+                .env("SG_CHILD_P5_04_DISTINCT", idx.to_string())
+                .args([
+                    "--exact",
+                    "test_sg_p5_04_multiprocess_distinct_nonces_no_lost_records",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(dir.join("start.flag"), "go").unwrap();
+
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "worker failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let store: std::collections::HashMap<String, u64> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("approval_nonces.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        store.len(),
+        12,
+        "all 12 distinct nonces from 6 concurrent processes must be preserved"
+    );
+    assert!(
+        !dir.join("approval_nonces.lock").exists(),
+        "lock file must be removed after all workers complete"
+    );
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_04_live_owner_never_reclaimed_and_dead_owner_recovered() {
+    if let Ok(role) = std::env::var("SG_CHILD_P5_04_OWNER_ROLE") {
+        let dir = PathBuf::from(std::env::var("SECRETGUARD_DIR").unwrap());
+        if role == "consume" {
+            let mgr = ApprovalManager::default();
+            let agent = IdentityContext::mock(
+                "claude",
+                RequesterType::AutonomousAgent,
+                Some("org/repo"),
+                None,
+            );
+            let req = OperationRequest::new(
+                agent,
+                "GITHUB_TOKEN",
+                OperationType::HttpGet,
+                "https://api.github.com/user",
+            );
+            let ch = mgr.issue_challenge(&req, Some(120));
+            let tok = mgr.approve_challenge(&ch).unwrap();
+            match mgr.consume_approval(&req, &tok) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(2);
+                }
+            }
+        } else if role == "crash_with_lock" {
+            use std::io::Write;
+            let lock_path = dir.join("approval_nonces.lock");
+            let mut f =
+                secretguard::vault::create_secure_file_exclusive(&lock_path, 0o600).unwrap();
+            writeln!(
+                f,
+                "pid={}\nnonce=deadc0de000000000000000000000001",
+                std::process::id()
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+            // Intentionally exit without removing lock file to simulate a crashed holder.
+            std::mem::forget(f);
+            std::process::exit(1);
+        }
+    }
+
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_04_owner_liveness");
+    let lock_path = dir.join("approval_nonces.lock");
+    let exe = std::env::current_exe().unwrap();
+
+    // 1. Live owner lock (even if older than 30s) must NEVER be reclaimed
+    {
+        use std::io::Write;
+        let mut live_f =
+            secretguard::vault::create_secure_file_exclusive(&lock_path, 0o600).unwrap();
+        let live_tag = format!(
+            "pid={}\nnonce=11111111111111111111111111111111\n",
+            std::process::id()
+        );
+        live_f.write_all(live_tag.as_bytes()).unwrap();
+        live_f.sync_all().unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        live_f.set_modified(old_time).unwrap();
+
+        let out = Command::new(&exe)
+            .env("SECRETGUARD_DIR", &dir)
+            .env("SG_CHILD_P5_04_OWNER_ROLE", "consume")
+            .args([
+                "--exact",
+                "test_sg_p5_04_live_owner_never_reclaimed_and_dead_owner_recovered",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "child must NOT reclaim lock owned by live PID"
+        );
+        assert!(lock_path.exists(), "live owner lock must remain intact");
+        drop(live_f);
+        let _ = std::fs::remove_file(&lock_path);
+    }
+
+    // 2. Dead owner / crashed holder lock (>30s old) MUST be recovered cleanly
+    let crash_out = Command::new(&exe)
+        .env("SECRETGUARD_DIR", &dir)
+        .env("SG_CHILD_P5_04_OWNER_ROLE", "crash_with_lock")
+        .args([
+            "--exact",
+            "test_sg_p5_04_live_owner_never_reclaimed_and_dead_owner_recovered",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(!crash_out.status.success());
+    assert!(lock_path.exists(), "crashed holder left lock file behind");
+
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        f.set_modified(old_time).unwrap();
+    }
+
+    let recover_out = Command::new(&exe)
+        .env("SECRETGUARD_DIR", &dir)
+        .env("SG_CHILD_P5_04_OWNER_ROLE", "consume")
+        .args([
+            "--exact",
+            "test_sg_p5_04_live_owner_never_reclaimed_and_dead_owner_recovered",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        recover_out.status.success(),
+        "recovery after crashed holder failed: {}",
+        String::from_utf8_lossy(&recover_out.stderr)
+    );
+    assert!(
+        !lock_path.exists(),
+        "recovered lock file must be cleaned up after consumption"
+    );
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_04_concurrent_stale_lock_reclamation_race() {
+    if let Ok(role) = std::env::var("SG_CHILD_P5_04_STALE_RACE") {
+        let dir = PathBuf::from(std::env::var("SECRETGUARD_DIR").unwrap());
+        if role == "crash" {
+            use std::io::Write;
+            let lock_path = dir.join("approval_nonces.lock");
+            let mut f =
+                secretguard::vault::create_secure_file_exclusive(&lock_path, 0o600).unwrap();
+            writeln!(
+                f,
+                "pid={}\nnonce=deadc0de000000000000000000000002",
+                std::process::id()
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+            std::mem::forget(f);
+            std::process::exit(1);
+        } else if role == "same" {
+            let tok: ApprovalToken = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("shared_token.json")).unwrap(),
+            )
+            .unwrap();
+            let req: OperationRequest = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("shared_req.json")).unwrap(),
+            )
+            .unwrap();
+            let start_flag = dir.join("start.flag");
+            while !start_flag.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mgr = ApprovalManager::default();
+            match mgr.consume_approval(&req, &tok) {
+                Ok(()) => std::process::exit(0),
+                Err(_) => std::process::exit(2),
+            }
+        } else {
+            let start_flag = dir.join("start.flag");
+            while !start_flag.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mgr = ApprovalManager::default();
+            let agent = IdentityContext::mock(
+                "claude",
+                RequesterType::AutonomousAgent,
+                Some("org/repo"),
+                None,
+            );
+            let req = OperationRequest::new(
+                agent,
+                "GITHUB_TOKEN",
+                OperationType::HttpGet,
+                &format!("https://api.github.com/stale/{}", role),
+            );
+            let ch = mgr.issue_challenge(&req, Some(120));
+            let tok = mgr.approve_challenge(&ch).unwrap();
+            mgr.consume_approval(&req, &tok).unwrap();
+            return;
+        }
+    }
+
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_04_stale_race");
+    let lock_path = dir.join("approval_nonces.lock");
+    let exe = std::env::current_exe().unwrap();
+
+    // Sub-case A: 6 processes race to reclaim stale lock and consume the SAME nonce -> exactly 1 succeeds
+    let mgr = ApprovalManager::default();
+    let agent = IdentityContext::mock(
+        "claude",
+        RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        None,
+    );
+    let req = OperationRequest::new(
+        agent,
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo/pulls",
+    );
+    let ch = mgr.issue_challenge(&req, Some(120));
+    let tok = mgr.approve_challenge(&ch).unwrap();
+    std::fs::write(
+        dir.join("shared_token.json"),
+        serde_json::to_string(&tok).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shared_req.json"),
+        serde_json::to_string(&req).unwrap(),
+    )
+    .unwrap();
+
+    let _ = Command::new(&exe)
+        .env("SECRETGUARD_DIR", &dir)
+        .env("SG_CHILD_P5_04_STALE_RACE", "crash")
+        .args([
+            "--exact",
+            "test_sg_p5_04_concurrent_stale_lock_reclamation_race",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+    }
+
+    let mut same_children = Vec::new();
+    for _ in 0..6 {
+        same_children.push(
+            Command::new(&exe)
+                .env("SECRETGUARD_DIR", &dir)
+                .env("SG_CHILD_P5_04_STALE_RACE", "same")
+                .args([
+                    "--exact",
+                    "test_sg_p5_04_concurrent_stale_lock_reclamation_race",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(dir.join("start.flag"), "go").unwrap();
+
+    let mut same_successes = 0usize;
+    for child in same_children {
+        if child.wait_with_output().unwrap().status.success() {
+            same_successes += 1;
+        }
+    }
+    assert_eq!(
+        same_successes, 1,
+        "stale lock reclamation race must still allow at most 1 consumer for the same nonce"
+    );
+    assert!(!lock_path.exists());
+
+    // Sub-case B: 6 processes race to reclaim stale lock and consume DISTINCT nonces -> all 6 succeed
+    let _ = std::fs::remove_file(dir.join("start.flag"));
+    let _ = Command::new(&exe)
+        .env("SECRETGUARD_DIR", &dir)
+        .env("SG_CHILD_P5_04_STALE_RACE", "crash")
+        .args([
+            "--exact",
+            "test_sg_p5_04_concurrent_stale_lock_reclamation_race",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+    }
+
+    let mut distinct_children = Vec::new();
+    for idx in 0..6 {
+        distinct_children.push(
+            Command::new(&exe)
+                .env("SECRETGUARD_DIR", &dir)
+                .env("SG_CHILD_P5_04_STALE_RACE", format!("d{}", idx))
+                .args([
+                    "--exact",
+                    "test_sg_p5_04_concurrent_stale_lock_reclamation_race",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(dir.join("start.flag"), "go").unwrap();
+
+    for child in distinct_children {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "distinct stale-race worker failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let store: std::collections::HashMap<String, u64> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("approval_nonces.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        store.len(),
+        7,
+        "1 nonce from sub-case A + 6 distinct nonces from sub-case B must all be persisted"
+    );
+    assert!(!lock_path.exists());
+
+    cleanup_p4_dir(&dir);
+}
+
+#[test]
+fn test_sg_p5_05_multiprocess_security_broker_authorize_with_approval_and_smuggling() {
+    if let Ok(role) = std::env::var("SG_CHILD_P5_05_BROKER") {
+        let dir = PathBuf::from(std::env::var("SECRETGUARD_DIR").unwrap());
+        let tok: ApprovalToken = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("shared_broker_token.json")).unwrap(),
+        )
+        .unwrap();
+        let req_valid: OperationRequest = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("shared_broker_req_valid.json")).unwrap(),
+        )
+        .unwrap();
+        let req_smuggled: OperationRequest = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("shared_broker_req_smuggled.json")).unwrap(),
+        )
+        .unwrap();
+
+        let start_flag = dir.join("start.flag");
+        while !start_flag.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let broker = SecurityBroker::try_new().unwrap();
+        if role == "smuggle" {
+            let d = broker.authorize_with_approval(&req_smuggled, Some(&tok));
+            assert!(
+                matches!(d, AuthorizationDecision::Deny { .. }),
+                "parameter-smuggled request must be denied"
+            );
+            std::process::exit(0);
+        } else {
+            let d = broker.authorize_with_approval(&req_valid, Some(&tok));
+            if d == AuthorizationDecision::AllowDelegated {
+                std::process::exit(0);
+            } else {
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let _guard = P4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_p4_dir("p5_05_mp_broker");
+    let broker = SecurityBroker::try_new().unwrap();
+
+    let agent = IdentityContext::mock(
+        "claude",
+        RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        None,
+    );
+    let req_valid = OperationRequest::new(
+        agent.clone(),
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo/pulls",
+    );
+    let mut smuggled_agent = agent;
+    smuggled_agent.executable_path = Some(PathBuf::from("/opt/bin/claude|smuggled"));
+    let req_smuggled = OperationRequest::new(
+        smuggled_agent,
+        "GITHUB_TOKEN",
+        OperationType::HttpPost,
+        "https://api.github.com/repos/org/repo/pulls",
+    );
+
+    let ch = broker
+        .approval_manager
+        .issue_challenge(&req_valid, Some(120));
+    let tok = broker.approval_manager.approve_challenge(&ch).unwrap();
+
+    std::fs::write(
+        dir.join("shared_broker_token.json"),
+        serde_json::to_string(&tok).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shared_broker_req_valid.json"),
+        serde_json::to_string(&req_valid).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shared_broker_req_smuggled.json"),
+        serde_json::to_string(&req_smuggled).unwrap(),
+    )
+    .unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut smuggle_children = Vec::new();
+    for _ in 0..2 {
+        smuggle_children.push(
+            Command::new(&exe)
+                .env("SECRETGUARD_DIR", &dir)
+                .env("SG_CHILD_P5_05_BROKER", "smuggle")
+                .args([
+                    "--exact",
+                    "test_sg_p5_05_multiprocess_security_broker_authorize_with_approval_and_smuggling",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    let mut valid_children = Vec::new();
+    for idx in 0..4 {
+        valid_children.push(
+            Command::new(&exe)
+                .env("SECRETGUARD_DIR", &dir)
+                .env("SG_CHILD_P5_05_BROKER", format!("valid_{}", idx))
+                .args([
+                    "--exact",
+                    "test_sg_p5_05_multiprocess_security_broker_authorize_with_approval_and_smuggling",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(dir.join("start.flag"), "go").unwrap();
+
+    for child in smuggle_children {
+        assert!(
+            child.wait_with_output().unwrap().status.success(),
+            "smuggle worker should confirm Deny"
+        );
+    }
+
+    let mut allowed_count = 0usize;
+    for child in valid_children {
+        if child.wait_with_output().unwrap().status.success() {
+            allowed_count += 1;
+        }
+    }
+    assert_eq!(
+        allowed_count, 1,
+        "exactly one process may consume the broker approval token"
+    );
+
+    // Replay in parent must also be denied
+    let d_replay = broker.authorize_with_approval(&req_valid, Some(&tok));
+    assert!(matches!(d_replay, AuthorizationDecision::Deny { .. }));
+    assert!(!dir.join("approval_nonces.lock").exists());
 
     cleanup_p4_dir(&dir);
 }

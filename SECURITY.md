@@ -44,12 +44,16 @@ We actively maintain and provide security patches for the following versions:
 ## Known Limitations
 
 - **Installer Authenticity Verification (`install.sh`):** `install.sh` **fails closed** if `gh` CLI is unavailable (unless `SECRETGUARD_MINISIGN_PUBKEY` is explicitly pinned). SHA-256 checksums verify download integrity only, not release authenticity.
+- **Audit Key & Ledger Same Trust Boundary:** The tamper-evident audit HMAC key and audit ledger reside in the same `SECRETGUARD_DIR` / OS-user state directory. The local audit ledger detects accidental corruption or unauthenticated tampering, but does **not** independently protect audit evidence against a same-UID or privileged local attacker with write access to that directory; external anchoring (e.g., remote append-only log or offline checkpoint export) is required for that threat model.
+- **`SECRETGUARD_DIR` Configuration Override:** `SECRETGUARD_DIR` is a same-UID configuration override used to relocate SecretGuard's vault, audit, and approval-nonce state directory; processes running under the same OS user already share OS-level access to that state.
 - **Continuous Agent Containment:** The agent firewall (`firewall`) inspects the wrapped command and output streams, but cannot intercept every subsequent child syscall or network packet outside the broker without OS sandboxing.
 - **Upstream Revocation (`immune` / `panic`):** Local vault/lifecycle quarantine is immediate and offline, whereas upstream provider revocation/status checks require outbound HTTPS connectivity and provider API support.
 
 ---
 
 ## Release Verification Guide
+
+> **Release Environment Protection:** Official releases are gated by a protected GitHub `release` deployment environment (requiring maintainer approval and `v*` tag policy matching `main` ancestry and `Cargo.toml` version). Unprivileged build jobs (`contents: read`) produce SLSA provenance attestations, and `publish` (`contents: write`) verifies all 4 platform checksums and attestations before publishing.
 
 Verify both **integrity** (SHA-256) and **authenticity/provenance** (Sigstore SLSA via GitHub CLI) before running any downloaded release binary:
 

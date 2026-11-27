@@ -295,10 +295,19 @@ pub fn decode_buffer_text(buffer: &[u8]) -> (bool, String) {
     }
 
     let sample = &slice[..slice.len().min(4096)];
-    let non_nul_control_count = sample
-        .iter()
-        .filter(|&&b| b != 0 && b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
-        .count();
+    let mut non_nul_control_count = 0usize;
+    let mut idx = 0usize;
+    while idx < sample.len() {
+        if let Some(seq_len) = crate::parse_ansi_escape_len(slice, idx) {
+            idx += seq_len.min(sample.len() - idx);
+            continue;
+        }
+        let b = sample[idx];
+        if b != 0 && b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t' {
+            non_nul_control_count += 1;
+        }
+        idx += 1;
+    }
     let nul_count = sample.iter().filter(|&&b| b == 0).count();
     let total_control_count = non_nul_control_count + nul_count;
 
@@ -315,14 +324,24 @@ pub fn decode_buffer_text(buffer: &[u8]) -> (bool, String) {
         if non_nul_sample.is_empty() {
             return (true, String::new());
         }
-        let printable_or_utf8 = non_nul_sample
-            .iter()
-            .filter(|&&b| is_ascii_text_or_ws(b) || b >= 0x80)
-            .count();
-        let non_nul_ctrl = non_nul_sample
-            .iter()
-            .filter(|&&b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
-            .count();
+        let mut printable_or_utf8 = 0usize;
+        let mut non_nul_ctrl = 0usize;
+        let mut j = 0usize;
+        while j < non_nul_sample.len() {
+            if let Some(seq_len) = crate::parse_ansi_escape_len(&non_nul_sample, j) {
+                let adv = seq_len.min(non_nul_sample.len() - j);
+                printable_or_utf8 += adv;
+                j += adv;
+                continue;
+            }
+            let b = non_nul_sample[j];
+            if is_ascii_text_or_ws(b) || b >= 0x80 {
+                printable_or_utf8 += 1;
+            } else if b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t' {
+                non_nul_ctrl += 1;
+            }
+            j += 1;
+        }
         let has_invalid_utf8 = match std::str::from_utf8(&non_nul_sample) {
             Ok(_) => false,
             Err(e) => e.error_len().is_some(),

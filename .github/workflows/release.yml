@@ -10,59 +10,89 @@ permissions:
 
 jobs:
   verify:
-    name: Pre-Release Quality & Security Gate
+    name: Pre-Release Quality, Tag Policy & Supply-Chain Gate
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate release tag format, Cargo version & main ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '$TAG' does not match semantic version format vX.Y.Z"
+            exit 1
+          fi
+          CARGO_VER="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          if [[ "$TAG" != "v${CARGO_VER}" && "$TAG" != "v${CARGO_VER}-"* ]]; then
+            echo "::error::Release tag '$TAG' does not match Cargo.toml version 'v${CARGO_VER}'"
+            exit 1
+          fi
+          git fetch origin main --depth=50
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tagged commit $GITHUB_SHA is not an ancestor of origin/main"
+            exit 1
+          fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Verify formatting (cargo fmt)
         run: cargo fmt --all -- --check
 
       - name: Run Clippy linter (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run Workspace Tests
-        run: cargo test --verbose -- --test-threads=1
+        run: cargo test --locked --all -- --test-threads=1
+
+      - name: RustSec Vulnerability Audit (cargo-audit)
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: License & Dependency Policy Check (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
+        with:
+          command: check
 
   build:
-    name: Build - ${{ matrix.target }}
+    name: Build & Attest - ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
-          # macOS Apple Silicon
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: secretguard
             archive: secretguard-aarch64-apple-darwin.tar.gz
 
-          # macOS Intel
           - os: macos-latest
             target: x86_64-apple-darwin
             bin: secretguard
             archive: secretguard-x86_64-apple-darwin.tar.gz
 
-          # Linux x86_64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin: secretguard
             archive: secretguard-x86_64-unknown-linux-gnu.tar.gz
 
-          # Windows x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: secretguard.exe
@@ -70,19 +100,23 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package binary (Unix)
         if: matrix.os != 'windows-latest'
         run: |
+          set -euo pipefail
           cd target/${{ matrix.target }}/release
           tar -czvf ../../../${{ matrix.archive }} ${{ matrix.bin }}
           cd ../../..
@@ -96,20 +130,157 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "${{ matrix.archive }}"
           $hash = (Get-FileHash "${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLower()
           "$hash  ${{ matrix.archive }}" | Set-Content -Path "${{ matrix.archive }}.sha256"
 
       - name: Generate build provenance attestation (Sigstore / SLSA)
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: ${{ matrix.archive }}
 
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v2
+      - name: Upload verified target artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: |
+          name: release-${{ matrix.target }}
+          path: |
             ${{ matrix.archive }}
             ${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Verify Digests/Provenance & Publish Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download aarch64-apple-darwin artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-aarch64-apple-darwin
+          path: release-assets
+
+      - name: Download x86_64-apple-darwin artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-x86_64-apple-darwin
+          path: release-assets
+
+      - name: Download x86_64-unknown-linux-gnu artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: release-assets
+
+      - name: Download x86_64-pc-windows-msvc artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: release-assets
+
+      - name: Verify all artifact checksums and SLSA provenance before publishing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          EXPECTED_ARCHIVES=(
+            "secretguard-aarch64-apple-darwin.tar.gz"
+            "secretguard-x86_64-apple-darwin.tar.gz"
+            "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-x86_64-pc-windows-msvc.zip"
+          )
+          for archive in "${EXPECTED_ARCHIVES[@]}"; do
+            [ -f "$archive" ] && [ -f "${archive}.sha256" ]
+            sha256sum -c "${archive}.sha256"
+            gh attestation verify "$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+
+      - name: Create draft GitHub Release and upload all assets
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          draft: true
+          files: |
+            release-assets/secretguard-aarch64-apple-darwin.tar.gz
+            release-assets/secretguard-aarch64-apple-darwin.tar.gz.sha256
+            release-assets/secretguard-x86_64-apple-darwin.tar.gz
+            release-assets/secretguard-x86_64-apple-darwin.tar.gz.sha256
+            release-assets/secretguard-x86_64-unknown-linux-gnu.tar.gz
+            release-assets/secretguard-x86_64-unknown-linux-gnu.tar.gz.sha256
+            release-assets/secretguard-x86_64-pc-windows-msvc.zip
+            release-assets/secretguard-x86_64-pc-windows-msvc.zip.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify all uploaded draft assets before publishing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p draft-verify
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir draft-verify
+          cd draft-verify
+          EXPECTED_ARCHIVES=(
+            "secretguard-aarch64-apple-darwin.tar.gz"
+            "secretguard-x86_64-apple-darwin.tar.gz"
+            "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-x86_64-pc-windows-msvc.zip"
+          )
+          for archive in "${EXPECTED_ARCHIVES[@]}"; do
+            [ -f "$archive" ] && [ -f "${archive}.sha256" ]
+            sha256sum -c "${archive}.sha256"
+            gh attestation verify "$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+
+      - name: Publish verified draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+
+  verify-release:
+    name: Post-Publication Asset & Provenance Verification
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download and verify published release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p verified-release
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir verified-release
+          cd verified-release
+          EXPECTED_ARCHIVES=(
+            "secretguard-aarch64-apple-darwin.tar.gz"
+            "secretguard-x86_64-apple-darwin.tar.gz"
+            "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-x86_64-pc-windows-msvc.zip"
+          )
+          for archive in "${EXPECTED_ARCHIVES[@]}"; do
+            sha256sum -c "${archive}.sha256"
+            gh attestation verify "$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done

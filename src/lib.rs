@@ -66,30 +66,244 @@ pub struct SecretGuardEngine {
     whitelist: Vec<String>,
 }
 
-/// Strips standard ANSI terminal control and color sequences (e.g., \x1b[31m, \x1b[0m)
-/// to prevent evasion of pattern detection via terminal styling artifacts.
-pub fn strip_ansi_escapes(s: &str) -> String {
-    if !s.contains('\x1b') {
-        return s.to_string();
+/// Invisible Unicode formatting characters that attackers insert inside tokens to evade regex/entropy matching:
+/// - U+200B ZERO WIDTH SPACE
+/// - U+200C ZERO WIDTH NON-JOINER
+/// - U+200D ZERO WIDTH JOINER
+/// - U+FEFF ZERO WIDTH NO-BREAK SPACE / BOM
+/// - U+00AD SOFT HYPHEN
+/// - U+2060 WORD JOINER
+pub fn is_invisible_evasion_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}'
+    )
+}
+
+/// Maps a `[norm_start, norm_end)` byte range in the normalized string back to `[orig_start, orig_end)`
+/// in the original string without swallowing leading or trailing invisible characters outside the match.
+fn map_norm_range_to_orig(
+    jumps: &[(usize, usize)],
+    norm_start: usize,
+    norm_end: usize,
+) -> (usize, usize) {
+    let start_idx = jumps
+        .partition_point(|&(norm_pos, _)| norm_pos <= norm_start)
+        .saturating_sub(1);
+    let orig_start = norm_start + jumps[start_idx].1;
+    if norm_end <= norm_start {
+        return (orig_start, orig_start);
     }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if let Some(&next) = chars.peek() {
-                if next == '[' {
-                    chars.next();
-                    while let Some(&seq_char) = chars.peek() {
-                        chars.next();
-                        if ('@'..='~').contains(&seq_char) || seq_char.is_ascii_alphabetic() {
-                            break;
-                        }
+    let end_idx = jumps
+        .partition_point(|&(norm_pos, _)| norm_pos < norm_end)
+        .saturating_sub(1);
+    let orig_end = norm_end + jumps[end_idx].1;
+    (orig_start, orig_end)
+}
+
+const MAX_ANSI_CSI_PARAMS: usize = 64;
+const MAX_ANSI_CSI_INTERMEDIATES: usize = 16;
+const MAX_ANSI_STRING_PAYLOAD: usize = 512;
+
+fn is_c1_escape_introducer(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0090}' | '\u{0098}' | '\u{009B}' | '\u{009C}' | '\u{009D}' | '\u{009E}' | '\u{009F}'
+    )
+}
+
+fn contains_ansi_or_c1(s: &str) -> bool {
+    s.contains('\x1b') || s.chars().any(is_c1_escape_introducer)
+}
+
+fn contains_evasion_seq(s: &str) -> bool {
+    s.contains('\x1b')
+        || s.chars()
+            .any(|c| is_invisible_evasion_char(c) || is_c1_escape_introducer(c))
+}
+
+fn parse_csi_body(bytes: &[u8], body_start: usize) -> Option<usize> {
+    let mut i = body_start;
+    let mut params = 0usize;
+    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+        params += 1;
+        if params > MAX_ANSI_CSI_PARAMS {
+            return None;
+        }
+        i += 1;
+    }
+    let mut inter = 0usize;
+    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+        inter += 1;
+        if inter > MAX_ANSI_CSI_INTERMEDIATES {
+            return None;
+        }
+        i += 1;
+    }
+    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+        Some(i + 1 - body_start)
+    } else {
+        None
+    }
+}
+
+fn parse_string_terminated(bytes: &[u8], body_start: usize, allow_bel: bool) -> Option<usize> {
+    let mut i = body_start;
+    let limit = bytes
+        .len()
+        .min(body_start.saturating_add(MAX_ANSI_STRING_PAYLOAD));
+    while i < limit {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' || b == 0 {
+            return None;
+        }
+        if allow_bel && b == 0x07 {
+            return Some(i + 1 - body_start);
+        }
+        if b == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+            return Some(i + 2 - body_start);
+        }
+        // C1 ST (\u{009C} -> 0xC2 0x9C)
+        if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9C {
+            return Some(i + 2 - body_start);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses a valid, bounded 7-bit or C1 ANSI/OSC/DCS/SOS/PM/APC/ESC sequence starting at `bytes[start]`.
+/// Returns `Some(byte_len)` only for complete, well-formed sequences; malformed/unterminated sequences
+/// return `None` so they never swallow arbitrary subsequent content.
+pub fn parse_ansi_escape_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() {
+        return None;
+    }
+    if bytes[start] == 0x1B {
+        if start + 1 >= bytes.len() {
+            return None;
+        }
+        let next = bytes[start + 1];
+        match next {
+            b'[' => parse_csi_body(bytes, start + 2).map(|n| 2 + n),
+            b']' => parse_string_terminated(bytes, start + 2, true).map(|n| 2 + n),
+            b'P' | b'X' | b'^' | b'_' => {
+                parse_string_terminated(bytes, start + 2, false).map(|n| 2 + n)
+            }
+            0x20..=0x2F => {
+                let mut i = start + 1;
+                let mut inter = 0usize;
+                while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+                    inter += 1;
+                    if inter > 4 {
+                        return None;
                     }
-                    continue;
+                    i += 1;
+                }
+                if i < bytes.len() && (0x30..=0x7E).contains(&bytes[i]) {
+                    Some(i + 1 - start)
+                } else {
+                    None
                 }
             }
+            0x40..=0x7E => Some(2),
+            _ => None,
         }
-        out.push(c);
+    } else if bytes[start] == 0xC2 && start + 1 < bytes.len() {
+        match bytes[start + 1] {
+            0x9B => parse_csi_body(bytes, start + 2).map(|n| 2 + n),
+            0x9D => parse_string_terminated(bytes, start + 2, true).map(|n| 2 + n),
+            0x90 | 0x98 | 0x9E | 0x9F => {
+                parse_string_terminated(bytes, start + 2, false).map(|n| 2 + n)
+            }
+            0x9C => Some(2),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Strips ANSI/OSC/C1 escape sequences and invisible Unicode evasion characters in a single bounded pass
+/// while building a delta-jump table `(norm_byte_pos, cumulative_skipped_orig_bytes)` for exact redaction.
+fn strip_evasion_seqs_with_map(s: &str) -> (String, Vec<(usize, usize)>) {
+    let bytes = s.as_bytes();
+    let mut normalized = String::with_capacity(s.len());
+    let mut jumps: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut skipped_bytes = 0usize;
+    let mut i = 0usize;
+
+    let mut record_skip = |norm_pos: usize, skip_len: usize| {
+        skipped_bytes += skip_len;
+        if let Some(last) = jumps.last_mut() {
+            if last.0 == norm_pos {
+                last.1 = skipped_bytes;
+            } else {
+                jumps.push((norm_pos, skipped_bytes));
+            }
+        }
+    };
+
+    while i < bytes.len() {
+        if let Some(seq_len) = parse_ansi_escape_len(bytes, i) {
+            record_skip(normalized.len(), seq_len);
+            i += seq_len;
+            continue;
+        }
+        if bytes[i] == 0x1B {
+            let skip_len = if i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'[' | b']' | b'P' | b'X' | b'^' | b'_')
+            {
+                2
+            } else {
+                1
+            };
+            record_skip(normalized.len(), skip_len);
+            i += skip_len;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if is_invisible_evasion_char(ch) || is_c1_escape_introducer(ch) {
+            record_skip(normalized.len(), ch_len);
+        } else {
+            normalized.push(ch);
+        }
+        i += ch_len;
+    }
+
+    (normalized, jumps)
+}
+
+/// Strips standard and extended ANSI/OSC/C1 terminal control sequences
+/// to prevent evasion of pattern detection via terminal styling or control artifacts.
+pub fn strip_ansi_escapes(s: &str) -> String {
+    if !contains_ansi_or_c1(s) {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(seq_len) = parse_ansi_escape_len(bytes, i) {
+            i += seq_len;
+            continue;
+        }
+        if bytes[i] == 0x1B {
+            i += if i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'[' | b']' | b'P' | b'X' | b'^' | b'_')
+            {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        if !is_c1_escape_introducer(ch) {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
     }
     out
 }
@@ -119,79 +333,176 @@ impl SecretGuardEngine {
         }
     }
 
+    pub fn with_whitelist(mut self, whitelist: Vec<String>) -> Self {
+        self.whitelist = whitelist;
+        self
+    }
+
     pub fn patterns_len(&self) -> usize {
         self.patterns.len()
     }
 
+    fn is_token_whitelisted(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        self.whitelist
+            .iter()
+            .any(|w| !w.is_empty() && (candidate == w || trimmed == w))
+    }
+
     /// Fast scan, sanitize (with redaction masks), and generate format-preserving synthetic mocks.
     pub fn scan_and_sanitize(&self, input: &str) -> ScanResult {
-        // Fast-path whitelist check
-        for w in &self.whitelist {
-            if !w.is_empty() && (input.trim() == w || input.contains(w)) {
-                return ScanResult {
-                    has_secret: false,
-                    sanitized_text: input.to_string(),
-                    synthetic_text: input.to_string(),
-                    matched_rules: Vec::new(),
-                    redacted_pairs: Vec::new(),
-                    findings: Vec::new(),
-                };
-            }
-        }
-
         let mut sanitized = input.to_string();
         let mut synthetic = input.to_string();
         let mut matched_rules = Vec::new();
         let mut redacted_pairs = Vec::new();
         let mut findings = Vec::new();
 
-        // Tier 1: High-confidence structured patterns
+        // Tier 1: High-confidence structured patterns (with ANSI/OSC + invisible-Unicode normalization + mapped redaction)
+        let mut norm_cache = if contains_evasion_seq(&sanitized) {
+            Some(strip_evasion_seqs_with_map(&sanitized))
+        } else {
+            None
+        };
+
         for p in &self.patterns {
-            if p.regex.is_match(&sanitized) {
-                matched_rules.push(p.name.to_string());
-                for m in p.regex.find_iter(&sanitized) {
-                    let matched = m.as_str().to_string();
-                    redacted_pairs.push((matched, "[REDACTED]".to_string()));
+            let matches_to_redact: Vec<(usize, usize, String, String)> = match &norm_cache {
+                None => p
+                    .regex
+                    .find_iter(&sanitized)
+                    .filter(|m| !self.is_token_whitelisted(m.as_str()))
+                    .map(|m| {
+                        let s = m.as_str().to_string();
+                        (m.start(), m.end(), s.clone(), s)
+                    })
+                    .collect(),
+                Some((norm, jumps)) => p
+                    .regex
+                    .find_iter(norm)
+                    .filter_map(|m| {
+                        let norm_matched = m.as_str();
+                        let (orig_start, orig_end) =
+                            map_norm_range_to_orig(jumps, m.start(), m.end());
+                        let orig_matched = sanitized.get(orig_start..orig_end)?;
+                        if self.is_token_whitelisted(norm_matched)
+                            || self.is_token_whitelisted(orig_matched)
+                        {
+                            None
+                        } else {
+                            Some((
+                                orig_start,
+                                orig_end,
+                                orig_matched.to_string(),
+                                norm_matched.to_string(),
+                            ))
+                        }
+                    })
+                    .collect(),
+            };
+
+            if !matches_to_redact.is_empty() {
+                let any_ansi = matches_to_redact
+                    .iter()
+                    .any(|(_, _, orig, _)| contains_ansi_or_c1(orig));
+                let rule_label = if any_ansi {
+                    format!("ANSI-Obfuscated ({})", p.name)
+                } else {
+                    p.name.to_string()
+                };
+                matched_rules.push(rule_label.clone());
+                for &(start, end, ref orig_matched, _) in &matches_to_redact {
+                    redacted_pairs.push((orig_matched.clone(), "[REDACTED]".to_string()));
                     findings.push(FindingMatch {
                         rule_id: p.rule_id.to_string(),
-                        rule_name: p.name.to_string(),
+                        rule_name: rule_label.clone(),
                         severity: p.severity,
                         confidence: Confidence::High,
                         reason: format!("Matched provider pattern: {}", p.description),
-                        start: m.start(),
-                        end: m.end(),
+                        start,
+                        end,
                     });
                 }
-                sanitized = p.regex.replace_all(&sanitized, "[REDACTED]").to_string();
 
-                synthetic = p
-                    .regex
-                    .replace_all(&synthetic, |caps: &regex::Captures| {
-                        let matched = &caps[0];
-                        generate_synthetic_token(p.name, matched)
-                    })
-                    .to_string();
+                // Apply non-overlapping replacements right-to-left on original `sanitized` and `synthetic`
+                let mut sorted = matches_to_redact;
+                sorted.sort_by_key(|m| std::cmp::Reverse(m.0));
+                let mut prev_start = usize::MAX;
+                for (orig_start, orig_end, orig_matched, norm_matched) in sorted {
+                    if orig_end > prev_start || orig_end > sanitized.len() || orig_start > orig_end
+                    {
+                        continue;
+                    }
+                    prev_start = orig_start;
+                    sanitized.replace_range(orig_start..orig_end, "[REDACTED]");
+                    let mock_val = generate_synthetic_token(p.name, &norm_matched);
+                    synthetic = synthetic.replace(&orig_matched, &mock_val);
+                }
+
+                if norm_cache.is_some() {
+                    norm_cache = if contains_evasion_seq(&sanitized) {
+                        Some(strip_evasion_seqs_with_map(&sanitized))
+                    } else {
+                        None
+                    };
+                }
             }
         }
 
         // Tier 2: Contextual entropy (catches passwords, random JWTs, unknown tokens)
-        let mut entropy_hits = scan_contextual_entropy_detailed(&sanitized);
+        let mut entropy_hits: Vec<(usize, usize, String, Confidence, String)> =
+            if contains_evasion_seq(&sanitized) {
+                let (norm, jumps) = strip_evasion_seqs_with_map(&sanitized);
+                scan_contextual_entropy_detailed(&norm)
+                    .into_iter()
+                    .filter_map(|hit| {
+                        let (orig_start, orig_end) =
+                            map_norm_range_to_orig(&jumps, hit.start, hit.end);
+                        let orig_val = sanitized.get(orig_start..orig_end)?;
+                        if self.is_token_whitelisted(&hit.value)
+                            || self.is_token_whitelisted(orig_val)
+                        {
+                            None
+                        } else {
+                            Some((
+                                orig_start,
+                                orig_end,
+                                orig_val.to_string(),
+                                hit.confidence,
+                                hit.reason,
+                            ))
+                        }
+                    })
+                    .collect()
+            } else {
+                scan_contextual_entropy_detailed(&sanitized)
+                    .into_iter()
+                    .filter(|hit| !self.is_token_whitelisted(&hit.value))
+                    .map(|hit| (hit.start, hit.end, hit.value, hit.confidence, hit.reason))
+                    .collect()
+            };
         if !entropy_hits.is_empty() {
-            matched_rules.push("Contextual Entropy Password/Token".to_string());
+            let any_ansi = entropy_hits
+                .iter()
+                .any(|(_, _, orig, _, _)| contains_ansi_or_c1(orig));
+            if any_ansi {
+                matched_rules
+                    .push("ANSI-Obfuscated (Contextual Entropy Password/Token)".to_string());
+            } else {
+                matched_rules.push("Contextual Entropy Password/Token".to_string());
+            }
             // Sort descending by start byte offset so in-place range replacements don't shift earlier offsets
-            entropy_hits.sort_by_key(|a| std::cmp::Reverse(a.start));
+            entropy_hits.sort_by_key(|a| std::cmp::Reverse(a.0));
             let mut prev_start = usize::MAX;
-            for hit in entropy_hits {
-                if hit.end > prev_start || hit.end > sanitized.len() || hit.start > hit.end {
+            for (orig_start, orig_end, orig_val, confidence, reason) in entropy_hits {
+                if orig_end > prev_start || orig_end > sanitized.len() || orig_start > orig_end {
                     continue;
                 }
-                prev_start = hit.start;
-                let mock_val = generate_synthetic_token("Entropy", &hit.value);
+                prev_start = orig_start;
+                let mock_val = generate_synthetic_token("Entropy", &orig_val);
                 let masked = "[REDACTED]".to_string();
-                redacted_pairs.push((hit.value.clone(), masked.clone()));
-                sanitized.replace_range(hit.start..hit.end, &masked);
-                synthetic = synthetic.replace(&hit.value, &mock_val);
-                let sev = match hit.confidence {
+                redacted_pairs.push((orig_val.clone(), masked.clone()));
+                sanitized.replace_range(orig_start..orig_end, &masked);
+                synthetic = synthetic.replace(&orig_val, &mock_val);
+                let sev = match confidence {
                     Confidence::High => Severity::High,
                     Confidence::Medium => Severity::Medium,
                     Confidence::Low => Severity::Low,
@@ -200,21 +511,43 @@ impl SecretGuardEngine {
                     rule_id: "SG100".to_string(),
                     rule_name: "Contextual Entropy Password/Token".to_string(),
                     severity: sev,
-                    confidence: hit.confidence,
-                    reason: hit.reason,
-                    start: hit.start,
-                    end: hit.end,
+                    confidence,
+                    reason,
+                    start: orig_start,
+                    end: orig_end,
                 });
             }
         }
 
         // Tier 3: In-Memory Encoded Secret Inspection (Base64 & URL percent-encoding)
-        let encoded_candidates = encoding::find_encoded_candidates(input);
+        let tier3_norm_map = if contains_ansi_or_c1(&sanitized) {
+            Some(strip_evasion_seqs_with_map(&sanitized))
+        } else {
+            None
+        };
+        let encoded_candidates = match &tier3_norm_map {
+            Some((norm, _)) => encoding::find_encoded_candidates(norm),
+            None => encoding::find_encoded_candidates(input),
+        };
         for (encoded_str, decoded_str) in encoded_candidates {
+            let decoded_norm = if contains_evasion_seq(&decoded_str) {
+                strip_evasion_seqs_with_map(&decoded_str).0
+            } else {
+                decoded_str.clone()
+            };
+            if self.is_token_whitelisted(&encoded_str)
+                || self.is_token_whitelisted(&decoded_str)
+                || self.is_token_whitelisted(&decoded_norm)
+            {
+                continue;
+            }
             let mut detected_rule = None;
             let mut detected_conf = Confidence::Medium;
             for p in &self.patterns {
-                if p.regex.is_match(&decoded_str) {
+                if p.regex
+                    .find_iter(&decoded_norm)
+                    .any(|m| !self.is_token_whitelisted(m.as_str()))
+                {
                     detected_rule = Some(format!("Encoded ({})", p.name));
                     detected_conf = Confidence::High;
                     break;
@@ -223,8 +556,11 @@ impl SecretGuardEngine {
 
             // Also check if decoded string contains contextual entropy or high-risk password/token
             if detected_rule.is_none() {
-                let hits = scan_contextual_entropy(&decoded_str);
-                let lower = decoded_str.to_lowercase();
+                let hits: Vec<(String, usize, usize)> = scan_contextual_entropy(&decoded_norm)
+                    .into_iter()
+                    .filter(|(val, _, _)| !self.is_token_whitelisted(val))
+                    .collect();
+                let lower = decoded_norm.to_lowercase();
                 let is_basic_auth = if let Some((user, pass)) = decoded_str.split_once(':') {
                     !user.is_empty()
                         && !pass.is_empty()
@@ -232,7 +568,10 @@ impl SecretGuardEngine {
                         && !pass.contains(char::is_whitespace)
                         && !user.contains('/')
                         && !user.contains('<')
-                        && (pass.len() >= 6 || !scan_contextual_entropy(pass).is_empty())
+                        && (pass.len() >= 6
+                            || scan_contextual_entropy(pass)
+                                .into_iter()
+                                .any(|(val, _, _)| !self.is_token_whitelisted(&val)))
                         && (lower.contains("pass")
                             || lower.contains("secret")
                             || input.to_lowercase().contains("basic")
@@ -253,11 +592,28 @@ impl SecretGuardEngine {
             if let Some(rule) = detected_rule {
                 matched_rules.push(rule.clone());
                 let mask = "[REDACTED_ENCODED_SECRET]".to_string();
-                let start = input.find(&encoded_str).unwrap_or(0);
-                let end = start + encoded_str.len();
-                redacted_pairs.push((encoded_str.clone(), mask.clone()));
-                sanitized = sanitized.replace(&encoded_str, &mask);
-                synthetic = synthetic.replace(&encoded_str, "[SYNTHETIC_MOCK_ENCODED_TOKEN]");
+                let (orig_encoded, start, end) = match &tier3_norm_map {
+                    Some((norm, jumps)) => {
+                        if let Some(ns) = norm.find(&encoded_str) {
+                            let (os, oe) =
+                                map_norm_range_to_orig(jumps, ns, ns + encoded_str.len());
+                            if let Some(slice) = sanitized.get(os..oe) {
+                                (slice.to_string(), os, oe)
+                            } else {
+                                (encoded_str.clone(), 0, 0)
+                            }
+                        } else {
+                            (encoded_str.clone(), 0, 0)
+                        }
+                    }
+                    None => {
+                        let s = input.find(&encoded_str).unwrap_or(0);
+                        (encoded_str.clone(), s, s + encoded_str.len())
+                    }
+                };
+                redacted_pairs.push((orig_encoded.clone(), mask.clone()));
+                sanitized = sanitized.replace(&orig_encoded, &mask);
+                synthetic = synthetic.replace(&orig_encoded, "[SYNTHETIC_MOCK_ENCODED_TOKEN]");
                 findings.push(FindingMatch {
                     rule_id: "SG200".to_string(),
                     rule_name: rule,
@@ -268,32 +624,6 @@ impl SecretGuardEngine {
                     start,
                     end,
                 });
-            }
-        }
-
-        // Tier 4: ANSI Terminal Escape Sequence Evasion Inspection
-        if input.contains('\x1b') {
-            let stripped_ansi = strip_ansi_escapes(input);
-            for p in &self.patterns {
-                if p.regex.is_match(&stripped_ansi)
-                    && !matched_rules.iter().any(|r| r.contains(p.name))
-                {
-                    let rule_name = format!("ANSI-Obfuscated ({})", p.name);
-                    matched_rules.push(rule_name.clone());
-                    sanitized = "[REDACTED_ANSI_SECRET]".to_string();
-                    synthetic = "[SYNTHETIC_MOCK_ANSI_TOKEN]".to_string();
-                    findings.push(FindingMatch {
-                        rule_id: "SG300".to_string(),
-                        rule_name,
-                        severity: Severity::High,
-                        confidence: Confidence::High,
-                        reason: "ANSI escape sequence obfuscating structured credential"
-                            .to_string(),
-                        start: 0,
-                        end: input.len(),
-                    });
-                    break;
-                }
             }
         }
 

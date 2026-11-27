@@ -389,3 +389,355 @@ fn test_nul_byte_and_bomless_utf16_adversarial_bypass_remediation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_invisible_unicode_p5_02_evasion_and_mapped_redaction() {
+    let openai = common::synth_openai_key();
+    let aws = format!("AKIA{}", "9X8Y7Z6W5V4U3T2S");
+    let gh = common::synth_github_token();
+    let whitelisted = ["AKIA", "SAFE_WHITELIST_02"].concat();
+
+    let engine = SecretGuardEngine::new().with_whitelist(vec![whitelisted.clone()]);
+
+    // A: OpenAI with U+200B ZERO WIDTH SPACE
+    let oai_zwsp = format!(
+        "OPENAI_API_KEY={}\u{200B}{}!\n",
+        &openai[..10],
+        &openai[10..]
+    );
+    let res_a = engine.scan_and_sanitize(&oai_zwsp);
+    assert!(res_a.has_secret);
+    assert_eq!(res_a.sanitized_text, "OPENAI_API_KEY=[REDACTED]!\n");
+
+    // B: AWS with U+200C ZERO WIDTH NON-JOINER
+    let aws_zwnj = format!("AWS={}\u{200C}{} # keep\n", &aws[..6], &aws[6..]);
+    let res_b = engine.scan_and_sanitize(&aws_zwnj);
+    assert!(res_b.has_secret);
+    assert_eq!(res_b.sanitized_text, "AWS=[REDACTED] # keep\n");
+
+    // C: GitHub token with U+200D ZERO WIDTH JOINER
+    let gh_zwj = format!("GH={}\u{200D}{}\n", &gh[..8], &gh[8..]);
+    let res_c = engine.scan_and_sanitize(&gh_zwj);
+    assert!(res_c.has_secret);
+    assert_eq!(res_c.sanitized_text, "GH=[REDACTED]\n");
+
+    // D: U+FEFF inside token
+    let feff = format!("K={}\u{FEFF}{}\n", &openai[..8], &openai[8..]);
+    let res_d = engine.scan_and_sanitize(&feff);
+    assert!(res_d.has_secret);
+    assert_eq!(res_d.sanitized_text, "K=[REDACTED]\n");
+
+    // E: U+00AD SOFT HYPHEN inside token
+    let shy = format!("K={}\u{00AD}{}\n", &aws[..5], &aws[5..]);
+    let res_e = engine.scan_and_sanitize(&shy);
+    assert!(res_e.has_secret);
+    assert_eq!(res_e.sanitized_text, "K=[REDACTED]\n");
+
+    // F & G & H & I & J: Multiple invisible chars in one token, multiple credentials,
+    // legitimate Unicode preserved, exact redaction, and whitelist preserved without bypassing others
+    let obf_oai = format!(
+        "{}\u{200B}{}\u{200C}{}\u{00AD}{}",
+        &openai[..4],
+        &openai[4..12],
+        &openai[12..20],
+        &openai[20..],
+    );
+    let obf_aws = format!("{}\u{200D}{}", &aws[..6], &aws[6..]);
+    let complex = format!(
+        "label=\"café 日本語 🚀 ключ\"\nSAFE={}\nA={}\nB={}\n",
+        whitelisted, obf_oai, obf_aws,
+    );
+    let res_complex = engine.scan_and_sanitize(&complex);
+    assert!(res_complex.has_secret);
+    assert!(res_complex.sanitized_text.contains("café 日本語 🚀 ключ"));
+    assert!(res_complex.sanitized_text.contains(&whitelisted));
+    assert!(!res_complex.sanitized_text.contains(&openai[12..20]));
+    assert!(!res_complex.sanitized_text.contains(&aws[6..]));
+    assert!(!res_complex.synthetic_text.contains(&obf_oai));
+    assert!(!res_complex.synthetic_text.contains(&obf_aws));
+    assert_eq!(
+        res_complex.sanitized_text,
+        format!(
+            "label=\"café 日本語 🚀 ключ\"\nSAFE={}\nA=[REDACTED]\nB=[REDACTED]\n",
+            whitelisted
+        )
+    );
+
+    // K: Clean legitimate Unicode containing ZWJ family emoji and ZWNJ Persian script
+    let clean_zwj = "team=\"👨\u{200D}👩\u{200D}👧\u{200D}👦\" note=\"می\u{200C}خواهم\"\n";
+    let res_clean_zwj = engine.scan_and_sanitize(clean_zwj);
+    assert!(!res_clean_zwj.has_secret);
+    assert_eq!(res_clean_zwj.sanitized_text, clean_zwj);
+
+    // L: Invisible characters immediately before and after a synthetic credential
+    let boundary_obf = format!("\u{200B}{}\u{200B}{}\u{200C}", &openai[..8], &openai[8..]);
+    let res_boundary = engine.scan_and_sanitize(&boundary_obf);
+    assert!(res_boundary.has_secret);
+    assert_eq!(res_boundary.sanitized_text, "\u{200B}[REDACTED]\u{200C}");
+    assert!(!res_boundary.synthetic_text.contains(&openai[8..]));
+}
+
+fn encode_b64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn test_combined_tier1_tier2_tier3_invisible_unicode_and_whitelist_redaction() {
+    let whitelisted = ["wl_", "exact_", "safe_", "token_", "998877"].concat();
+    let engine = SecretGuardEngine::new().with_whitelist(vec![whitelisted.clone()]);
+
+    let tier1_raw = common::synth_openai_key();
+    let tier1_obf = format!(
+        "{}\u{200B}{}\u{00AD}{}",
+        &tier1_raw[..6],
+        &tier1_raw[6..16],
+        &tier1_raw[16..]
+    );
+
+    let tier2_raw = common::synth_entropy_pass();
+    let tier2_obf = format!("{}\u{200C}{}", &tier2_raw[..5], &tier2_raw[5..]);
+
+    let tier3_raw = common::synth_github_token();
+    let tier3_inner_obf = format!("{}\u{200D}{}", &tier3_raw[..8], &tier3_raw[8..]);
+    let tier3_b64 = encode_b64(tier3_inner_obf.as_bytes());
+
+    let multiline = format!(
+        "SAFE={}\nT1={}\npassword = \"{}\"\necho {} | base64 -d\n",
+        whitelisted, tier1_obf, tier2_obf, tier3_b64
+    );
+
+    let res = engine.scan_and_sanitize(&multiline);
+    assert!(res.has_secret);
+    assert!(
+        res.matched_rules.iter().any(|r| r.contains("OpenAI")),
+        "expected Tier 1 match in {:?}",
+        res.matched_rules
+    );
+    assert!(
+        res.matched_rules
+            .iter()
+            .any(|r| r.contains("Contextual Entropy")),
+        "expected Tier 2 match in {:?}",
+        res.matched_rules
+    );
+    assert!(
+        res.matched_rules.iter().any(|r| r.contains("Encoded")),
+        "expected Tier 3 match in {:?}",
+        res.matched_rules
+    );
+
+    let expected_prefix = format!(
+        "SAFE={}\nT1=[REDACTED]\npassword = \"[REDACTED]\"\necho [REDACTED_ENCODED_SECRET]",
+        whitelisted
+    );
+    assert!(
+        res.sanitized_text.starts_with(&expected_prefix),
+        "unexpected sanitized_text: {}",
+        res.sanitized_text
+    );
+    assert!(!res.sanitized_text.contains(&tier3_b64[..16]));
+    assert!(!res.sanitized_text.contains(&tier1_raw[6..16]));
+    assert!(!res.sanitized_text.contains(&tier2_raw[5..]));
+    assert!(!res.sanitized_text.contains(&tier3_b64));
+    assert!(!res.synthetic_text.contains(&tier1_obf));
+    assert!(!res.synthetic_text.contains(&tier2_obf));
+    assert!(!res.synthetic_text.contains(&tier3_b64));
+}
+
+#[test]
+fn test_sg_p5_06_ansi_osc_c1_dcs_malformed_tiers_and_exact_redaction() {
+    let whitelisted = ["wl_", "ansi_", "safe_", "778899"].concat();
+    let engine = SecretGuardEngine::new().with_whitelist(vec![whitelisted.clone()]);
+
+    let openai = common::synth_openai_key();
+    let aws = format!("AKIA{}", "9X8Y7Z6W5V4U3T2S");
+    let pass = common::synth_entropy_pass();
+
+    // 1. OSC 8 (BEL and ST) + OSC 52
+    let osc8_bel = format!(
+        "K=\x1b]8;;https://example.com\x07{}{}\x1b]8;;\x07",
+        &openai[..8],
+        &openai[8..]
+    );
+    let res_osc8_bel = engine.scan_and_sanitize(&osc8_bel);
+    assert!(res_osc8_bel.has_secret);
+    assert!(!res_osc8_bel.sanitized_text.contains(&openai[8..]));
+
+    let osc8_st = format!(
+        "K={}\x1b]8;;https://example.com\x1b\\{}\x1b]8;;\x1b\\",
+        &openai[..8],
+        &openai[8..]
+    );
+    let res_osc8_st = engine.scan_and_sanitize(&osc8_st);
+    assert!(res_osc8_st.has_secret);
+    assert!(!res_osc8_st.sanitized_text.contains(&openai[8..]));
+
+    let osc52 = format!("K={}\x1b]52;c;AAAA\x07{}", &openai[..8], &openai[8..]);
+    let res_osc52 = engine.scan_and_sanitize(&osc52);
+    assert!(res_osc52.has_secret);
+    assert!(!res_osc52.sanitized_text.contains(&openai[8..]));
+
+    // 2. C1 CSI (\u{009B}) and C1 OSC (\u{009D}...\u{009C})
+    let c1_csi = format!("K={}\u{009B}31m{}\u{009B}0m", &openai[..8], &openai[8..]);
+    let res_c1_csi = engine.scan_and_sanitize(&c1_csi);
+    assert!(res_c1_csi.has_secret);
+    assert_eq!(res_c1_csi.sanitized_text, "K=[REDACTED]\u{009B}0m");
+
+    let c1_osc = format!("K={}\u{009D}8;;\u{009C}{}", &openai[..8], &openai[8..]);
+    let res_c1_osc = engine.scan_and_sanitize(&c1_osc);
+    assert!(res_c1_osc.has_secret);
+    assert_eq!(res_c1_osc.sanitized_text, "K=[REDACTED]");
+
+    // 3. DCS, SOS, PM, APC
+    for (intro, name) in [
+        ("\x1bP1$q\x1b\\", "DCS"),
+        ("\x1bXignored\x1b\\", "SOS"),
+        ("\x1b^private\x1b\\", "PM"),
+        ("\x1b_app\x1b\\", "APC"),
+    ] {
+        let input = format!("K={}{}{}", &aws[..4], intro, &aws[4..]);
+        let res = engine.scan_and_sanitize(&input);
+        assert!(res.has_secret, "{} must not evade detection", name);
+        assert_eq!(res.sanitized_text, "K=[REDACTED]");
+    }
+
+    // 4. 2-byte and 3-byte ESC sequences
+    let esc2 = format!("K={}\x1bM{}", &aws[..4], &aws[4..]);
+    assert_eq!(
+        engine.scan_and_sanitize(&esc2).sanitized_text,
+        "K=[REDACTED]"
+    );
+    let esc3 = format!("K={}\x1b(B{}", &aws[..4], &aws[4..]);
+    assert_eq!(
+        engine.scan_and_sanitize(&esc3).sanitized_text,
+        "K=[REDACTED]"
+    );
+
+    // 5. Malformed / incomplete CSI and OSC must NOT swallow subsequent lines/credentials
+    let malformed_csi = format!("broken=\x1b[31\nSAFE=ok\nK={}\n", aws);
+    let res_mal_csi = engine.scan_and_sanitize(&malformed_csi);
+    assert!(res_mal_csi.has_secret);
+    assert_eq!(
+        res_mal_csi.sanitized_text,
+        "broken=\x1b[31\nSAFE=ok\nK=[REDACTED]\n"
+    );
+
+    let malformed_osc = format!("broken=\x1b]8;;unterminated\nK={}\n", aws);
+    let res_mal_osc = engine.scan_and_sanitize(&malformed_osc);
+    assert!(res_mal_osc.has_secret);
+    assert_eq!(
+        res_mal_osc.sanitized_text,
+        "broken=\x1b]8;;unterminated\nK=[REDACTED]\n"
+    );
+
+    // 6. Contextual password (Tier 2) with ANSI inserted inside value
+    let tier2_ansi = format!("password = \"{}\x1b[31m{}\"", &pass[..5], &pass[5..]);
+    let res_t2 = engine.scan_and_sanitize(&tier2_ansi);
+    assert!(res_t2.has_secret);
+    assert_eq!(res_t2.sanitized_text, "password = \"[REDACTED]\"");
+
+    // 7. Base64 (Tier 3) with ANSI inserted inside the encoded token
+    let b64_openai = encode_b64(openai.as_bytes());
+    let tier3_ansi = format!(
+        "echo {}\x1b[31m{} | base64 -d",
+        &b64_openai[..12],
+        &b64_openai[12..]
+    );
+    let res_t3 = engine.scan_and_sanitize(&tier3_ansi);
+    assert!(res_t3.has_secret);
+    assert!(res_t3
+        .matched_rules
+        .iter()
+        .any(|r| r.contains("Encoded (OpenAI API Key)")));
+    assert!(!res_t3.sanitized_text.contains(&b64_openai[12..]));
+    assert!(res_t3.sanitized_text.contains("[REDACTED_ENCODED_SECRET]"));
+
+    // 8. Multiple credentials matching the same rule + ANSI + invisible Unicode + whitelist + preserved lines
+    let multi = format!(
+        "note=café 日本語 🚀\r\nSAFE={}\r\nK1={}\r\nK2={}\x1b[31m\u{200B}{}\u{200D}\x1b]8;;\x07{}\r\nend=true\r\n",
+        whitelisted,
+        openai,
+        &openai[..6],
+        &openai[6..16],
+        &openai[16..],
+    );
+    let res_multi = engine.scan_and_sanitize(&multi);
+    assert!(res_multi.has_secret);
+    assert_eq!(
+        res_multi.sanitized_text,
+        format!(
+            "note=café 日本語 🚀\r\nSAFE={}\r\nK1=[REDACTED]\r\nK2=[REDACTED]\r\nend=true\r\n",
+            whitelisted
+        )
+    );
+
+    // 9. Genuine binary data remains classified as binary
+    let binary_blob: Vec<u8> = vec![
+        0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, 0x03, 0x04, 0x05, 0x06, 0xFF, 0xFE, 0x00,
+        0x19, 0x18, 0x17,
+    ];
+    let (is_bin, _) = secretguard::scanner::decode_buffer_text(&binary_blob);
+    assert!(
+        is_bin,
+        "genuine binary blob must still be classified as binary"
+    );
+}
+
+#[test]
+fn test_sg_p5_06_secondary_nul_plus_ansi_not_misclassified_as_binary() {
+    let openai = common::synth_openai_key();
+    let engine = SecretGuardEngine::new();
+
+    // >10% NUL bytes + >5% recognized ANSI sequences + embedded synthetic OpenAI credential
+    let mut payload = vec![0u8; 80];
+    for _ in 0..35 {
+        payload.extend_from_slice(b"\x1b[31m\x1b[0m");
+    }
+    let body = format!("OPENAI_API_KEY={}\nSAFE=true\n", openai);
+    payload.extend_from_slice(body.as_bytes());
+
+    let (is_binary, text) = secretguard::scanner::decode_buffer_text(&payload);
+    assert!(
+        !is_binary,
+        "NUL-padded + ANSI-heavy text must not be misclassified as binary"
+    );
+    let res = engine.scan_and_sanitize(&text);
+    assert!(
+        res.has_secret,
+        "embedded synthetic credential must be detected"
+    );
+    assert!(res.sanitized_text.contains("[REDACTED]"));
+    assert!(!res.sanitized_text.contains(&openai[8..]));
+
+    // Genuine binary data with NUL and unrelated control bytes must remain binary
+    let mut genuine_bin = vec![0u8; 60];
+    genuine_bin.extend_from_slice(&[
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+        0x16, 0x17, 0x18, 0x19, 0x7F, 0xFF, 0xFE, b't', b'e', b's', b't',
+    ]);
+    let (is_bin, _) = secretguard::scanner::decode_buffer_text(&genuine_bin);
+    assert!(
+        is_bin,
+        "genuine binary data with NUL and unrelated control bytes must remain binary"
+    );
+}

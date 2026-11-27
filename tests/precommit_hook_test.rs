@@ -720,3 +720,270 @@ fn test_precommit_nul_byte_and_bomless_utf16_bypass_blocked() {
         );
     }
 }
+
+#[test]
+fn test_precommit_whitelist_does_not_bypass_staged_secret_or_break_partial_staging() {
+    let repo = TempRepo::new("whitelist_bypass");
+    let whitelisted = ["example_safe_", "token_1234567890"].concat();
+    let real_secret = synthetic_key();
+
+    fs::write(
+        repo.dir.join(".secretguard.toml"),
+        format!("whitelist = [\n    \"{}\",\n]\n", whitelisted),
+    )
+    .unwrap();
+    repo.git_ok(&["add", ".secretguard.toml"]);
+
+    // Staged file containing BOTH whitelisted string and synthetic secret -> MUST BE BLOCKED
+    fs::write(
+        repo.dir.join("mixed.env"),
+        format!("SAFE={}\nOPENAI_API_KEY={}\n", whitelisted, real_secret),
+    )
+    .unwrap();
+    repo.git_ok(&["add", "mixed.env"]);
+
+    let blocked = repo.git_with_path(
+        &["commit", "-m", "mixed whitelist"],
+        &path_with_test_binary(),
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && stderr.contains("[SecretGuard] Git commit blocked"),
+        "whitelisted string must not bypass staged secret detection, got: {}",
+        stderr
+    );
+    assert!(
+        !stderr.contains(&real_secret),
+        "diagnostic output must not expose synthetic secret"
+    );
+
+    // Partial staging: stage clean whitelisted-only version, keep secret unstaged -> MUST BE ALLOWED
+    fs::write(
+        repo.dir.join("mixed.env"),
+        format!("SAFE={}\n", whitelisted),
+    )
+    .unwrap();
+    repo.git_ok(&["add", "mixed.env"]);
+    fs::write(
+        repo.dir.join("mixed.env"),
+        format!("SAFE={}\nOPENAI_API_KEY={}\n", whitelisted, real_secret),
+    )
+    .unwrap();
+
+    let allowed = repo.git_with_path(
+        &["commit", "-m", "whitelisted staged only"],
+        &path_with_test_binary(),
+    );
+    assert!(
+        allowed.status.success(),
+        "whitelisted staged blob with unstaged-only secret must be allowed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
+fn test_precommit_invisible_unicode_p5_02_blocked_and_clean_unicode_allowed() {
+    let key = synthetic_key();
+
+    // Clean Unicode file -> ALLOWED
+    let repo_clean = TempRepo::new("unicode_clean");
+    fs::write(
+        repo_clean.dir.join("notes.txt"),
+        "title=café 日本語 🚀 ключ\n",
+    )
+    .unwrap();
+    repo_clean.git_ok(&["add", "notes.txt"]);
+    let out_clean =
+        repo_clean.git_with_path(&["commit", "-m", "clean unicode"], &path_with_test_binary());
+    assert!(
+        out_clean.status.success(),
+        "clean Unicode file must be allowed: {}",
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+
+    // Obfuscated synthetic key with U+200B, U+200C, U+200D, U+FEFF, U+00AD -> BLOCKED
+    let obfuscated = format!(
+        "OPENAI_API_KEY={}\u{200B}{}\u{200C}{}\u{200D}{}\u{FEFF}{}\u{00AD}{}\n",
+        &key[..4],
+        &key[4..8],
+        &key[8..12],
+        &key[12..16],
+        &key[16..24],
+        &key[24..],
+    );
+    fs::write(repo_clean.dir.join("unicode_leak.env"), &obfuscated).unwrap();
+    repo_clean.git_ok(&["add", "unicode_leak.env"]);
+    let out_blocked = repo_clean.git_with_path(
+        &["commit", "-m", "invisible unicode leak"],
+        &path_with_test_binary(),
+    );
+    let stderr = String::from_utf8_lossy(&out_blocked.stderr);
+    assert!(
+        !out_blocked.status.success() && stderr.contains("[SecretGuard] Git commit blocked"),
+        "invisible Unicode obfuscated secret must be blocked, got: {}",
+        stderr
+    );
+    assert!(
+        !stderr.contains(&key[16..24]),
+        "diagnostic output must not leak secret fragments"
+    );
+
+    // Partial staging: stage clean Unicode, leave obfuscated secret unstaged -> ALLOWED
+    fs::write(
+        repo_clean.dir.join("unicode_leak.env"),
+        "title=café 日本語 🚀\n",
+    )
+    .unwrap();
+    repo_clean.git_ok(&["add", "unicode_leak.env"]);
+    fs::write(repo_clean.dir.join("unicode_leak.env"), &obfuscated).unwrap();
+    let out_partial = repo_clean.git_with_path(
+        &["commit", "-m", "partial clean unicode"],
+        &path_with_test_binary(),
+    );
+    assert!(
+        out_partial.status.success(),
+        "unstaged invisible-Unicode secret must not block clean staged Unicode: {}",
+        String::from_utf8_lossy(&out_partial.stderr)
+    );
+}
+
+#[test]
+fn test_precommit_combined_utf16_whitelist_invisible_unicode_and_partial_staging() {
+    let repo = TempRepo::new("combined_utf16_wl_unicode");
+    let whitelisted = ["wl_", "safe_", "token_", "123456"].concat();
+    let real_secret = synthetic_key();
+
+    fs::write(
+        repo.dir.join(".secretguard.toml"),
+        format!("whitelist = [\n    \"{}\",\n]\n", whitelisted),
+    )
+    .unwrap();
+    repo.git_ok(&["add", ".secretguard.toml"]);
+
+    // UTF-16LE with BOM containing BOTH an exact-whitelisted token and an invisible-Unicode secret
+    let combined_text = format!(
+        "SAFE={}\nOPENAI_API_KEY={}\u{200B}{}\u{200D}{}\n",
+        whitelisted,
+        &real_secret[..6],
+        &real_secret[6..16],
+        &real_secret[16..],
+    );
+    let mut utf16le_bom = vec![0xFFu8, 0xFEu8];
+    for unit in combined_text.encode_utf16() {
+        utf16le_bom.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(repo.dir.join("utf16_mixed.env"), &utf16le_bom).unwrap();
+    repo.git_ok(&["add", "utf16_mixed.env"]);
+
+    let blocked = repo.git_with_path(
+        &["commit", "-m", "utf16 whitelist + invisible unicode"],
+        &path_with_test_binary(),
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && stderr.contains("[SecretGuard] Git commit blocked"),
+        "UTF-16LE staged blob with whitelist + invisible-Unicode secret must be blocked, got: {}",
+        stderr
+    );
+    assert!(
+        !stderr.contains(&real_secret[6..16]),
+        "diagnostic output must not leak secret fragments"
+    );
+
+    // Partial staging: stage UTF-16LE whitelisted-only content, keep secret unstaged -> ALLOWED
+    let clean_text = format!("SAFE={}\n", whitelisted);
+    let mut clean_utf16le = vec![0xFFu8, 0xFEu8];
+    for unit in clean_text.encode_utf16() {
+        clean_utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(repo.dir.join("utf16_mixed.env"), &clean_utf16le).unwrap();
+    repo.git_ok(&["add", "utf16_mixed.env"]);
+    fs::write(repo.dir.join("utf16_mixed.env"), &utf16le_bom).unwrap();
+
+    let allowed = repo.git_with_path(
+        &["commit", "-m", "utf16 whitelisted staged only"],
+        &path_with_test_binary(),
+    );
+    assert!(
+        allowed.status.success(),
+        "UTF-16LE whitelisted staged blob with unstaged secret must be allowed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
+fn test_precommit_ansi_heavy_env_file_detected_and_blocked() {
+    let repo = TempRepo::new("ansi_heavy_env");
+    let real_secret = synthetic_key();
+
+    // Build an ANSI-heavy .env (>15% ESC/control bytes) that would trigger binary skip if ESC weren't exempted
+    let mut padding = String::new();
+    for _ in 0..40 {
+        padding.push_str("\x1b[31m\x1b[0m");
+    }
+    let ansi_env = format!(
+        "{}\nOPENAI_API_KEY={}\x1b[32m{}\x1b[0m\n",
+        padding,
+        &real_secret[..8],
+        &real_secret[8..],
+    );
+    fs::write(repo.dir.join("ansi.env"), &ansi_env).unwrap();
+    repo.git_ok(&["add", "ansi.env"]);
+
+    let blocked = repo.git_with_path(
+        &["commit", "-m", "ansi heavy env"],
+        &path_with_test_binary(),
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && stderr.contains("[SecretGuard] Git commit blocked"),
+        "ANSI-heavy .env with secret must not be skipped as binary, got: {}",
+        stderr
+    );
+    assert!(!stderr.contains(&real_secret[8..]));
+
+    // Partial staging: stage ANSI-heavy clean text, leave secret unstaged -> ALLOWED
+    let clean_ansi = format!("{}\nSAFE=ok\n", padding);
+    fs::write(repo.dir.join("ansi.env"), &clean_ansi).unwrap();
+    repo.git_ok(&["add", "ansi.env"]);
+    fs::write(repo.dir.join("ansi.env"), &ansi_env).unwrap();
+
+    let allowed = repo.git_with_path(
+        &["commit", "-m", "ansi heavy clean staged"],
+        &path_with_test_binary(),
+    );
+    assert!(
+        allowed.status.success(),
+        "clean ANSI-heavy staged .env must be allowed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
+fn test_precommit_nul_plus_ansi_combined_env_blocked() {
+    let repo = TempRepo::new("nul_plus_ansi_env");
+    let real_secret = synthetic_key();
+
+    // >10% NUL bytes + >5% recognized ANSI sequences + synthetic OpenAI credential
+    let mut payload = vec![0u8; 80];
+    for _ in 0..35 {
+        payload.extend_from_slice(b"\x1b[31m\x1b[0m");
+    }
+    let body = format!("OPENAI_API_KEY={}\n", real_secret);
+    payload.extend_from_slice(body.as_bytes());
+
+    fs::write(repo.dir.join("nul_ansi.env"), &payload).unwrap();
+    repo.git_ok(&["add", "nul_ansi.env"]);
+
+    let blocked = repo.git_with_path(
+        &["commit", "-m", "nul plus ansi env"],
+        &path_with_test_binary(),
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && stderr.contains("[SecretGuard] Git commit blocked"),
+        "NUL + ANSI staged .env with secret must be blocked, got: {}",
+        stderr
+    );
+    assert!(!stderr.contains(&real_secret[8..]));
+}
