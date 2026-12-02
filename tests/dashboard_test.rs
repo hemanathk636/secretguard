@@ -524,27 +524,29 @@ fn test_http_worker_pool_saturation_returns_503() {
     let port = server.port();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    // Occupy all 16 worker threads + 16 queued slots with stalled connections (with margin)
-    let mut stalled = Vec::with_capacity(40);
-    for _ in 0..40 {
+    // Occupy all 16 worker threads + 16 queued slots with stalled connections
+    let mut stalled = Vec::with_capacity(36);
+    for _ in 0..36 {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         s.write_all(b"GET / HTTP/1.1\r\n").unwrap();
         s.flush().unwrap();
         stalled.push(s);
     }
 
-    // Give the accept loop a moment to dispatch/queue the connections
-    std::thread::sleep(Duration::from_millis(50));
-
-    // Next connection should receive immediate 503 Service Unavailable
-    let (code, headers, _) = send_raw_http(
-        port,
-        format!(
-            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-            port
-        )
-        .as_bytes(),
+    // Wait deterministically for the accept loop to saturate all 32 worker + queue slots
+    let req = format!(
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        port
     );
+    let mut last_resp = (0u16, String::new(), String::new());
+    for _ in 0..20 {
+        last_resp = send_raw_http(port, req.as_bytes());
+        if last_resp.0 == 503 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (code, headers, _) = last_resp;
     assert_eq!(code, 503);
     assert_security_headers(&headers);
 

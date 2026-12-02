@@ -1325,7 +1325,12 @@ fn main() {
             run_install_pre_commit(target, force);
         }
         "mcp" => {
-            secretguard::mcp::run_mcp_server(&engine);
+            let target_args = if args.len() >= 3 {
+                args[2..].to_vec()
+            } else {
+                Vec::new()
+            };
+            secretguard::mcp::run_mcp_server_cli(&engine, &target_args);
         }
         "agent-firewall" | "firewall" => {
             let target_args = if args.len() >= 3 {

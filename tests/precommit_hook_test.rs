@@ -84,10 +84,7 @@ impl Drop for TempRepo {
 fn path_with_test_binary() -> std::ffi::OsString {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_secretguard"));
     let bin_dir = bin.parent().expect("binary parent dir").to_path_buf();
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin_dir];
-    paths.extend(std::env::split_paths(&existing));
-    std::env::join_paths(paths).expect("join PATH")
+    path_without_secretguard(Some(&bin_dir))
 }
 
 fn path_without_secretguard(extra_dir: Option<&Path>) -> std::ffi::OsString {

@@ -1,3 +1,4 @@
+pub mod agent_session;
 pub mod audit;
 pub mod blastradius;
 pub mod broker;
@@ -31,8 +32,10 @@ pub mod shield;
 pub mod swapper;
 pub mod synthetic;
 pub mod timemachine;
+pub mod tool_auth;
 pub mod vault;
 pub mod verifier;
+pub mod workspace_fs;
 
 use entropy::{scan_contextual_entropy, scan_contextual_entropy_detailed};
 use patterns::get_high_confidence_patterns;

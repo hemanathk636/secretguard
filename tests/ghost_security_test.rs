@@ -9,9 +9,7 @@ use std::sync::Mutex;
 static GHOST_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 fn setup_ghost_env(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("sg_ghost_audit_{}_{}", name, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sg_ghost_audit_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     std::env::set_var("SECRETGUARD_DIR", &dir);

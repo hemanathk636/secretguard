@@ -210,8 +210,23 @@ impl IdentityContext {
 
 #[cfg(windows)]
 fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
+    let (path, exe_name, _) = query_windows_process_info_and_start_time(pid)?;
+    Ok((path, exe_name))
+}
+
+#[cfg(windows)]
+fn query_windows_process_info_and_start_time(
+    pid: u32,
+) -> Result<(PathBuf, String, Option<u64>), String> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::raw::HANDLE;
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -221,6 +236,13 @@ fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
             dwFlags: u32,
             lpExeName: *mut u16,
             lpdwSize: *mut u32,
+        ) -> i32;
+        fn GetProcessTimes(
+            hProcess: HANDLE,
+            lpCreationTime: *mut FileTime,
+            lpExitTime: *mut FileTime,
+            lpKernelTime: *mut FileTime,
+            lpUserTime: *mut FileTime,
         ) -> i32;
         fn CloseHandle(hObject: HANDLE) -> i32;
     }
@@ -238,6 +260,14 @@ fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
     let mut buf = vec![0u16; 1024];
     let mut size = buf.len() as u32;
     let res = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let times_ok =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+
     unsafe { CloseHandle(handle) };
 
     if res == 0 || size == 0 {
@@ -253,8 +283,13 @@ fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown.exe".to_string());
+    let start_time = if times_ok != 0 {
+        Some(((creation.high_date_time as u64) << 32) | (creation.low_date_time as u64))
+    } else {
+        None
+    };
 
-    Ok((path, exe_name))
+    Ok((path, exe_name, start_time))
 }
 
 #[cfg(windows)]
@@ -684,6 +719,51 @@ pub fn classify_requester(
     env_hints: &HashMap<String, String>,
 ) -> (RequesterType, TrustTier, u8) {
     classify_requester_with_hash(exe_name, None, lineage, is_tty, env_hints)
+}
+
+/// Queries the OS kernel for a process's immutable creation/start timestamp
+/// (100ns ticks on Windows, clock ticks since boot on Linux) to help detect
+/// PID reuse across time. Returns `None` if unavailable or unsupported.
+#[cfg(windows)]
+pub fn query_process_start_time(pid: u32) -> Option<u64> {
+    query_windows_process_info_and_start_time(pid)
+        .ok()
+        .and_then(|(_, _, start)| start)
+}
+
+/// Queries live process image path, binary SHA-256, and start timestamp.
+/// On Windows, image path and start timestamp are read from the same `OpenProcess`
+/// handle; on Linux, `/proc/<pid>/exe` and `/proc/<pid>/stat` are separate reads.
+pub fn query_live_process_snapshot(
+    pid: u32,
+) -> Result<(PathBuf, Option<String>, Option<u64>), String> {
+    #[cfg(windows)]
+    {
+        let (path, _name, start) = query_windows_process_info_and_start_time(pid)?;
+        let hash = compute_file_sha256(&path);
+        Ok((path, hash, start))
+    }
+    #[cfg(not(windows))]
+    {
+        let (path, _name) = query_process_info_by_pid(pid)?;
+        let hash = compute_file_sha256(&path);
+        let start = query_process_start_time(pid);
+        Ok((path, hash, start))
+    }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+pub fn query_process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after_comm = stat.get(rparen + 2..)?;
+    // Field 3 (state) is index 0 after ") ", so field 22 (starttime) is index 19.
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+#[cfg(not(any(windows, all(unix, target_os = "linux"))))]
+pub fn query_process_start_time(_pid: u32) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

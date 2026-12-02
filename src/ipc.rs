@@ -13,19 +13,21 @@
 //! - Real loopback socket IPC transport
 //! - All operations logged to tamper-evident audit ledger
 
+use crate::agent_session::{
+    AgentIdentity, AgentSessionError, AgentSessionManager, SessionLimits, SessionValidationContext,
+};
 use crate::broker::SecurityBroker;
 use crate::identity::{IdentityContext, RequesterType};
 use crate::policy::{AuthorizationDecision, OperationRequest, OperationType};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Maximum allowed IPC JSON request line size (64 KiB) to prevent memory exhaustion DoS
@@ -58,6 +60,8 @@ pub enum IpcMessage {
         credential_name: String,
         operation: String,
         target_resource: String,
+        #[serde(default)]
+        sequence: Option<u64>,
     },
     /// Authorization decision returned by the broker
     AuthorizeResponse {
@@ -72,6 +76,8 @@ pub enum IpcMessage {
         credential_name: String,
         operation: String,
         target_resource: String,
+        #[serde(default)]
+        sequence: Option<u64>,
     },
     /// Delegated execution response with masked/scrubbed secrets
     DelegatedCallResponse {
@@ -79,6 +85,21 @@ pub enum IpcMessage {
         body: Vec<u8>,
         scrubbed_count: usize,
         audit_sequence: u64,
+    },
+    /// Request structured tool-call authorization bound to an agent session
+    ToolAuthorizeRequest {
+        session_id: String,
+        sequence: u64,
+        action: crate::tool_auth::ToolAction,
+    },
+    /// Structured tool-call authorization decision returned by the broker
+    ToolAuthorizeResponse {
+        allowed: bool,
+        decision: String,
+        action_category: String,
+        rule_id: String,
+        audit_sequence: u64,
+        details: Option<String>,
     },
     /// Error message
     Error { code: i32, message: String },
@@ -101,7 +122,9 @@ pub struct AuthenticatedSession {
 pub struct IpcServer {
     pub broker: SecurityBroker,
     pub expected_token: String,
-    pub sessions: Arc<RwLock<HashMap<String, AuthenticatedSession>>>,
+    pub agent_sessions: Arc<AgentSessionManager>,
+    pub tool_auth: Arc<crate::tool_auth::ToolAuthorizationEngine>,
+    configured_workspace: Option<std::path::PathBuf>,
 }
 
 impl Default for IpcServer {
@@ -112,17 +135,117 @@ impl Default for IpcServer {
 
 impl IpcServer {
     pub fn try_new() -> Result<Self, String> {
+        Self::try_new_with_limits(SessionLimits::default())
+    }
+
+    pub fn try_new_with_limits(limits: SessionLimits) -> Result<Self, String> {
+        Self::try_new_with_workspace(limits, None)
+    }
+
+    /// Creates an IPC server bound to an optional explicit trusted workspace root.
+    ///
+    /// Precedence:
+    /// 1. Explicit `workspace` argument (`Some(...)`)
+    /// 2. `SECRETGUARD_WORKSPACE` environment variable (if set)
+    /// 3. Startup/peer `working_dir` at session creation
+    ///
+    /// All configured roots are canonicalized and validated against broad-root rules
+    /// fail-closed before the server accepts sessions.
+    pub fn try_new_with_workspace(
+        limits: SessionLimits,
+        workspace: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        Self::try_new_with_config(limits, workspace, None)
+    }
+
+    /// Creates an IPC server bound to an optional explicit trusted workspace root
+    /// and an optional explicit default `SessionCapability` for tool authorization.
+    ///
+    /// When `default_capability` is `None`, `ToolAuthPolicy::default()` (deny-all) is
+    /// used unless `SECRETGUARD_MCP_ALLOW_READ` / `SECRETGUARD_MCP_ALLOW_WRITE` are
+    /// explicitly set to `"1"` or `"true"`. Any invalid boolean value fails closed.
+    /// Shell execution and network egress always remain disabled by default.
+    pub fn try_new_with_config(
+        limits: SessionLimits,
+        workspace: Option<std::path::PathBuf>,
+        default_capability: Option<crate::tool_auth::SessionCapability>,
+    ) -> Result<Self, String> {
+        let configured_workspace = match workspace {
+            Some(ws) => Some(
+                crate::agent_session::validate_trusted_workspace_root(&ws).map_err(|e| {
+                    format!(
+                        "Security Fail-Closed: Invalid configured workspace root ({})",
+                        e
+                    )
+                })?,
+            ),
+            None => match std::env::var_os("SECRETGUARD_WORKSPACE") {
+                Some(env_ws) => {
+                    if env_ws.is_empty() {
+                        return Err(
+                            "Security Fail-Closed: SECRETGUARD_WORKSPACE is set but empty."
+                                .to_string(),
+                        );
+                    }
+                    Some(
+                        crate::agent_session::validate_trusted_workspace_root(
+                            std::path::Path::new(&env_ws),
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "Security Fail-Closed: Invalid SECRETGUARD_WORKSPACE ({})",
+                                e
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            },
+        };
+
         let expected_token = Self::get_or_create_token()
             .map_err(|e| format!("Security Fail-Closed: Cannot derive IPC token: {}", e))?;
 
         let broker = SecurityBroker::try_new()
             .map_err(|e| format!("Security Fail-Closed: Cannot initialize broker: {}", e))?;
 
+        let agent_sessions = Arc::new(AgentSessionManager::new(limits));
+        let tool_auth_policy = crate::tool_auth::ToolAuthPolicy {
+            default_capability: match default_capability {
+                Some(cap) => cap,
+                None => parse_mcp_env_capabilities()?,
+            },
+            ..Default::default()
+        };
+        let audit_path = Some(crate::audit::AuditLedger::get_default_path());
+        let tool_auth = Arc::new(crate::tool_auth::ToolAuthorizationEngine::new(
+            Arc::clone(&agent_sessions),
+            tool_auth_policy,
+            audit_path,
+        ));
+
         Ok(Self {
             broker,
             expected_token,
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            agent_sessions,
+            tool_auth,
+            configured_workspace,
         })
+    }
+
+    /// Returns the server's explicitly configured canonical workspace root, if any.
+    pub fn configured_workspace(&self) -> Option<&std::path::Path> {
+        self.configured_workspace.as_deref()
+    }
+
+    /// Sets or replaces the `ToolAuthorizationEngine` and synchronizes the shared `AgentSessionManager`.
+    pub fn with_tool_auth(
+        mut self,
+        tool_auth: Arc<crate::tool_auth::ToolAuthorizationEngine>,
+    ) -> Self {
+        self.agent_sessions = Arc::clone(tool_auth.sessions());
+        self.tool_auth = tool_auth;
+        self
     }
 
     pub fn new() -> Self {
@@ -213,27 +336,58 @@ impl IpcServer {
         Ok(token)
     }
 
-    /// Validates an active session ID against session registry and TTL (3600s)
+    /// Validates an active session ID against the bounded `AgentSessionManager`.
     pub fn validate_session(&self, session_id: &str) -> Result<AuthenticatedSession, String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        self.validate_session_with_peer(session_id, None)
+    }
 
-        let mut registry = self.sessions.write().unwrap();
-        if let Some(session) = registry.get_mut(session_id) {
-            // Check session TTL (1 hour)
-            if now.saturating_sub(session.last_active_at) > 3600 {
-                registry.remove(session_id);
-                return Err(
-                    "Authentication Session Expired (TTL 3600s). Re-authenticate.".to_string(),
-                );
+    /// Validates an active session ID with optional kernel-verified peer PID binding.
+    pub fn validate_session_with_peer(
+        &self,
+        session_id: &str,
+        peer_pid: Option<u32>,
+    ) -> Result<AuthenticatedSession, String> {
+        self.validate_session_with_peer_and_sequence(session_id, peer_pid, None)
+    }
+
+    /// Validates an active session ID with optional peer PID binding and monotonic sequence validation.
+    pub fn validate_session_with_peer_and_sequence(
+        &self,
+        session_id: &str,
+        peer_pid: Option<u32>,
+        sequence: Option<u64>,
+    ) -> Result<AuthenticatedSession, String> {
+        let ctx = SessionValidationContext {
+            observed_peer_pid: peer_pid,
+            verify_live_process: true,
+            sequence,
+            ..Default::default()
+        };
+
+        match self.agent_sessions.validate_session(session_id, &ctx) {
+            Ok(agent_sess) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Ok(AuthenticatedSession {
+                    session_id: agent_sess.session_id().to_string(),
+                    client_name: agent_sess.identity.executable_name.clone(),
+                    pid: agent_sess.identity.pid,
+                    requester_type: agent_sess.identity.requester_type,
+                    executable_path: agent_sess.identity.executable_path.clone(),
+                    binary_hash: agent_sess.identity.binary_hash.clone(),
+                    established_at: agent_sess.created_at_epoch,
+                    last_active_at: now,
+                })
             }
-            session.last_active_at = now;
-            Ok(session.clone())
-        } else {
-            Err("Authentication Required: Session expired or invalid (Session ID not found in broker registry).".to_string())
+            Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// Immediately revokes an active session by ID.
+    pub fn revoke_session(&self, session_id: &str, reason: &str) -> Result<(), AgentSessionError> {
+        self.agent_sessions.revoke_session(session_id, reason)
     }
 
     /// Processes an incoming IPC message and returns the response
@@ -297,31 +451,26 @@ impl IpcServer {
                     }
                 };
 
-                let mut nonce = [0u8; 16];
-                OsRng.fill_bytes(&mut nonce);
-                let hex_nonce: String = nonce.iter().map(|b| format!("{:02x}", b)).collect();
-                let session_id = format!("sess_{}", hex_nonce);
-
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-
-                let session = AuthenticatedSession {
-                    session_id: session_id.clone(),
-                    client_name: verified_ident.executable_name.clone(),
-                    pid: effective_pid,
-                    requester_type: verified_ident.requester_type,
-                    executable_path: verified_ident.executable_path.clone(),
-                    binary_hash: verified_ident.binary_hash.clone(),
-                    established_at: now,
-                    last_active_at: now,
+                let agent_ident = AgentIdentity::from_identity_context(&verified_ident);
+                let raw_workspace = self
+                    .configured_workspace
+                    .clone()
+                    .unwrap_or_else(|| verified_ident.working_dir.clone());
+                let agent_session = match self
+                    .agent_sessions
+                    .create_session(agent_ident, raw_workspace)
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return IpcMessage::AuthenticateResponse {
+                            authenticated: false,
+                            session_id: String::new(),
+                            message: format!("Security Violation: {}", e),
+                        };
+                    }
                 };
 
-                self.sessions
-                    .write()
-                    .unwrap()
-                    .insert(session_id.clone(), session);
+                let session_id = agent_session.session_id().to_string();
 
                 IpcMessage::AuthenticateResponse {
                     authenticated: true,
@@ -337,8 +486,27 @@ impl IpcServer {
                 credential_name,
                 operation,
                 target_resource,
+                sequence,
             } => {
-                let active_session = match self.validate_session(session_id) {
+                if credential_name.trim().is_empty() {
+                    return IpcMessage::Error {
+                        code: -32602,
+                        message: "Invalid Request: credential_name must not be empty for credential authorization.".to_string(),
+                    };
+                }
+
+                let Some(verified_peer_pid) = peer_pid else {
+                    return IpcMessage::Error {
+                        code: -32001,
+                        message: "Security Violation: Peer process identity unverified by OS kernel. Post-authentication request rejected (Fail-Closed).".to_string(),
+                    };
+                };
+
+                let active_session = match self.validate_session_with_peer_and_sequence(
+                    session_id,
+                    Some(verified_peer_pid),
+                    *sequence,
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         return IpcMessage::Error {
@@ -392,8 +560,27 @@ impl IpcServer {
                 credential_name,
                 operation,
                 target_resource,
+                sequence,
             } => {
-                let active_session = match self.validate_session(session_id) {
+                if credential_name.trim().is_empty() {
+                    return IpcMessage::Error {
+                        code: -32602,
+                        message: "Invalid Request: credential_name must not be empty for delegated execution.".to_string(),
+                    };
+                }
+
+                let Some(verified_peer_pid) = peer_pid else {
+                    return IpcMessage::Error {
+                        code: -32001,
+                        message: "Security Violation: Peer process identity unverified by OS kernel. Post-authentication request rejected (Fail-Closed).".to_string(),
+                    };
+                };
+
+                let active_session = match self.validate_session_with_peer_and_sequence(
+                    session_id,
+                    Some(verified_peer_pid),
+                    *sequence,
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         return IpcMessage::Error {
@@ -420,6 +607,59 @@ impl IpcServer {
                     },
                 }
             }
+            IpcMessage::ToolAuthorizeRequest {
+                session_id,
+                sequence,
+                action,
+            } => {
+                let Some(verified_peer_pid) = peer_pid else {
+                    return IpcMessage::Error {
+                        code: -32001,
+                        message: "Security Violation: Peer process identity unverified by OS kernel. Post-authentication request rejected (Fail-Closed).".to_string(),
+                    };
+                };
+
+                let req = crate::tool_auth::ToolAuthRequest {
+                    session_id: session_id.clone(),
+                    sequence: *sequence,
+                    peer_pid: Some(verified_peer_pid),
+                    expected_workspace: None,
+                    action: action.clone(),
+                };
+
+                match self.tool_auth.authorize(&req) {
+                    Ok(res) => {
+                        let (decision_str, details) = match &res.decision {
+                            crate::tool_auth::ToolAuthDecision::Allow => {
+                                ("Allow".to_string(), None)
+                            }
+                            crate::tool_auth::ToolAuthDecision::Deny { reason } => {
+                                ("Deny".to_string(), Some(reason.clone()))
+                            }
+                            crate::tool_auth::ToolAuthDecision::ApprovalRequired {
+                                reason,
+                                risk_level,
+                            } => (
+                                "ApprovalRequired".to_string(),
+                                Some(format!("Risk: {}, Reason: {}", risk_level, reason)),
+                            ),
+                        };
+
+                        IpcMessage::ToolAuthorizeResponse {
+                            allowed: res.decision.is_allowed(),
+                            decision: decision_str,
+                            action_category: res.action_category,
+                            rule_id: res.rule_id,
+                            audit_sequence: res.audit_sequence,
+                            details,
+                        }
+                    }
+                    Err(e) => IpcMessage::Error {
+                        code: -32002,
+                        message: e.to_string(),
+                    },
+                }
+            }
             _ => IpcMessage::Error {
                 code: -32601,
                 message: "Unsupported IPC message type.".to_string(),
@@ -433,13 +673,20 @@ impl IpcServer {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let server = Arc::clone(&self);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
         std::thread::Builder::new()
             .name("secretguard-ipc-listener".to_string())
             .spawn(move || {
-                run_bounded_ipc_pool(&server, listener.incoming().flatten(), process_tcp_stream);
+                run_bounded_ipc_pool_with_ready(
+                    &server,
+                    listener.incoming().flatten(),
+                    process_tcp_stream,
+                    Some(ready_tx),
+                );
             })?;
 
+        let _ = ready_rx.recv();
         Ok(port)
     }
 
@@ -513,6 +760,19 @@ where
     I: Iterator<Item = S>,
     F: Fn(&IpcServer, S) + Sync,
 {
+    run_bounded_ipc_pool_with_ready(server, incoming, handler, None);
+}
+
+fn run_bounded_ipc_pool_with_ready<S, I, F>(
+    server: &IpcServer,
+    incoming: I,
+    handler: F,
+    ready: Option<mpsc::SyncSender<()>>,
+) where
+    S: Read + Write + Send,
+    I: Iterator<Item = S>,
+    F: Fn(&IpcServer, S) + Sync,
+{
     let (tx, rx) = mpsc::sync_channel::<S>(IPC_QUEUE_CAPACITY);
     let rx = Arc::new(Mutex::new(rx));
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -549,6 +809,10 @@ where
                         handler_ref(server, stream);
                     }
                 });
+        }
+
+        if let Some(tx_ready) = ready {
+            let _ = tx_ready.send(());
         }
 
         for stream in incoming {
@@ -981,6 +1245,36 @@ fn session_to_identity(session: &AuthenticatedSession) -> IdentityContext {
     }
 }
 
+fn parse_env_bool_flag(var_name: &str) -> Result<bool, String> {
+    match std::env::var_os(var_name) {
+        None => Ok(false),
+        Some(raw) => {
+            let s = raw.to_string_lossy();
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
+                Ok(true)
+            } else if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("false") {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "Security Fail-Closed: Invalid boolean value for {} (expected 1/true or 0/false).",
+                    var_name
+                ))
+            }
+        }
+    }
+}
+
+pub fn parse_mcp_env_capabilities() -> Result<crate::tool_auth::SessionCapability, String> {
+    let allow_file_read = parse_env_bool_flag("SECRETGUARD_MCP_ALLOW_READ")?;
+    let allow_file_write = parse_env_bool_flag("SECRETGUARD_MCP_ALLOW_WRITE")?;
+    Ok(crate::tool_auth::SessionCapability {
+        allow_file_read,
+        allow_file_write,
+        ..Default::default()
+    })
+}
+
 fn parse_op_type(op: &str) -> OperationType {
     match op.to_uppercase().as_str() {
         "GET" | "HTTPGET" => OperationType::HttpGet,
@@ -1087,8 +1381,9 @@ mod tests {
             credential_name: "GITHUB_TOKEN".to_string(),
             operation: "GET".to_string(),
             target_resource: target_url,
+            sequence: None,
         };
-        let op_res = server.handle_message(&auth_op);
+        let op_res = server.handle_message_with_peer(&auth_op, Some(current_pid));
         match op_res {
             IpcMessage::AuthorizeResponse { allowed, .. } => assert!(allowed),
             _ => panic!("Expected AuthorizeResponse"),
@@ -1100,6 +1395,7 @@ mod tests {
             credential_name: "GITHUB_TOKEN".to_string(),
             operation: "GET".to_string(),
             target_resource: "https://api.github.com".to_string(),
+            sequence: None,
         };
         let fake_res = server.handle_message(&fake_op);
         match fake_res {
@@ -1247,7 +1543,7 @@ mod tests {
         // 1. Multiple valid requests across connections within deadline
         for _ in 0..2 {
             let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = s.set_read_timeout(Some(Duration::from_secs(IPC_IO_TIMEOUT_SECS + 3)));
             let msg = IpcMessage::Authenticate {
                 token: token.clone(),
                 client_name: "test-ide".to_string(),
@@ -1269,7 +1565,7 @@ mod tests {
         // 2. Invalid JSON with newline -> -32700
         {
             let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = s.set_read_timeout(Some(Duration::from_secs(IPC_IO_TIMEOUT_SECS + 3)));
             s.write_all(b"{invalid-json\n").unwrap();
             s.flush().unwrap();
             let mut resp = String::new();
@@ -1281,7 +1577,7 @@ mod tests {
         // 3. EOF before newline -> -32600
         {
             let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = s.set_read_timeout(Some(Duration::from_secs(IPC_IO_TIMEOUT_SECS + 3)));
             s.write_all(b"{\"partial\":1").unwrap();
             s.flush().unwrap();
             let _ = s.shutdown(std::net::Shutdown::Write);
@@ -1309,6 +1605,85 @@ mod tests {
                 "Expected -32600 deadline error, got: {}",
                 resp
             );
+        }
+
+        std::env::remove_var("SECRETGUARD_DIR");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ipc_direct_agent_session_revocation_rejected_immediately() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("sg_ipc_direct_rev_{}", std::process::id()));
+        let ws_dir = temp_dir.join("workspace");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&ws_dir).expect("create workspace");
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+
+        let server = IpcServer::try_new_with_workspace(SessionLimits::default(), Some(ws_dir))
+            .expect("create server");
+        let current_pid = std::process::id();
+
+        let auth_msg = IpcMessage::Authenticate {
+            token: server.expected_token.clone(),
+            client_name: "direct-revoke-agent".to_string(),
+            pid: current_pid,
+        };
+        let session_id = match server.handle_message_with_peer(&auth_msg, Some(current_pid)) {
+            IpcMessage::AuthenticateResponse {
+                authenticated,
+                session_id,
+                ..
+            } => {
+                assert!(authenticated, "authentication must succeed");
+                session_id
+            }
+            other => panic!("Expected AuthenticateResponse, got {:?}", other),
+        };
+
+        // Pre-revocation: validate_session succeeds
+        let active = server
+            .validate_session(&session_id)
+            .expect("session must validate before revocation");
+        assert_eq!(active.session_id, session_id);
+        assert_eq!(active.pid, current_pid);
+
+        // Revoke directly on authoritative AgentSessionManager (bypassing IpcServer::revoke_session)
+        server
+            .agent_sessions
+            .revoke_session(&session_id, "direct revocation test")
+            .expect("direct revocation must succeed");
+
+        // Post-revocation: IpcServer::validate_session must fail closed immediately
+        let err = server
+            .validate_session(&session_id)
+            .expect_err("revoked session must fail closed immediately");
+        assert!(
+            err.to_lowercase().contains("revoked"),
+            "Expected revoked error, got: {}",
+            err
+        );
+
+        // AuthorizeRequest must also reject the directly revoked session
+        let authz_res = server.handle_message_with_peer(
+            &IpcMessage::AuthorizeRequest {
+                session_id,
+                credential_name: "GITHUB_TOKEN".to_string(),
+                operation: "GET".to_string(),
+                target_resource: "https://api.github.com/repos/org/repo/pulls".to_string(),
+                sequence: None,
+            },
+            Some(current_pid),
+        );
+        match authz_res {
+            IpcMessage::Error { code, message } => {
+                assert_eq!(code, -32001);
+                assert!(message.to_lowercase().contains("revoked"));
+            }
+            other => panic!("Expected IpcMessage::Error, got {:?}", other),
         }
 
         std::env::remove_var("SECRETGUARD_DIR");

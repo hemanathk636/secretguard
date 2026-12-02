@@ -297,13 +297,19 @@ fn test_p8_04_ipc_worker_saturation_under_load() {
     std::thread::sleep(Duration::from_millis(80));
 
     // Next connection must receive immediate -32000 Server busy without blocking
-    let mut overflow = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
-    let _ = overflow.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = overflow.write_all(b"{}\n");
-    let _ = overflow.flush();
     let mut resp = String::new();
-    let mut reader = BufReader::new(overflow);
-    let _ = reader.read_line(&mut resp);
+    for _ in 0..25 {
+        if let Ok(overflow) = TcpStream::connect(format!("127.0.0.1:{}", port)) {
+            let _ = overflow.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut reader = BufReader::new(overflow);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() && line.contains("-32000") {
+                resp = line;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
     assert!(
         resp.contains("-32000") && resp.contains("capacity exceeded"),
         "Expected -32000 saturation rejection, got: {}",

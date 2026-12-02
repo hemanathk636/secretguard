@@ -687,6 +687,12 @@ impl DashboardServer {
                             "Service Unavailable",
                             "Server busy",
                         );
+                        // Non-blocking drain of any already-buffered request bytes so
+                        // closing the socket on Windows does not emit TCP RST before
+                        // the client reads the 503 response.
+                        let _ = rejected.set_nonblocking(true);
+                        let mut drain = [0u8; 2048];
+                        let _ = rejected.read(&mut drain);
                     }
                     Err(TrySendError::Disconnected(_)) => break,
                 }

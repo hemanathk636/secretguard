@@ -14,9 +14,7 @@ use std::sync::Mutex;
 static P4_MUTEX: Mutex<()> = Mutex::new(());
 
 fn setup_p4_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("sg_phase4_{}_{}", name, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sg_phase4_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     std::env::set_var("SECRETGUARD_DIR", &dir);
