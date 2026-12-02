@@ -122,6 +122,7 @@ pub struct ToolAuthResult {
 pub enum ToolAuthError {
     Session(AgentSessionError),
     AuditFailure(String),
+    LockPoisoned,
 }
 
 impl fmt::Display for ToolAuthError {
@@ -130,6 +131,9 @@ impl fmt::Display for ToolAuthError {
             ToolAuthError::Session(e) => write!(f, "Session validation failed: {}", e),
             ToolAuthError::AuditFailure(e) => {
                 write!(f, "Mandatory audit recording failed (fail-closed): {}", e)
+            }
+            ToolAuthError::LockPoisoned => {
+                write!(f, "Authorization policy lock poisoned (fail-closed).")
             }
         }
     }
@@ -191,9 +195,10 @@ impl ToolAuthorizationEngine {
 
     /// Grants least-privilege capabilities to a specific session by fingerprint.
     pub fn set_session_capability(&self, session_fingerprint: &str, cap: SessionCapability) {
-        let mut pol = self.policy.write().unwrap_or_else(|e| e.into_inner());
-        pol.session_capabilities
-            .insert(session_fingerprint.to_string(), cap);
+        if let Ok(mut pol) = self.policy.write() {
+            pol.session_capabilities
+                .insert(session_fingerprint.to_string(), cap);
+        }
     }
 
     /// Returns a reference to the underlying agent session manager.
@@ -265,7 +270,10 @@ impl ToolAuthorizationEngine {
         };
 
         // 5-7. Evaluate deny-first policy rules
-        let policy = self.policy.read().unwrap_or_else(|e| e.into_inner());
+        let policy = self
+            .policy
+            .read()
+            .map_err(|_| ToolAuthError::LockPoisoned)?;
         let cap = policy
             .session_capabilities
             .get(&session.session_fingerprint)
@@ -1305,4 +1313,65 @@ fn current_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_session::{AgentIdentity, SessionLimits};
+    use crate::identity::IdentityContext;
+
+    #[test]
+    fn test_tool_auth_engine_fails_closed_when_policy_lock_poisoned() {
+        let base = std::env::temp_dir().join(format!("sg_ta_poison_{}", std::process::id()));
+        let ws = base.join("ws");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        std::env::set_var("SECRETGUARD_DIR", &base);
+
+        let sessions = Arc::new(AgentSessionManager::new(SessionLimits::default()));
+        let session = sessions
+            .create_session(
+                AgentIdentity::from_identity_context(&IdentityContext::current()),
+                ws.clone(),
+            )
+            .unwrap();
+        let audit_path = base.join("audit.json");
+        let engine = Arc::new(
+            ToolAuthorizationEngine::new(
+                Arc::clone(&sessions),
+                ToolAuthPolicy::default(),
+                Some(audit_path),
+            )
+            .with_live_process_verification(false),
+        );
+
+        let eng_c = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _guard = eng_c.policy().write().unwrap();
+            panic!("intentional policy lock poison");
+        })
+        .join();
+
+        let err = engine
+            .authorize(&ToolAuthRequest {
+                session_id: session.session_id().to_string(),
+                peer_pid: None,
+                sequence: 1,
+                expected_workspace: Some(ws),
+                action: ToolAction::FileRead {
+                    path: PathBuf::from("README.md"),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(err, ToolAuthError::LockPoisoned);
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

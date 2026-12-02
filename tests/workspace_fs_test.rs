@@ -332,3 +332,69 @@ fn test_windows_workspace_fs_rejects_junctions_locks_parents_and_reads_ordinary_
 
     let _ = fs::remove_dir_all(&root_base);
 }
+
+#[test]
+fn test_workspace_fs_list_child_names_bounded() {
+    let base = std::env::temp_dir().join(format!("sg_wsfs_bounded_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    for i in 0..5 {
+        fs::write(base.join(format!("f{}.txt", i)), "ok").unwrap();
+    }
+
+    let pinned = WorkspaceRoot::pin(&base).unwrap();
+    let (capped, trunc) = pinned.root_dir().list_child_names_bounded(3).unwrap();
+    assert_eq!(capped.len(), 3);
+    assert!(trunc, "Expected truncation when entries exceed bound");
+
+    let (exact, not_trunc) = pinned.root_dir().list_child_names_bounded(5).unwrap();
+    assert_eq!(exact.len(), 5);
+    assert!(!not_trunc, "Did not expect truncation at exact entry count");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_workspace_fs_rejects_device_names_trailing_chars_and_nul() {
+    let base = std::env::temp_dir().join(format!("sg_wsfs_win_names_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let pinned = WorkspaceRoot::pin(&base).unwrap();
+    let root = pinned.root_dir();
+
+    for bad in [
+        "NUL",
+        "NUL   .txt",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        "COM0",
+        "LPT0",
+        "COM¹",
+        "con.txt",
+        "COM1",
+        "LPT9.log",
+        "file.",
+        "file ",
+        "foo:bar",
+        "bad\0name",
+    ] {
+        let err = match root.open_child(std::ffi::OsStr::new(bad)) {
+            Ok(_) => panic!("Expected '{}' to be rejected", bad),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                WorkspaceOpenError::WorkspaceEscape(_) | WorkspaceOpenError::UnsupportedType(_)
+            ),
+            "Unexpected error variant for '{}': {:?}",
+            bad,
+            err
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

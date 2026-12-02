@@ -217,7 +217,9 @@ pub mod win32 {
     pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
     pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+    pub const FILE_ATTRIBUTE_DEVICE: u32 = 0x00000040;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+    pub const FILE_TYPE_DISK: u32 = 0x0001;
     pub const SE_FILE_OBJECT: i32 = 1;
     pub const ACL_REVISION: u32 = 2;
 
@@ -324,6 +326,7 @@ pub mod win32 {
             hFile: *mut c_void,
             lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
         ) -> i32;
+        pub fn GetFileType(hFile: *mut c_void) -> u32;
         pub fn CloseHandle(hObject: *mut c_void) -> i32;
         pub fn GetSecurityInfo(
             handle: *mut c_void,

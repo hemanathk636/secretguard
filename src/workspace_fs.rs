@@ -34,6 +34,12 @@ pub const MAX_SCAN_DEPTH: usize = 32;
 /// Maximum number of regular files scanned in a single workspace scan invocation.
 pub const MAX_SCAN_FILES: usize = 5_000;
 
+/// Maximum number of directories visited in a single workspace scan invocation.
+pub const MAX_SCAN_DIRS: usize = 1_000;
+
+/// Maximum number of directory entries read from a single directory.
+pub const MAX_DIR_ENTRIES: usize = 10_000;
+
 /// Errors produced by the non-mutating workspace safe-open layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceOpenError {
@@ -164,6 +170,53 @@ impl Drop for WinHandleGuard {
     }
 }
 
+#[cfg(windows)]
+fn verify_windows_disk_handle(
+    handle: *mut std::ffi::c_void,
+    path: &Path,
+    require_directory: bool,
+) -> Result<crate::vault::win32::BY_HANDLE_FILE_INFORMATION, WorkspaceOpenError> {
+    use crate::vault::win32;
+
+    if unsafe { win32::GetFileType(handle) } != win32::FILE_TYPE_DISK {
+        return Err(WorkspaceOpenError::UnsupportedType(format!(
+            "Security Violation: Non-disk Windows handle is prohibited in workspace path '{}'.",
+            path.display()
+        )));
+    }
+
+    let mut info = win32::BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { win32::GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(WorkspaceOpenError::Io(format!(
+            "Failed to query handle information for '{}'",
+            path.display()
+        )));
+    }
+
+    if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(WorkspaceOpenError::SymlinkOrReparse(format!(
+            "Security Violation: Symlink/reparse target is prohibited in workspace path '{}'.",
+            path.display()
+        )));
+    }
+
+    if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_DEVICE) != 0 {
+        return Err(WorkspaceOpenError::UnsupportedType(format!(
+            "Security Violation: Device target is prohibited in workspace path '{}'.",
+            path.display()
+        )));
+    }
+
+    if require_directory && (info.dwFileAttributes & win32::FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(WorkspaceOpenError::UnsupportedType(format!(
+            "Workspace root '{}' is not a directory",
+            path.display()
+        )));
+    }
+
+    Ok(info)
+}
+
 /// An opened, anchored workspace directory verified not to be a symlink or reparse point.
 #[derive(Clone)]
 pub struct WorkspaceDir {
@@ -184,13 +237,23 @@ impl WorkspaceDir {
         &self.rel_path
     }
 
-    /// Lists child entry names inside this directory.
+    /// Lists child entry names inside this directory up to `MAX_DIR_ENTRIES`.
     ///
     /// - On Unix: enumerates directly from the already-open directory descriptor via `fdopendir`
     ///   (`fcntl(F_DUPFD_CLOEXEC)` + `lseek(0)` + `readdir`), never reopening the directory path.
     /// - On Windows: enumerates while the directory handle (and all ancestor handles back to the
     ///   workspace root) are held without `FILE_SHARE_DELETE`.
     pub fn list_child_names(&self) -> Result<Vec<OsString>, WorkspaceOpenError> {
+        self.list_child_names_bounded(MAX_DIR_ENTRIES)
+            .map(|(names, _)| names)
+    }
+
+    /// Lists child entry names inside this directory, capped at `max_entries`.
+    /// Returns `(names, truncated)` where `truncated` is `true` if more entries existed.
+    pub fn list_child_names_bounded(
+        &self,
+        max_entries: usize,
+    ) -> Result<(Vec<OsString>, bool), WorkspaceOpenError> {
         #[cfg(unix)]
         {
             use std::ffi::CStr;
@@ -245,9 +308,15 @@ impl WorkspaceDir {
                 if bytes == b"." || bytes == b".." {
                     continue;
                 }
+                if names.len() >= max_entries {
+                    unsafe {
+                        libc::closedir(dir_ptr);
+                    }
+                    return Ok((names, true));
+                }
                 names.push(OsStr::from_bytes(bytes).to_os_string());
             }
-            Ok(names)
+            Ok((names, false))
         }
 
         #[cfg(windows)]
@@ -268,9 +337,12 @@ impl WorkspaceDir {
                         e
                     ))
                 })?;
+                if names.len() >= max_entries {
+                    return Ok((names, true));
+                }
                 names.push(entry.file_name());
             }
-            Ok(names)
+            Ok((names, false))
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -291,9 +363,12 @@ impl WorkspaceDir {
                         e
                     ))
                 })?;
+                if names.len() >= max_entries {
+                    return Ok((names, true));
+                }
                 names.push(entry.file_name());
             }
-            Ok(names)
+            Ok((names, false))
         }
     }
 
@@ -443,20 +518,7 @@ impl WorkspaceDir {
             }
 
             let guard = WinHandleGuard(handle);
-            let mut info = win32::BY_HANDLE_FILE_INFORMATION::default();
-            if unsafe { win32::GetFileInformationByHandle(guard.0, &mut info) } == 0 {
-                return Err(WorkspaceOpenError::Io(format!(
-                    "Failed to query handle information for '{}'",
-                    child_full.display()
-                )));
-            }
-
-            if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(WorkspaceOpenError::SymlinkOrReparse(format!(
-                    "Security Violation: Symlink/reparse target is prohibited in workspace path '{}'.",
-                    child_full.display()
-                )));
-            }
+            let info = verify_windows_disk_handle(guard.0, &child_full, false)?;
 
             if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 if used_delete_share {
@@ -620,25 +682,7 @@ impl WorkspaceRoot {
             }
 
             let guard = WinHandleGuard(handle);
-            let mut info = win32::BY_HANDLE_FILE_INFORMATION::default();
-            if unsafe { win32::GetFileInformationByHandle(guard.0, &mut info) } == 0 {
-                return Err(WorkspaceOpenError::Io(format!(
-                    "Failed to query pinned workspace root '{}'",
-                    canonical.display()
-                )));
-            }
-            if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(WorkspaceOpenError::SymlinkOrReparse(format!(
-                    "Security Violation: Workspace root '{}' is a reparse point.",
-                    canonical.display()
-                )));
-            }
-            if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                return Err(WorkspaceOpenError::UnsupportedType(format!(
-                    "Workspace root '{}' is not a directory",
-                    canonical.display()
-                )));
-            }
+            let _info = verify_windows_disk_handle(guard.0, &canonical, true)?;
 
             let raw = guard.0;
             std::mem::forget(guard);
@@ -710,20 +754,85 @@ fn validate_single_child_name(name: &OsStr) -> Result<(), WorkspaceOpenError> {
         ));
     }
     let lossy = name.to_string_lossy();
-    if lossy == "." || lossy == ".." || lossy.contains('/') || lossy.contains('\\') {
+    if lossy.contains('\0')
+        || lossy == "."
+        || lossy == ".."
+        || lossy.contains('/')
+        || lossy.contains('\\')
+    {
         return Err(WorkspaceOpenError::WorkspaceEscape(format!(
             "Invalid workspace child component '{}'",
             lossy
         )));
     }
     #[cfg(windows)]
-    if lossy.contains(':') {
-        return Err(WorkspaceOpenError::WorkspaceEscape(format!(
-            "NTFS alternate data stream syntax '{}' is prohibited",
-            lossy
-        )));
+    {
+        if lossy.contains(':') {
+            return Err(WorkspaceOpenError::WorkspaceEscape(format!(
+                "NTFS alternate data stream syntax '{}' is prohibited",
+                lossy
+            )));
+        }
+        if lossy.ends_with('.') || lossy.ends_with(' ') {
+            return Err(WorkspaceOpenError::WorkspaceEscape(format!(
+                "Windows trailing dot or space in component '{}' is prohibited",
+                lossy
+            )));
+        }
+        if is_windows_reserved_device_name(&lossy) {
+            return Err(WorkspaceOpenError::UnsupportedType(format!(
+                "Windows reserved device name '{}' is prohibited",
+                lossy
+            )));
+        }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ' ']);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    )
 }
 
 fn relative_components_within_root(

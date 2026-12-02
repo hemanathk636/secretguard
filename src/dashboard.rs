@@ -369,17 +369,6 @@ pub fn get_safe_dashboard_status(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(input);
     let mut out = [0u8; 32];
@@ -480,7 +469,7 @@ impl AuthState {
         }
 
         let candidate_hash = sha256_bytes(candidate_token.as_bytes());
-        if !constant_time_eq(&candidate_hash, &stored_hash) {
+        if !crate::constant_time_eq(&candidate_hash, &stored_hash) {
             self.record_failed_bootstrap(now);
             return Err(BootstrapError::Unauthorized);
         }
@@ -539,7 +528,9 @@ impl AuthState {
         let Some(provided) = csrf_candidate else {
             return Err(403);
         };
-        if !constant_time_eq(provided.as_bytes(), expected_csrf.as_bytes()) {
+        let provided_hash = sha256_bytes(provided.as_bytes());
+        let expected_hash = sha256_bytes(expected_csrf.as_bytes());
+        if !crate::constant_time_eq(&provided_hash, &expected_hash) {
             return Err(403);
         }
         Ok(())
@@ -637,7 +628,9 @@ impl DashboardServer {
                     break;
                 }
                 let next_stream = {
-                    let guard = worker_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    let Ok(guard) = worker_rx.lock() else {
+                        break;
+                    };
                     guard.recv()
                 };
                 match next_stream {
@@ -1192,7 +1185,15 @@ fn handle_connection(
 
         let now = Instant::now();
         let result = {
-            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = auth_state.lock() else {
+                write_error_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "Security state unavailable",
+                );
+                return;
+            };
             guard.redeem_bootstrap(token, now)
         };
 
@@ -1241,7 +1242,15 @@ fn handle_connection(
             }
         };
         let csrf = {
-            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = auth_state.lock() else {
+                write_error_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "Security state unavailable",
+                );
+                return;
+            };
             guard.validate_session(&sid, Instant::now())
         };
         if let Some(csrf_token) = csrf {
@@ -1274,7 +1283,15 @@ fn handle_connection(
         };
         let csrf_header = extract_csrf_header(&req);
         let res = {
-            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = auth_state.lock() else {
+                write_error_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "Security state unavailable",
+                );
+                return;
+            };
             guard.revoke_session(&sid, csrf_header, Instant::now())
         };
         match res {
@@ -1313,7 +1330,15 @@ fn handle_connection(
             }
         };
         let valid = {
-            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = auth_state.lock() else {
+                write_error_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "Security state unavailable",
+                );
+                return;
+            };
             guard.validate_session(&sid, Instant::now()).is_some()
         };
         if !valid {
@@ -1360,7 +1385,15 @@ fn handle_connection(
         };
         let csrf_header = extract_csrf_header(&req);
         let auth_res = {
-            let mut guard = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = auth_state.lock() else {
+                write_error_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "Security state unavailable",
+                );
+                return;
+            };
             guard.validate_session_and_csrf(&sid, csrf_header, Instant::now())
         };
         match auth_res {
@@ -1898,3 +1931,45 @@ window.addEventListener('DOMContentLoaded', () => {
     }
 });
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_session_and_csrf_hashes_to_fixed_digest() {
+        let now = Instant::now();
+        let bootstrap = generate_random_hex_256();
+        let mut auth = AuthState::new(DashboardAuthConfig::default(), &bootstrap);
+        let Ok((sid, csrf)) = auth.redeem_bootstrap(&bootstrap, now) else {
+            panic!("redeem bootstrap failed");
+        };
+
+        // Exact match succeeds
+        assert!(auth
+            .validate_session_and_csrf(&sid, Some(&csrf), now)
+            .is_ok());
+
+        // Missing CSRF fails with 403
+        assert_eq!(auth.validate_session_and_csrf(&sid, None, now), Err(403));
+
+        // Same-length wrong CSRF fails with 403
+        let mut wrong_same_len = csrf.clone();
+        let last = wrong_same_len.pop().unwrap();
+        wrong_same_len.push(if last == 'a' { 'b' } else { 'a' });
+        assert_eq!(
+            auth.validate_session_and_csrf(&sid, Some(&wrong_same_len), now),
+            Err(403)
+        );
+
+        // Different-length CSRF fails with 403
+        assert_eq!(
+            auth.validate_session_and_csrf(&sid, Some("short"), now),
+            Err(403)
+        );
+        assert_eq!(
+            auth.validate_session_and_csrf(&sid, Some(&format!("{}_extra", csrf)), now),
+            Err(403)
+        );
+    }
+}

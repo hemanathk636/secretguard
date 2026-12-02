@@ -123,6 +123,14 @@ impl McpGatewayState {
         }
     }
 
+    /// Allocates the next monotonic request sequence number.
+    ///
+    /// Sequential processing assumption: `run_mcp_server_with_state` processes stdio
+    /// JSON-RPC requests sequentially on a single loop, so allocated sequence numbers
+    /// arrive in order at `AgentSessionManager::validate_session_at`. If concurrent
+    /// request handling is ever introduced on a shared `McpGatewayState`, sequence
+    /// allocation and validation must be synchronized together to avoid out-of-order
+    /// `ReplayDetected` rejections.
     pub fn next_sequence(&self) -> Result<u64, String> {
         let mut curr = self.sequence.load(std::sync::atomic::Ordering::SeqCst);
         loop {
@@ -331,6 +339,10 @@ pub fn run_mcp_server_with_io<R: BufRead, W: Write>(
     run_mcp_server_with_state(engine, reader, writer, &state);
 }
 
+/// Runs the MCP JSON-RPC stdio server loop sequentially against `state`.
+///
+/// Requests are handled one-by-one in arrival order, preserving monotonic
+/// `McpGatewayState::next_sequence` ordering for session replay protection.
 pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
     engine: &SecretGuardEngine,
     mut reader: R,
@@ -975,20 +987,67 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                         })
                     }
                     "get_security_posture" => {
-                        let policies = state.broker_server.broker.policy_engine.read().unwrap();
-                        let ledger = state.broker_server.broker.audit_ledger.lock().unwrap();
-
-                        json!({
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&json!({
-                                    "active_policy_rules": policies.rules.len(),
-                                    "audit_records_count": ledger.records.len(),
-                                    "ledger_integrity": if ledger.verify_integrity().is_ok() { "Verified" } else { "Uninitialized/Error" }
-                                })).unwrap()
-                            }],
-                            "isError": false
-                        })
+                        match (state.current_session_id.as_deref(), state.next_sequence()) {
+                            (Some(sess_id), Ok(sequence)) => {
+                                if let Err(e) =
+                                    state.broker_server.validate_session_with_peer_and_sequence(
+                                        sess_id,
+                                        Some(std::process::id()),
+                                        Some(sequence),
+                                    )
+                                {
+                                    json!({
+                                        "content": [{
+                                            "type": "text",
+                                            "text": format!("Security Violation: {}", e)
+                                        }],
+                                        "isError": true
+                                    })
+                                } else {
+                                    let policy_res =
+                                        state.broker_server.broker.policy_engine.read();
+                                    let ledger_res = state.broker_server.broker.audit_ledger.lock();
+                                    match (policy_res, ledger_res) {
+                                        (Ok(policies), Ok(ledger)) => {
+                                            let text = serde_json::to_string_pretty(&json!({
+                                                "active_policy_rules": policies.rules.len(),
+                                                "audit_records_count": ledger.records.len(),
+                                                "ledger_integrity": if ledger.verify_integrity().is_ok() { "Verified" } else { "Uninitialized/Error" }
+                                            }))
+                                            .unwrap_or_else(|_| "{}".to_string());
+                                            json!({
+                                                "content": [{
+                                                    "type": "text",
+                                                    "text": text
+                                                }],
+                                                "isError": false
+                                            })
+                                        }
+                                        _ => json!({
+                                            "content": [{
+                                                "type": "text",
+                                                "text": "Security Fail-Closed: internal security posture lock poisoned."
+                                            }],
+                                            "isError": true
+                                        }),
+                                    }
+                                }
+                            }
+                            (None, _) => json!({
+                                "content": [{
+                                    "type": "text",
+                                    "text": "Security Violation: MCP client is unauthenticated. No active broker session."
+                                }],
+                                "isError": true
+                            }),
+                            (Some(_), Err(e)) => json!({
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("Security Violation: {}", e)
+                                }],
+                                "isError": true
+                            }),
+                        }
                     }
                     "scan_secrets" => {
                         let text = arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -1067,6 +1126,8 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                         match authorize_mcp_file_read(state, sess_id, path) {
                             Ok(true) => {
                                 let mut findings = Vec::new();
+                                let mut warnings = Vec::new();
+                                let mut scan_truncated = false;
                                 let mut fatal_err: Option<String> = None;
 
                                 let workspace_path =
@@ -1082,21 +1143,17 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                             match wf.read_to_bytes_bounded(10_000_000) {
                                                 Ok(Some(bytes)) => {
                                                     let content = String::from_utf8_lossy(&bytes);
-                                                    for (idx, line) in content.lines().enumerate() {
-                                                        let res = engine.scan_and_sanitize(line);
-                                                        if res.has_secret {
-                                                            findings.push(json!({
-                                                                "file": target_path_str,
-                                                                "line": idx + 1,
-                                                                "rules": res.matched_rules,
-                                                                "redacted": res.sanitized_text.trim()
-                                                            }));
-                                                        }
-                                                    }
+                                                    scan_mcp_text_contents(
+                                                        target_path_str,
+                                                        &content,
+                                                        engine,
+                                                        &mut findings,
+                                                    );
                                                 }
                                                 Ok(None) => {
-                                                    findings.push(json!({
-                                                        "error": "Target file exceeds maximum scan size"
+                                                    scan_truncated = true;
+                                                    warnings.push(json!({
+                                                        "warning": "Target file exceeds maximum scan size"
                                                     }));
                                                 }
                                                 Err(e) => {
@@ -1105,7 +1162,7 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                             }
                                         }
                                         Ok(crate::workspace_fs::WorkspaceObject::Dir(wdir)) => {
-                                            let mut files_scanned = 0usize;
+                                            let mut budget = McpScanBudget::default();
                                             if let Err(e) = scan_mcp_directory(
                                                 &wdir,
                                                 state,
@@ -1113,9 +1170,20 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                                 engine,
                                                 &mut findings,
                                                 0,
-                                                &mut files_scanned,
+                                                &mut budget,
                                             ) {
                                                 fatal_err = Some(e);
+                                            } else if budget.truncated {
+                                                scan_truncated = true;
+                                                warnings.push(json!({
+                                                    "warning": format!(
+                                                        "Workspace scan limit reached (max_files={}, max_dirs={}, max_dir_entries={}, max_depth={}); results truncated",
+                                                        crate::workspace_fs::MAX_SCAN_FILES,
+                                                        crate::workspace_fs::MAX_SCAN_DIRS,
+                                                        crate::workspace_fs::MAX_DIR_ENTRIES,
+                                                        crate::workspace_fs::MAX_SCAN_DEPTH
+                                                    )
+                                                }));
                                             }
                                         }
                                         Err(
@@ -1161,14 +1229,24 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                         "isError": true
                                     })
                                 } else {
+                                    let leaks_found = findings
+                                        .iter()
+                                        .filter(|f| f.get("rules").is_some())
+                                        .count();
+                                    let mut payload = json!({
+                                        "target": target_path_str,
+                                        "leaks_found": leaks_found,
+                                        "truncated": scan_truncated,
+                                        "findings": findings
+                                    });
+                                    if !warnings.is_empty() {
+                                        payload["warnings"] = Value::Array(warnings);
+                                    }
                                     json!({
                                         "content": [{
                                             "type": "text",
-                                            "text": serde_json::to_string_pretty(&json!({
-                                                "target": target_path_str,
-                                                "leaks_found": findings.len(),
-                                                "findings": findings
-                                            })).unwrap()
+                                            "text": serde_json::to_string_pretty(&payload)
+                                                .unwrap_or_else(|_| "{}".to_string())
                                         }],
                                         "isError": false
                                     })
@@ -1376,6 +1454,32 @@ fn sanitize_firewall_cmd_for_audit(cmd: &str, session_fp: &str) -> String {
     )
 }
 
+#[derive(Default)]
+struct McpScanBudget {
+    files_scanned: usize,
+    dirs_visited: usize,
+    truncated: bool,
+}
+
+#[derive(Clone, Copy)]
+struct McpScanLimits {
+    max_depth: usize,
+    max_files: usize,
+    max_dirs: usize,
+    max_dir_entries: usize,
+}
+
+impl Default for McpScanLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: crate::workspace_fs::MAX_SCAN_DEPTH,
+            max_files: crate::workspace_fs::MAX_SCAN_FILES,
+            max_dirs: crate::workspace_fs::MAX_SCAN_DIRS,
+            max_dir_entries: crate::workspace_fs::MAX_DIR_ENTRIES,
+        }
+    }
+}
+
 fn scan_mcp_directory(
     dir: &crate::workspace_fs::WorkspaceDir,
     state: &McpGatewayState,
@@ -1383,16 +1487,42 @@ fn scan_mcp_directory(
     engine: &SecretGuardEngine,
     findings: &mut Vec<Value>,
     depth: usize,
-    files_scanned: &mut usize,
+    budget: &mut McpScanBudget,
 ) -> Result<(), String> {
-    if depth > crate::workspace_fs::MAX_SCAN_DEPTH
-        || *files_scanned >= crate::workspace_fs::MAX_SCAN_FILES
+    scan_mcp_directory_with_limits(
+        dir,
+        state,
+        session_id,
+        engine,
+        findings,
+        depth,
+        budget,
+        McpScanLimits::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_mcp_directory_with_limits(
+    dir: &crate::workspace_fs::WorkspaceDir,
+    state: &McpGatewayState,
+    session_id: &str,
+    engine: &SecretGuardEngine,
+    findings: &mut Vec<Value>,
+    depth: usize,
+    budget: &mut McpScanBudget,
+    limits: McpScanLimits,
+) -> Result<(), String> {
+    if depth > limits.max_depth
+        || budget.files_scanned >= limits.max_files
+        || budget.dirs_visited >= limits.max_dirs
     {
+        budget.truncated = true;
         return Ok(());
     }
+    budget.dirs_visited += 1;
 
-    let names = match dir.list_child_names() {
-        Ok(n) => n,
+    let (names, dir_truncated) = match dir.list_child_names_bounded(limits.max_dir_entries) {
+        Ok(res) => res,
         Err(e) => {
             findings.push(json!({
                 "directory": dir.full_path().to_string_lossy(),
@@ -1401,9 +1531,13 @@ fn scan_mcp_directory(
             return Ok(());
         }
     };
+    if dir_truncated {
+        budget.truncated = true;
+    }
 
     for name in names {
-        if *files_scanned >= crate::workspace_fs::MAX_SCAN_FILES {
+        if budget.files_scanned >= limits.max_files || budget.dirs_visited >= limits.max_dirs {
+            budget.truncated = true;
             return Ok(());
         }
         let fname = name.to_string_lossy();
@@ -1428,7 +1562,13 @@ fn scan_mcp_directory(
 
         let child_path = match &child_obj {
             crate::workspace_fs::WorkspaceObject::File(f) => f.full_path().to_path_buf(),
-            crate::workspace_fs::WorkspaceObject::Dir(d) => d.full_path().to_path_buf(),
+            crate::workspace_fs::WorkspaceObject::Dir(d) => {
+                if depth + 1 > limits.max_depth {
+                    budget.truncated = true;
+                    continue;
+                }
+                d.full_path().to_path_buf()
+            }
         };
 
         // Authorize every child file/directory through ToolAuthorizationEngine before reading or recursing
@@ -1438,34 +1578,28 @@ fn scan_mcp_directory(
 
         match child_obj {
             crate::workspace_fs::WorkspaceObject::Dir(subdir) => {
-                scan_mcp_directory(
+                scan_mcp_directory_with_limits(
                     &subdir,
                     state,
                     session_id,
                     engine,
                     findings,
                     depth + 1,
-                    files_scanned,
+                    budget,
+                    limits,
                 )?;
             }
             crate::workspace_fs::WorkspaceObject::File(mut wf) => {
-                *files_scanned += 1;
                 match wf.read_to_bytes_bounded(1_000_000) {
                     Ok(Some(bytes)) => {
+                        budget.files_scanned += 1;
                         let text = String::from_utf8_lossy(&bytes);
-                        for (idx, line) in text.lines().enumerate() {
-                            let res = engine.scan_and_sanitize(line);
-                            if res.has_secret {
-                                findings.push(json!({
-                                    "file": wf.full_path().to_string_lossy(),
-                                    "line": idx + 1,
-                                    "rules": res.matched_rules,
-                                    "redacted": res.sanitized_text.trim()
-                                }));
-                            }
-                        }
+                        let file_str = wf.full_path().to_string_lossy();
+                        scan_mcp_text_contents(&file_str, &text, engine, findings);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        budget.truncated = true;
+                    }
                     Err(e) => {
                         findings.push(json!({
                             "file": wf.full_path().to_string_lossy(),
@@ -1477,4 +1611,348 @@ fn scan_mcp_directory(
         }
     }
     Ok(())
+}
+
+fn scan_mcp_text_contents(
+    file_display: &str,
+    text: &str,
+    engine: &SecretGuardEngine,
+    findings: &mut Vec<Value>,
+) {
+    let pem_blocks = crate::scanner::find_multiline_pem_blocks(text);
+    for &(pem_start, _) in &pem_blocks {
+        let line_no = 1 + text[..pem_start].bytes().filter(|&b| b == b'\n').count();
+        findings.push(json!({
+            "file": file_display,
+            "line": line_no,
+            "rules": ["Private Key Block"],
+            "redacted": "[REDACTED]"
+        }));
+    }
+
+    let base_ptr = text.as_ptr() as usize;
+    for (idx, line) in text.lines().enumerate() {
+        let line_start = line.as_ptr() as usize - base_ptr;
+        let effective_line = crate::scanner::mask_line_pem_overlaps(line, line_start, &pem_blocks);
+        if effective_line.trim().is_empty() {
+            continue;
+        }
+        let res = engine.scan_and_sanitize(&effective_line);
+        if res.has_secret {
+            findings.push(json!({
+                "file": file_display,
+                "line": idx + 1,
+                "rules": res.matched_rules,
+                "redacted": res.sanitized_text.trim()
+            }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_mcp_directory_enforces_dir_count_and_entry_limits() {
+        let base = std::env::temp_dir().join(format!("sg_mcp_dir_limit_{}", std::process::id()));
+        let ws = base.join("ws");
+        let sg_dir = base.join(".secretguard");
+        let _ = std::fs::remove_dir_all(&base);
+        for i in 0..5 {
+            std::fs::create_dir_all(ws.join(format!("d{}", i))).unwrap();
+        }
+        std::fs::create_dir_all(&sg_dir).unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        let prev_r = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
+        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+        std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", "1");
+
+        let state = McpGatewayState::try_new_with_workspace(Some(ws.clone())).unwrap();
+        let sess_id = state
+            .current_session_id
+            .clone()
+            .expect("verified session id");
+        let fp = state
+            .current_session_fingerprint
+            .clone()
+            .expect("verified session fingerprint");
+        let cap = crate::tool_auth::SessionCapability {
+            allow_file_read: true,
+            ..Default::default()
+        };
+        state
+            .broker_server
+            .tool_auth
+            .set_session_capability(&fp, cap);
+
+        let pinned = crate::workspace_fs::WorkspaceRoot::pin(&ws).unwrap();
+        let engine = SecretGuardEngine::new();
+        let mut findings = Vec::new();
+        let mut budget = McpScanBudget::default();
+
+        scan_mcp_directory_with_limits(
+            &pinned.root_dir(),
+            &state,
+            &sess_id,
+            &engine,
+            &mut findings,
+            0,
+            &mut budget,
+            McpScanLimits {
+                max_depth: 8,
+                max_files: 100,
+                max_dirs: 2,
+                max_dir_entries: 100,
+            },
+        )
+        .expect("bounded scan");
+
+        assert_eq!(budget.dirs_visited, 2);
+        assert!(budget.truncated);
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_r {
+            Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
+            None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scan_mcp_text_contents_detects_multiline_pem_and_redacts() {
+        let engine = SecretGuardEngine::new();
+        let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
+        let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
+        let content = format!(
+            "# header comment\n{}\nMIIEowIBAAKCAQEA123456\n{}\n",
+            begin_key, end_key
+        );
+        let mut findings = Vec::new();
+        scan_mcp_text_contents("key.pem", &content, &engine, &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["line"], 2);
+        assert_eq!(findings[0]["redacted"], "[REDACTED]");
+        assert_eq!(findings[0]["rules"][0], "Private Key Block");
+    }
+
+    #[test]
+    fn test_get_security_posture_requires_authenticated_session() {
+        let base = std::env::temp_dir().join(format!("sg_mcp_posture_auth_{}", std::process::id()));
+        let ws = base.join("ws");
+        let sg_dir = base.join(".secretguard");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sg_dir).unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+
+        let mut state = McpGatewayState::try_new_with_workspace(Some(ws)).unwrap();
+        state.current_session_id = None;
+
+        let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_security_posture","arguments":{}}}"#;
+        let mut input = std::io::Cursor::new(format!("{}\n", std::str::from_utf8(req).unwrap()));
+        let mut output = Vec::new();
+        let engine = SecretGuardEngine::new();
+        run_mcp_server_with_state(&engine, &mut input, &mut output, &state);
+
+        let resp_str = String::from_utf8(output).unwrap();
+        let resp: Value = serde_json::from_str(resp_str.trim()).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("unauthenticated"));
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scan_mcp_text_contents_preserves_same_line_secret_with_pem_boundary() {
+        let engine = SecretGuardEngine::new();
+        let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
+        let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
+        let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let content = format!(
+            "KEY={} {}\nMIIEowIBAAKCAQEA\n{}\n",
+            aws_key, begin_key, end_key
+        );
+        let mut findings = Vec::new();
+        scan_mcp_text_contents("mixed.txt", &content, &engine, &mut findings);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0]["rules"][0], "Private Key Block");
+        assert!(findings[1]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str() == Some("AWS Access Key")));
+    }
+
+    #[test]
+    fn test_get_security_posture_rejects_revoked_session() {
+        let base = std::env::temp_dir().join(format!("sg_mcp_posture_rev_{}", std::process::id()));
+        let ws = base.join("ws");
+        let sg_dir = base.join(".secretguard");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sg_dir).unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+
+        let state = McpGatewayState::try_new_with_workspace(Some(ws)).unwrap();
+        let sess_id = state.current_session_id.as_deref().unwrap().to_string();
+        state
+            .broker_server
+            .tool_auth
+            .sessions()
+            .revoke_session(&sess_id, "test revocation")
+            .unwrap();
+
+        let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_security_posture","arguments":{}}}"#;
+        let mut input = std::io::Cursor::new(format!("{}\n", std::str::from_utf8(req).unwrap()));
+        let mut output = Vec::new();
+        let engine = SecretGuardEngine::new();
+        run_mcp_server_with_state(&engine, &mut input, &mut output, &state);
+
+        let resp_str = String::from_utf8(output).unwrap();
+        let resp: Value = serde_json::from_str(resp_str.trim()).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.to_lowercase().contains("revoked"));
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scan_path_truncation_exposes_top_level_flag_and_accurate_leaks_found() {
+        let base = std::env::temp_dir().join(format!("sg_mcp_trunc_flag_{}", std::process::id()));
+        let ws = base.join("ws");
+        let sg_dir = base.join(".secretguard");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sg_dir).unwrap();
+        // Create an 11 MB clean file (> 10 MB scan_path limit) to trigger truncation
+        std::fs::write(ws.join("huge.bin"), vec![b'a'; 11 * 1024 * 1024]).unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        let prev_r = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
+        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+        std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", "1");
+
+        let state = McpGatewayState::try_new_with_workspace(Some(ws)).unwrap();
+        let fp = state.current_session_fingerprint.as_deref().unwrap();
+        state.broker_server.tool_auth.set_session_capability(
+            fp,
+            crate::tool_auth::SessionCapability {
+                allow_file_read: true,
+                ..Default::default()
+            },
+        );
+
+        let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"scan_path","arguments":{"path":"huge.bin"}}}"#;
+        let mut input = std::io::Cursor::new(format!("{}\n", std::str::from_utf8(req).unwrap()));
+        let mut output = Vec::new();
+        let engine = SecretGuardEngine::new();
+        run_mcp_server_with_state(&engine, &mut input, &mut output, &state);
+
+        let resp_str = String::from_utf8(output).unwrap();
+        let resp: Value = serde_json::from_str(resp_str.trim()).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["leaks_found"], 0);
+        assert_eq!(body["truncated"], true);
+        assert!(!body["warnings"].as_array().unwrap().is_empty());
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_r {
+            Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
+            None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scan_mcp_directory_stops_before_authorizing_beyond_max_depth() {
+        let base = std::env::temp_dir().join(format!("sg_mcp_depth_auth_{}", std::process::id()));
+        let ws = base.join("ws");
+        let sg_dir = base.join(".secretguard");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(ws.join("sub").join("deep")).unwrap();
+        std::fs::create_dir_all(&sg_dir).unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        let prev_r = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
+        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+        std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", "1");
+
+        let state = McpGatewayState::try_new_with_workspace(Some(ws.clone())).unwrap();
+        let sess_id = state.current_session_id.clone().unwrap();
+        let fp = state.current_session_fingerprint.clone().unwrap();
+        state.broker_server.tool_auth.set_session_capability(
+            &fp,
+            crate::tool_auth::SessionCapability {
+                allow_file_read: true,
+                ..Default::default()
+            },
+        );
+
+        let pinned = crate::workspace_fs::WorkspaceRoot::pin(&ws).unwrap();
+        let engine = SecretGuardEngine::new();
+        let mut findings = Vec::new();
+        let mut budget = McpScanBudget::default();
+
+        scan_mcp_directory_with_limits(
+            &pinned.root_dir(),
+            &state,
+            &sess_id,
+            &engine,
+            &mut findings,
+            0,
+            &mut budget,
+            McpScanLimits {
+                max_depth: 0,
+                max_files: 100,
+                max_dirs: 100,
+                max_dir_entries: 100,
+            },
+        )
+        .expect("depth-bounded scan");
+
+        assert_eq!(budget.dirs_visited, 1);
+        assert!(budget.truncated);
+        let ledger =
+            crate::audit::AuditLedger::load(Some(&crate::audit::AuditLedger::get_default_path()))
+                .unwrap();
+        assert_eq!(
+            ledger.records.len(),
+            0,
+            "subdir beyond max_depth must not be authorized"
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_r {
+            Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
+            None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

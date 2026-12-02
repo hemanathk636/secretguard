@@ -21,6 +21,7 @@ use crate::identity::{IdentityContext, RequesterType};
 use crate::policy::{AuthorizationDecision, OperationRequest, OperationType};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -403,7 +404,9 @@ impl IpcServer {
                 client_name: _client_name,
                 pid,
             } => {
-                if token != &self.expected_token {
+                let cand_digest = sha2::Sha256::digest(token.as_bytes());
+                let exp_digest = sha2::Sha256::digest(self.expected_token.as_bytes());
+                if !crate::constant_time_eq(&cand_digest, &exp_digest) {
                     return IpcMessage::AuthenticateResponse {
                         authenticated: false,
                         session_id: String::new(),
@@ -987,24 +990,54 @@ fn handle_ipc_stream<S: DeadlineRead + Write>(
     }
 }
 
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcpRowOwnerPid {
+    state: u32,
+    local_addr: u32,
+    local_port: u32,
+    remote_addr: u32,
+    remote_port: u32,
+    owning_pid: u32,
+}
+
+#[cfg(any(windows, test))]
+fn parse_tcp_table_owner_pid(buf: &[u8], server_port: u16, client_port: u16) -> Option<u32> {
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    let header_len = std::mem::size_of::<u32>();
+    if buf.len() < header_len {
+        return None;
+    }
+    let num_entries = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+    let max_rows = (buf.len() - header_len) / row_size;
+    if num_entries > max_rows {
+        return None;
+    }
+
+    for i in 0..num_entries {
+        let offset = header_len + i * row_size;
+        let row = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid)
+        };
+        if row.state == MIB_TCP_STATE_ESTAB {
+            let row_local_port = u16::from_be(row.local_port as u16);
+            let row_remote_port = u16::from_be(row.remote_port as u16);
+            let is_loopback = std::net::Ipv4Addr::from(row.local_addr.to_ne_bytes())
+                == std::net::Ipv4Addr::LOCALHOST
+                && std::net::Ipv4Addr::from(row.remote_addr.to_ne_bytes())
+                    == std::net::Ipv4Addr::LOCALHOST;
+            if is_loopback && row_local_port == client_port && row_remote_port == server_port {
+                return Some(row.owning_pid);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn get_tcp_peer_pid_tuple(server_port: u16, client_port: u16) -> Option<u32> {
-    #[repr(C)]
-    struct MIB_TCPROW_OWNER_PID {
-        state: u32,
-        local_addr: u32,
-        local_port: u32,
-        remote_addr: u32,
-        remote_port: u32,
-        owning_pid: u32,
-    }
-
-    #[repr(C)]
-    struct MIB_TCPTABLE_OWNER_PID {
-        num_entries: u32,
-        table: [MIB_TCPROW_OWNER_PID; 1],
-    }
-
     #[link(name = "iphlpapi")]
     extern "system" {
         fn GetExtendedTcpTable(
@@ -1019,10 +1052,11 @@ fn get_tcp_peer_pid_tuple(server_port: u16, client_port: u16) -> Option<u32> {
 
     const AF_INET: u32 = 2;
     const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
-    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const MAX_TCP_TABLE_BYTES: u32 = 16 * 1024 * 1024;
 
     let mut size: u32 = 0;
-    unsafe {
+    let init_ret = unsafe {
         GetExtendedTcpTable(
             std::ptr::null_mut(),
             &mut size,
@@ -1030,45 +1064,37 @@ fn get_tcp_peer_pid_tuple(server_port: u16, client_port: u16) -> Option<u32> {
             AF_INET,
             TCP_TABLE_OWNER_PID_ALL,
             0,
-        );
-    }
-    if size == 0 {
-        return None;
-    }
-
-    let mut buf: Vec<u8> = vec![0; size as usize];
-    let ret = unsafe {
-        GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            &mut size,
-            0,
-            AF_INET,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
         )
     };
-
-    if ret != 0 {
+    if init_ret != ERROR_INSUFFICIENT_BUFFER && init_ret != 0 {
         return None;
     }
 
-    let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-    let entries = table.num_entries as usize;
-    let ptr = buf.as_ptr() as usize + std::mem::size_of::<u32>();
-    let rows = unsafe { std::slice::from_raw_parts(ptr as *const MIB_TCPROW_OWNER_PID, entries) };
-
-    for row in rows {
-        if row.state == MIB_TCP_STATE_ESTAB {
-            let row_local_port = u16::from_be(row.local_port as u16);
-            let row_remote_port = u16::from_be(row.remote_port as u16);
-            // Verify complete 4-tuple on loopback connection:
-            // 127.0.0.1 in network byte order is 0x0100007f (in little-endian memory)
-            let is_loopback = (row.local_addr == 0x0100007f || row.local_addr == 0x7f000001)
-                && (row.remote_addr == 0x0100007f || row.remote_addr == 0x7f000001);
-            if is_loopback && row_local_port == client_port && row_remote_port == server_port {
-                return Some(row.owning_pid);
-            }
+    for _ in 0..3 {
+        if size < std::mem::size_of::<u32>() as u32 || size > MAX_TCP_TABLE_BYTES {
+            return None;
         }
+        let mut buf: Vec<u8> = vec![0; size as usize];
+        let mut actual_size = size;
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                &mut actual_size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if ret == 0 {
+            let valid_len = (actual_size as usize).min(buf.len());
+            return parse_tcp_table_owner_pid(&buf[..valid_len], server_port, client_port);
+        }
+        if ret == ERROR_INSUFFICIENT_BUFFER {
+            size = actual_size;
+            continue;
+        }
+        return None;
     }
     None
 }
@@ -1688,5 +1714,70 @@ mod tests {
 
         std::env::remove_var("SECRETGUARD_DIR");
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_tcp_table_owner_pid_bounds_and_unaligned() {
+        // 1. Truncated buffer must fail closed without panic
+        assert_eq!(parse_tcp_table_owner_pid(&[1, 0, 0], 8080, 12345), None);
+
+        // 2. Oversized num_entries must fail closed without OOB read
+        let mut bad_count = vec![0u8; 4 + std::mem::size_of::<MibTcpRowOwnerPid>()];
+        bad_count[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(parse_tcp_table_owner_pid(&bad_count, 8080, 12345), None);
+
+        // 3. Valid unaligned buffer (offset by 1 byte) must still parse safely
+        let row = MibTcpRowOwnerPid {
+            state: 5, // MIB_TCP_STATE_ESTAB
+            local_addr: 0x0100007f,
+            local_port: (12345u16).to_be() as u32,
+            remote_addr: 0x0100007f,
+            remote_port: (8080u16).to_be() as u32,
+            owning_pid: 4242,
+        };
+        let row_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&row as *const MibTcpRowOwnerPid) as *const u8,
+                std::mem::size_of::<MibTcpRowOwnerPid>(),
+            )
+        };
+        let mut unaligned = vec![0xAAu8]; // 1-byte shift to force unaligned slice
+        unaligned.extend_from_slice(&1u32.to_ne_bytes());
+        unaligned.extend_from_slice(row_bytes);
+        assert_eq!(
+            parse_tcp_table_owner_pid(&unaligned[1..], 8080, 12345),
+            Some(4242)
+        );
+    }
+
+    #[test]
+    fn test_constant_time_eq_semantics() {
+        assert!(crate::constant_time_eq(b"sg_ipc_abc", b"sg_ipc_abc"));
+        assert!(!crate::constant_time_eq(b"sg_ipc_abc", b"sg_ipc_abd"));
+        assert!(!crate::constant_time_eq(b"sg_ipc_abc", b"sg_ipc_abcd"));
+    }
+
+    #[test]
+    fn test_parse_tcp_table_owner_pid_rejects_swapped_endian_1_0_0_127() {
+        let row = MibTcpRowOwnerPid {
+            state: 5,
+            local_addr: 0x7f000001u32.to_le(), // 1.0.0.127 in network byte order on LE
+            local_port: (12345u16).to_be() as u32,
+            remote_addr: 0x7f000001u32.to_le(),
+            remote_port: (8080u16).to_be() as u32,
+            owning_pid: 4242,
+        };
+        let row_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&row as *const MibTcpRowOwnerPid) as *const u8,
+                std::mem::size_of::<MibTcpRowOwnerPid>(),
+            )
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_ne_bytes());
+        buf.extend_from_slice(row_bytes);
+        if cfg!(target_endian = "little") {
+            assert_eq!(parse_tcp_table_owner_pid(&buf, 8080, 12345), None);
+        }
     }
 }

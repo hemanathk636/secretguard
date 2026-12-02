@@ -42,6 +42,20 @@ use patterns::get_high_confidence_patterns;
 pub use patterns::{Confidence, SecretPattern, Severity};
 use synthetic::generate_synthetic_token;
 
+/// Compares two equal-length byte slices without data-dependent early exit.
+/// Note: returns `false` immediately when `a.len() != b.len()` (does not provide
+/// length-independent timing for variable-length inputs; hash to fixed length first if needed).
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FindingMatch {
     pub rule_id: String,

@@ -405,6 +405,104 @@ struct ScanState {
     skipped_details: Vec<String>,
 }
 
+/// Finds byte ranges `(start, end)` of complete private-key PEM blocks in `text`.
+pub fn find_multiline_pem_blocks(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains("-----BEGIN ") {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut blocks = Vec::new();
+    let mut search_pos = 0usize;
+    while search_pos < bytes.len() {
+        let Some(rel_start) = bytes[search_pos..]
+            .windows(11)
+            .position(|w| w == b"-----BEGIN ")
+        else {
+            break;
+        };
+        let start = search_pos + rel_start;
+        let header_rest = &bytes[start + 11..];
+        let header_line_limit = header_rest
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+            .unwrap_or(header_rest.len())
+            .min(128);
+        let Some(rel_header_end) = header_rest[..header_line_limit]
+            .windows(5)
+            .position(|w| w == b"-----")
+        else {
+            search_pos = start + 11;
+            continue;
+        };
+        let pem_type = &header_rest[..rel_header_end];
+        let content_start = start + 11 + rel_header_end + 5;
+
+        let mut end_marker = Vec::with_capacity(9 + pem_type.len() + 5);
+        end_marker.extend_from_slice(b"-----END ");
+        end_marker.extend_from_slice(pem_type);
+        end_marker.extend_from_slice(b"-----");
+
+        if content_start <= bytes.len() {
+            if let Some(rel_end) = bytes[content_start..]
+                .windows(end_marker.len())
+                .position(|w| w == end_marker.as_slice())
+            {
+                let block_end = content_start + rel_end + end_marker.len();
+                if crate::vault::StreamSanitizer::is_private_key_type(pem_type) {
+                    blocks.push((start, block_end));
+                }
+                search_pos = block_end;
+                continue;
+            }
+        }
+        search_pos = content_start;
+    }
+    blocks
+}
+
+/// Masks only the byte ranges of `line` that overlap `pem_blocks`, preserving any
+/// non-PEM content before `-----BEGIN ` or after `-----END ` for normal scanning.
+pub fn mask_line_pem_overlaps<'a>(
+    line: &'a str,
+    line_start: usize,
+    pem_blocks: &[(usize, usize)],
+) -> std::borrow::Cow<'a, str> {
+    let line_end = line_start + line.len();
+    let mut overlaps: Vec<(usize, usize)> = pem_blocks
+        .iter()
+        .filter_map(|&(ps, pe)| {
+            if ps < line_end && pe > line_start {
+                let rel_s = ps.saturating_sub(line_start).min(line.len());
+                let rel_e = pe.saturating_sub(line_start).min(line.len());
+                if rel_s < rel_e && line.is_char_boundary(rel_s) && line.is_char_boundary(rel_e) {
+                    Some((rel_s, rel_e))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+    if overlaps.is_empty() {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    overlaps.sort_by_key(|&(s, _)| s);
+    let mut masked = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for (s, e) in overlaps {
+        if s > cursor {
+            masked.push_str(&line[cursor..s]);
+        }
+        masked.push(' ');
+        cursor = cursor.max(e);
+    }
+    if cursor < line.len() {
+        masked.push_str(&line[cursor..]);
+    }
+    std::borrow::Cow::Owned(masked)
+}
+
 fn scan_single_file(
     path: &Path,
     engine: &SecretGuardEngine,
@@ -491,12 +589,43 @@ fn scan_single_file(
     let file_display = path.display().to_string();
     let minified_file = is_minified_filename(path);
 
+    let pem_blocks = find_multiline_pem_blocks(&text);
+    for &(pem_start, pem_end) in &pem_blocks {
+        let line_no = 1 + text[..pem_start].bytes().filter(|&b| b == b'\n').count();
+        let dedup_key = format!(
+            "{}|{}|SG011|{}|{}",
+            file_display, line_no, pem_start, pem_end
+        );
+        if state.seen_keys.insert(dedup_key) {
+            let snippet = "[REDACTED]".to_string();
+            let fid = stable_id(&[&file_display, &line_no.to_string(), "SG011", &snippet]);
+            state.stats.leaks_found += 1;
+            state.findings.push(ScanFinding {
+                finding_id: fid,
+                file: file_display.clone(),
+                line: line_no,
+                rule_id: "SG011".to_string(),
+                rule_name: "Private Key Block".to_string(),
+                severity: Severity::Critical,
+                confidence: Confidence::High,
+                reason: "Matched multiline PEM private key block".to_string(),
+                redacted_snippet: snippet,
+            });
+        }
+    }
+
+    let base_ptr = text.as_ptr() as usize;
     for (idx, line) in text.lines().enumerate() {
         state.stats.lines_scanned += 1;
         let line_no = idx + 1;
-        let is_minified_line = minified_file || line.len() > MINIFIED_LINE_THRESHOLD;
+        let line_start = line.as_ptr() as usize - base_ptr;
+        let effective_line = mask_line_pem_overlaps(line, line_start, &pem_blocks);
+        if effective_line.trim().is_empty() {
+            continue;
+        }
+        let is_minified_line = minified_file || effective_line.len() > MINIFIED_LINE_THRESHOLD;
 
-        let res = engine.scan_and_sanitize(line);
+        let res = engine.scan_and_sanitize(&effective_line);
         if !res.has_secret {
             continue;
         }
@@ -1301,4 +1430,53 @@ pub fn scan_staged_blobs_in_dir_with_limit(
     }
 
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_multiline_pem_blocks_detects_private_key_and_ignores_certificate() {
+        let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
+        let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
+        let sample = format!(
+            "-----BEGIN CERTIFICATE-----\nCERTDATA\n-----END CERTIFICATE-----\n{}\nMIIEowIBAAKCAQEA\n{}\n",
+            begin_key, end_key
+        );
+        let blocks = find_multiline_pem_blocks(&sample);
+        assert_eq!(blocks.len(), 1);
+        let (s, e) = blocks[0];
+        assert!(sample[s..e].starts_with(&begin_key));
+        assert!(sample[s..e].ends_with(&end_key));
+    }
+
+    #[test]
+    fn test_find_multiline_pem_blocks_unclosed_header_does_not_skip_later_valid_key() {
+        let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
+        let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
+        let sample = format!(
+            "# -----BEGIN RSA PRIVATE KEY\n{}\nMIIEowIBAAKCAQEA\n{}\n",
+            begin_key, end_key
+        );
+        let blocks = find_multiline_pem_blocks(&sample);
+        assert_eq!(blocks.len(), 1);
+        let (s, e) = blocks[0];
+        assert!(sample[s..e].starts_with(&begin_key));
+        assert!(sample[s..e].ends_with(&end_key));
+    }
+
+    #[test]
+    fn test_mask_line_pem_overlaps_preserves_non_pem_secrets() {
+        let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
+        let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
+        let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let sample = format!("KEY={} {}\nBODY\n{} AFTER=1\n", aws_key, begin_key, end_key);
+        let blocks = find_multiline_pem_blocks(&sample);
+        assert_eq!(blocks.len(), 1);
+        let first_line = sample.lines().next().unwrap();
+        let masked = mask_line_pem_overlaps(first_line, 0, &blocks);
+        assert!(masked.contains(&aws_key));
+        assert!(!masked.contains("BEGIN RSA"));
+    }
 }

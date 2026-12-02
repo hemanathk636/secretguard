@@ -208,6 +208,7 @@ pub enum AgentSessionError {
     WorkspaceMismatch,
     ReplayDetected,
     SequenceExhausted,
+    LockPoisoned,
 }
 
 impl fmt::Display for AgentSessionError {
@@ -239,6 +240,9 @@ impl fmt::Display for AgentSessionError {
             }
             AgentSessionError::SequenceExhausted => {
                 write!(f, "Session sequence capacity exhausted (fail-closed).")
+            }
+            AgentSessionError::LockPoisoned => {
+                write!(f, "Session registry lock poisoned (fail-closed).")
             }
         }
     }
@@ -295,7 +299,10 @@ impl AgentSessionManager {
         workspace_scope: PathBuf,
         now: Instant,
     ) -> Result<AgentSession, AgentSessionError> {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| AgentSessionError::LockPoisoned)?;
         Self::cleanup_expired_locked(&mut store, now, self.limits.max_active_sessions);
 
         if store.sessions.len() >= self.limits.max_active_sessions {
@@ -349,7 +356,10 @@ impl AgentSessionManager {
 
         // First check store state (revocation, existence, expiry, observed bindings)
         let snapshot = {
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| AgentSessionError::LockPoisoned)?;
             if let Some(&until) = store.revoked_until.get(session_id) {
                 if now < until {
                     return Err(AgentSessionError::SessionRevoked);
@@ -438,7 +448,10 @@ impl AgentSessionManager {
 
         // Re-acquire store lock to re-verify session wasn't revoked or expired
         // during the live OS check (TOCTOU mitigation) and update state.
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| AgentSessionError::LockPoisoned)?;
         if store
             .revoked_until
             .get(session_id)
@@ -494,7 +507,10 @@ impl AgentSessionManager {
         session_id: &str,
         now: Instant,
     ) -> Result<(), AgentSessionError> {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| AgentSessionError::LockPoisoned)?;
         if store
             .revoked_until
             .get(session_id)
@@ -520,7 +536,9 @@ impl AgentSessionManager {
     /// Immediately revokes all active sessions bound to `pid`.
     pub fn revoke_all_for_pid(&self, pid: u32) -> usize {
         let now = Instant::now();
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut store) = self.store.lock() else {
+            return 0;
+        };
         let matching: Vec<String> = store
             .sessions
             .iter()
@@ -549,18 +567,24 @@ impl AgentSessionManager {
     }
 
     pub fn cleanup_expired_at(&self, now: Instant) -> usize {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut store) = self.store.lock() else {
+            return 0;
+        };
         Self::cleanup_expired_locked(&mut store, now, self.limits.max_active_sessions)
     }
 
     pub fn active_session_count(&self) -> usize {
-        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(store) = self.store.lock() else {
+            return 0;
+        };
         store.sessions.len()
     }
 
     /// Returns non-secret summaries of all active sessions (never exposes `session_id`).
     pub fn active_session_summaries(&self) -> Vec<AgentSessionSummary> {
-        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(store) = self.store.lock() else {
+            return Vec::new();
+        };
         store.sessions.values().map(AgentSession::summary).collect()
     }
 
@@ -875,4 +899,38 @@ fn current_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_agent_session_manager_fails_closed_when_lock_poisoned() {
+        let mgr = std::sync::Arc::new(AgentSessionManager::new(SessionLimits::default()));
+        let mgr_c = std::sync::Arc::clone(&mgr);
+        let _ = std::thread::spawn(move || {
+            let _guard = mgr_c.store.lock().unwrap();
+            panic!("intentional lock poison");
+        })
+        .join();
+
+        let id = AgentIdentity::from_identity_context(&IdentityContext::current());
+        let ws = std::env::temp_dir();
+        assert_eq!(
+            mgr.create_session_at(id, ws, Instant::now()).unwrap_err(),
+            AgentSessionError::LockPoisoned
+        );
+        assert_eq!(
+            mgr.validate_session_at(
+                "sess_any",
+                &SessionValidationContext::default(),
+                Instant::now()
+            )
+            .unwrap_err(),
+            AgentSessionError::LockPoisoned
+        );
+        assert_eq!(mgr.active_session_count(), 0);
+        assert!(mgr.active_session_summaries().is_empty());
+    }
 }

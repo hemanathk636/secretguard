@@ -1288,9 +1288,13 @@ impl SecurityBroker {
 
     /// Evaluates an OperationRequest, records it to the tamper-evident audit ledger, and returns the decision
     pub fn authorize(&self, req: &OperationRequest) -> AuthorizationDecision {
-        let decision = {
-            let engine = self.policy_engine.read().unwrap();
-            engine.evaluate(req)
+        let decision = match self.policy_engine.read() {
+            Ok(engine) => engine.evaluate(req),
+            Err(_) => {
+                return AuthorizationDecision::Deny {
+                    reason: "Security Fail-Closed: Policy engine lock poisoned.".to_string(),
+                };
+            }
         };
 
         if let Err(e) = self.record_and_persist(req, &decision) {
@@ -1311,9 +1315,13 @@ impl SecurityBroker {
         req: &OperationRequest,
         approval: Option<&ApprovalToken>,
     ) -> AuthorizationDecision {
-        let raw_decision = {
-            let engine = self.policy_engine.read().unwrap();
-            engine.evaluate(req)
+        let raw_decision = match self.policy_engine.read() {
+            Ok(engine) => engine.evaluate(req),
+            Err(_) => {
+                return AuthorizationDecision::Deny {
+                    reason: "Security Fail-Closed: Policy engine lock poisoned.".to_string(),
+                };
+            }
         };
 
         let final_decision = match raw_decision {
@@ -1680,8 +1688,12 @@ SUBCOMMANDS:
         let broker = Self::new();
         match args[0].as_str() {
             "status" => {
-                let policies = broker.policy_engine.read().unwrap();
-                let ledger = broker.audit_ledger.lock().unwrap();
+                let (Ok(policies), Ok(ledger)) =
+                    (broker.policy_engine.read(), broker.audit_ledger.lock())
+                else {
+                    eprintln!("❌ Security Fail-Closed: Broker status lock poisoned.");
+                    return;
+                };
                 println!("🛡️  SecretGuard Local Security Broker Status");
                 println!("────────────────────────────────────────────");
                 println!("Active Policy Rules:  {}", policies.rules.len());
