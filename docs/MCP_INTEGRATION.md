@@ -1,0 +1,160 @@
+# SecretGuard MCP Integration Guide (Provider-Independent)
+
+SecretGuard's Model Context Protocol (MCP) gateway runs **100% locally** over `stdio` and enforces workspace boundaries, sensitive-path denial, session/sequence validation, and tamper-evident audit logging **without requiring FreeLLMAPI, Claude, OpenAI, or any paid AI provider**.
+
+```
+AI Coding Agent  ──(MCP stdio)──▶  SecretGuard MCP Gateway  ──▶  ToolAuthorizationEngine  ──▶  AuditLedger
+       │                                                                (local)               (local HMAC/SHA-256)
+       └──(independently configured by user)──▶  Optional AI Provider / Local LLM / Router
+```
+
+---
+
+## 1. Standard CLI & Capability Contract
+
+SecretGuard is **deny-by-default**: file reads, file writes, shell execution, and network egress are all disabled unless explicitly enabled.
+
+### Startup Profiles
+
+- **Default (Deny-All):**
+  ```sh
+  secretguard mcp --workspace <WORKSPACE_PATH>
+  ```
+- **Read-Only Workspace Scanning & Authorization (Recommended Starting Profile):**
+  ```sh
+  secretguard mcp --workspace <WORKSPACE_PATH> --allow-read
+  ```
+- **Read/Write Workspace Authorization:**
+  ```sh
+  secretguard mcp --workspace <WORKSPACE_PATH> --allow-read --allow-write
+  ```
+
+`--workspace=<WORKSPACE_PATH>` is also supported. Unknown flags, empty `--workspace` values, or duplicate `--workspace` flags fail closed on startup.
+
+### Environment Variables
+
+| Variable | Purpose | Default / Fail-Closed Behavior |
+| --- | --- | --- |
+| `SECRETGUARD_WORKSPACE` | Fallback workspace root if `--workspace` is omitted | Must be a valid non-broad directory; empty or broad roots (`/`, `C:\`, home dir) fail closed |
+| `SECRETGUARD_MCP_ALLOW_READ` | `"1"` or `"true"` enables `allow_file_read` | `"false"` (deny-by-default); invalid boolean values fail closed |
+| `SECRETGUARD_MCP_ALLOW_WRITE` | `"1"` or `"true"` enables `allow_file_write` | `"false"` (deny-by-default); invalid boolean values fail closed |
+| `SECRETGUARD_DIR` | Directory for `audit_ledger.json`, `audit_checkpoint.json`, `audit.hmac.key`, and `ipc.token` | Defaults to `~/.secretguard` (`%USERPROFILE%\.secretguard` on Windows) |
+
+> **Note:** Shell execution and network egress remain disabled by default in MCP capability profiles (`--allow-read` / `--allow-write` do not enable shell or network access).
+
+---
+
+## 2. Security Controls & Lifecycle
+
+- **Workspace Containment & Safe Open (`src/workspace_fs.rs`):**
+  - Overly broad roots (`/`, drive roots, home directories) are rejected fail-closed.
+  - On **Linux/Unix**, `scan_path` pins the workspace root FD and traverses/opens targets with `openat` + `O_NOFOLLOW` + `O_CLOEXEC` + `O_NONBLOCK` + `fstat` without mutating file permissions (`chmod` is never called).
+  - On **Windows**, `scan_path` anchors workspace directory handles without `FILE_SHARE_DELETE`, opens targets with `FILE_FLAG_OPEN_REPARSE_POINT`, and rejects `FILE_ATTRIBUTE_REPARSE_POINT` (symlinks/junctions) via `GetFileInformationByHandle` without enforcing vault-only ACLs.
+- **Sensitive-Path Denial (`src/tool_auth.rs`):** Always denies `.env`, `.env.*`, `.ssh`, `id_rsa`, `id_ed25519`, `.secretguard`, `vault.enc`, `ipc.token`, `audit.jsonl`, `audit.key`, `.git/hooks`, `.git/config`, `.gitconfig`, `.npmrc`, `.pypirc`, and `.netrc` — even when `--allow-read` or `--allow-write` is enabled.
+- **Session Lifecycle (`src/mcp.rs`, `src/ipc.rs`, `src/agent_session.rs`):**
+  - On startup, the MCP gateway starts its local IPC broker and authenticates via OS kernel socket peer-PID verification (`GetExtendedTcpTable` on Windows, `/proc/net/tcp` on Linux).
+  - Raw bearer session IDs and broker tokens are never exposed to the AI agent; only the non-secret session fingerprint is visible.
+  - Requests use server-side monotonic sequence numbers (`next_sequence()`) and reject revoked/expired sessions.
+- **Tamper-Evident Audit Ledger (`src/audit.rs`):**
+  - Decisions from `authorize_tool_action`, `scan_path`, and `eval_firewall_policy` are persisted atomically (`AuditLedger::append_decision_atomic`).
+  - Audit persistence failures **fail closed** (no scan output or policy allow is returned if audit recording fails).
+
+---
+
+## 3. Security Boundary (Read Before Deploying)
+
+**SecretGuard's MCP gateway is a cooperative authorization layer — it is NOT an OS sandbox.**
+
+| Enforced by SecretGuard MCP | NOT Automatically Enforced (Bypassable) |
+| --- | --- |
+| Calls routed through SecretGuard MCP tools (`authorize_tool_action`, `authorize_operation`, `execute_delegated_call`, `scan_path`, `eval_firewall_policy`) | Agent's **native** filesystem tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`) |
+| Workspace-scoped read/write capability checks | Agent's **native** shell execution (`Bash`, terminal runners) |
+| Sensitive-path denial (`.env`, `.ssh`, etc.) | Direct outbound network requests made by the agent or subprocesses |
+| Session, sequence, and fail-closed audit logging | Other MCP servers configured alongside SecretGuard |
+
+**Mitigation:** Whenever your AI coding agent supports tool restriction (such as Claude Code's `--tools=` or `--disallowedTools`), disable native filesystem/shell tools so the agent must use SecretGuard MCP tools.
+
+---
+
+## 4. Portable Agent Integration Examples
+
+Replace `<PATH_TO_SECRETGUARD>`, `<WORKSPACE_PATH>`, and `<AUDIT_DIR>` with your local paths. Never store API keys or tokens in MCP configs.
+
+### Generic Stdio MCP Client (`DOCUMENTED`)
+
+Standard MCP `2024-11-05` stdio configuration (works regardless of which LLM provider your client uses):
+
+```json
+{
+  "mcpServers": {
+    "secretguard": {
+      "command": "<PATH_TO_SECRETGUARD>",
+      "args": [
+        "mcp",
+        "--workspace",
+        "<WORKSPACE_PATH>",
+        "--allow-read"
+      ],
+      "env": {
+        "SECRETGUARD_DIR": "<AUDIT_DIR>"
+      }
+    }
+  }
+}
+```
+
+### Claude Code (`VERIFIED`)
+
+Verified end-to-end with Claude Code (`2.1.332`) using strict, isolated project-level MCP flags without modifying global user settings:
+
+1. Save the JSON above as `secretguard-mcp.json`.
+2. Run Claude Code with native built-in tools disabled (`--tools=`) and strict MCP isolation (`--strict-mcp-config`):
+   - **Linux / macOS:**
+     ```sh
+     claude -p \
+       --strict-mcp-config \
+       --mcp-config ./secretguard-mcp.json \
+       --tools="" \
+       --allowedTools "mcp__secretguard__*" \
+       "Use get_security_posture, then scan_path on <WORKSPACE_PATH>/app.rs and <WORKSPACE_PATH>/.env."
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     "Use get_security_posture, then scan_path on <WORKSPACE_PATH>\app.rs and <WORKSPACE_PATH>\.env." | `
+       claude -p --strict-mcp-config --mcp-config .\secretguard-mcp.json --tools= --allowedTools "mcp__secretguard__*"
+     ```
+   *(In PowerShell, `--tools=` avoids empty-argument stripping that occurs with `--tools ""`.)*
+
+### Cline (`DOCUMENTED — NOT VERIFIED`)
+
+Cline supports stdio `mcpServers` in its VS Code MCP settings (`cline_mcp_settings.json`) using the same JSON structure shown in the Generic Stdio example above.
+- **Caveat:** Cline was not installed on the verification host (`NOT VERIFIED` live). If Cline's built-in file/command tools remain enabled, Cline can still bypass SecretGuard unless native tool approvals are disabled or restricted.
+
+### Cursor (`NOT VERIFIED`)
+
+Cursor was not installed on the verification host, so Cursor-specific MCP configuration behavior and native-tool restriction options are `NOT VERIFIED`.
+
+---
+
+## 5. Step-by-Step Setup & Verification
+
+1. **Build or install SecretGuard:**
+   ```sh
+   cargo build --release
+   ```
+   Binary path: `./target/release/secretguard` (Linux/macOS) or `.\target\release\secretguard.exe` (Windows).
+2. **Choose a workspace and capability profile:** Start with `--workspace <WORKSPACE_PATH> --allow-read` (add `--allow-write` only when write authorization is needed).
+3. **Configure your MCP client** using the JSON template above (optionally set `SECRETGUARD_DIR` to isolate audit logs per project/test).
+4. **Verify MCP connectivity:** Have your agent call `get_security_posture` (or `authenticate_client`).
+5. **Verify authorization:** Test `scan_path` on a harmless source file (expected: `AllowDelegated`) and on `.env` (expected: `Deny:[deny-sensitive-path]`).
+6. **Verify tamper-evident audit integrity:**
+   - **Linux / macOS:**
+     ```sh
+     SECRETGUARD_DIR="<AUDIT_DIR>" secretguard audit-ledger verify
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     $env:SECRETGUARD_DIR = "<AUDIT_DIR>"
+     secretguard.exe audit-ledger verify
+     ```
+   Expected output: `Audit Ledger Integrity Verified: <N> records intact`.
