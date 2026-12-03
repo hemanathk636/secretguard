@@ -158,3 +158,11 @@ Cursor was not installed on the verification host, so Cursor-specific MCP config
      secretguard.exe audit-ledger verify
      ```
    Expected output: `Audit Ledger Integrity Verified: <N> records intact`.
+
+---
+
+## 6. Operational Limits & Security Guarantees
+
+- **Sequential JSON-RPC Processing:** `run_mcp_server_with_state` processes stdio JSON-RPC requests sequentially in arrival order so `McpGatewayState::next_sequence()` maintains monotonic sequence ordering for `AgentSessionManager` replay protection.
+- **Session-Validated `get_security_posture`:** `get_security_posture` validates the active session against `AgentSessionManager` (including revocation, expiration, peer PID, and sequence) and fails closed on poisoned locks.
+- **`scan_path` Resource Bounds & Truncation Reporting:** Directory scans enforce `MAX_SCAN_DEPTH` (`32`), `MAX_SCAN_FILES` (`5,000`), `MAX_SCAN_DIRS` (`1,000`), and `MAX_DIR_ENTRIES` (`10,000`). Responses always include a top-level `"truncated"` boolean, keep `"warnings"` separate from `"findings"`, and count `"leaks_found"` strictly over secret findings. Multiline private-key PEM blocks are detected while preserving same-line non-PEM secrets.

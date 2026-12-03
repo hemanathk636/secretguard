@@ -192,6 +192,15 @@ Measured across a **synthetic test suite of 1,000 commands** (500 synthetic cred
 
 ---
 
+## AI Agent & MCP Security Gateway
+
+SecretGuard provides a **cooperative, provider-independent security control plane** for AI coding agents and MCP clients (see [ARCHITECTURE.md](ARCHITECTURE.md), [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)):
+
+- **Protocol-Level Mediation (Not an OS Sandbox):** SecretGuard enforces deny-first tool authorization (`ToolAuthorizationEngine`), workspace-bound filesystem traversal (`workspace_fs`), session lifecycle/sequence replay protection (`AgentSessionManager`), and mandatory audit-before-exec in firewall wrapper mode. It **complements** native AI provider sandboxing rather than replacing OS-level containment; native agent tools outside the MCP/wrapper path can bypass mediation unless separately restricted.
+- **Dashboard Status:** The authenticated local dashboard backend (Phase 7: single-use bootstrap token, `HttpOnly; SameSite=Strict` cookies, fixed-digest CSRF validation, `/api/status`, `/api/scan`) is implemented. The full **Futuristic Security Command Center UI** is planned for Stage 4 (Phases 22–32).
+
+---
+
 ## Release Notes
 
 ### `v1.0.0` (Current Release)
