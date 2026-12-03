@@ -1,8 +1,9 @@
 use crate::SecretGuardEngine;
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Key, Nonce,
 };
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -2280,6 +2281,259 @@ pub fn derive_vault_key(passphrase: Option<&str>) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+pub const VAULT_V4_MAGIC: &[u8; 8] = b"SGVAULT4";
+pub const VAULT_V4_VERSION: u8 = 4;
+pub const VAULT_V4_FLAG_NO_PASSPHRASE: u8 = 0x00;
+pub const VAULT_V4_FLAG_ARGON2ID: u8 = 0x01;
+pub const VAULT_V4_HEADER_LEN: usize = 38;
+pub const VAULT_V4_ARGON2_M_COST_KIB: u32 = 65_536; // 64 MiB
+pub const VAULT_V4_ARGON2_T_COST: u32 = 3;
+pub const VAULT_V4_ARGON2_P_COST: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultV4Header {
+    pub version: u8,
+    pub flags: u8,
+    pub salt: [u8; 16],
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl VaultV4Header {
+    pub fn new(passphrase_protected: bool) -> Self {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        if passphrase_protected {
+            Self {
+                version: VAULT_V4_VERSION,
+                flags: VAULT_V4_FLAG_ARGON2ID,
+                salt,
+                m_cost_kib: VAULT_V4_ARGON2_M_COST_KIB,
+                t_cost: VAULT_V4_ARGON2_T_COST,
+                p_cost: VAULT_V4_ARGON2_P_COST,
+            }
+        } else {
+            Self {
+                version: VAULT_V4_VERSION,
+                flags: VAULT_V4_FLAG_NO_PASSPHRASE,
+                salt,
+                m_cost_kib: 0,
+                t_cost: 0,
+                p_cost: 0,
+            }
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; VAULT_V4_HEADER_LEN] {
+        let mut out = [0u8; VAULT_V4_HEADER_LEN];
+        out[0..8].copy_from_slice(VAULT_V4_MAGIC);
+        out[8] = self.version;
+        out[9] = self.flags;
+        out[10..26].copy_from_slice(&self.salt);
+        out[26..30].copy_from_slice(&self.m_cost_kib.to_le_bytes());
+        out[30..34].copy_from_slice(&self.t_cost.to_le_bytes());
+        out[34..38].copy_from_slice(&self.p_cost.to_le_bytes());
+        out
+    }
+
+    pub fn parse_and_validate(data: &[u8]) -> Result<Self, String> {
+        if data.len() < VAULT_V4_HEADER_LEN + 12 + 16 {
+            return Err("Encrypted v4 vault data is corrupted or truncated".to_string());
+        }
+        if &data[0..8] != VAULT_V4_MAGIC {
+            return Err("Invalid v4 vault magic".to_string());
+        }
+        let version = data[8];
+        if version != VAULT_V4_VERSION {
+            return Err(format!("Unsupported v4 vault version: {}", version));
+        }
+        let flags = data[9];
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&data[10..26]);
+        let m_cost_kib = u32::from_le_bytes([data[26], data[27], data[28], data[29]]);
+        let t_cost = u32::from_le_bytes([data[30], data[31], data[32], data[33]]);
+        let p_cost = u32::from_le_bytes([data[34], data[35], data[36], data[37]]);
+
+        // Strict pre-allocation validation: only explicitly supported KDF profiles are accepted
+        match flags {
+            VAULT_V4_FLAG_NO_PASSPHRASE => {
+                if m_cost_kib != 0 || t_cost != 0 || p_cost != 0 {
+                    return Err(
+                        "Invalid KDF parameters for no-passphrase v4 vault (must be zero)"
+                            .to_string(),
+                    );
+                }
+            }
+            VAULT_V4_FLAG_ARGON2ID => {
+                if m_cost_kib != VAULT_V4_ARGON2_M_COST_KIB
+                    || t_cost != VAULT_V4_ARGON2_T_COST
+                    || p_cost != VAULT_V4_ARGON2_P_COST
+                {
+                    return Err(format!(
+                        "Unsupported or excessive Argon2id KDF parameters (m={}, t={}, p={}); rejecting before allocation",
+                        m_cost_kib, t_cost, p_cost
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("Unsupported v4 vault flags: 0x{:02x}", other));
+            }
+        }
+
+        Ok(Self {
+            version,
+            flags,
+            salt,
+            m_cost_kib,
+            t_cost,
+            p_cost,
+        })
+    }
+}
+
+/// Derives a 256-bit v4 vault encryption key from the master key and optional passphrase.
+/// When a passphrase is provided, stretches it with Argon2id using the header's random
+/// 16-byte salt and explicitly validated KDF profile, then combines it with the 256-bit
+/// master key via RFC 5869 HKDF-SHA256.
+pub fn derive_vault_key_v4(
+    passphrase: Option<&str>,
+    header: &VaultV4Header,
+) -> Result<[u8; 32], String> {
+    let mut master = get_or_generate_master_key()?;
+    match (header.flags, passphrase) {
+        (VAULT_V4_FLAG_NO_PASSPHRASE, None) => {
+            let info = b"SECRETGUARD_V4_HKDF_AES256GCM_KEY";
+            let mut derived = hkdf_sha256(&header.salt, &master, info, 32);
+            volatile_zeroize(&mut master);
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&derived[..32]);
+            volatile_zeroize(&mut derived);
+            Ok(key)
+        }
+        (VAULT_V4_FLAG_ARGON2ID, Some(pass)) => {
+            let params = Params::new(header.m_cost_kib, header.t_cost, header.p_cost, Some(32))
+                .map_err(|e| {
+                    volatile_zeroize(&mut master);
+                    format!("Invalid Argon2id parameters: {}", e)
+                })?;
+            struct ZeroizingBlocks(Vec<Block>);
+            impl Drop for ZeroizingBlocks {
+                #[inline(never)]
+                fn drop(&mut self) {
+                    for block in self.0.iter_mut() {
+                        for word in block.as_mut().iter_mut() {
+                            unsafe {
+                                std::ptr::write_volatile(word, 0);
+                            }
+                        }
+                    }
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+            let mut memory_blocks = ZeroizingBlocks(vec![Block::default(); params.block_count()]);
+            let mut pw_key = [0u8; 32];
+            let kdf_res = argon2.hash_password_into_with_memory(
+                pass.as_bytes(),
+                &header.salt,
+                &mut pw_key,
+                &mut memory_blocks.0,
+            );
+            drop(memory_blocks);
+
+            if let Err(e) = kdf_res {
+                volatile_zeroize(&mut master);
+                volatile_zeroize(&mut pw_key);
+                return Err(format!("Argon2id key derivation failed: {}", e));
+            }
+            let mut ikm = [0u8; 64];
+            ikm[0..32].copy_from_slice(&master);
+            ikm[32..64].copy_from_slice(&pw_key);
+            volatile_zeroize(&mut master);
+            volatile_zeroize(&mut pw_key);
+
+            let info = b"SECRETGUARD_V4_ARGON2ID_AES256GCM_KEY";
+            let mut derived = hkdf_sha256(&header.salt, &ikm, info, 32);
+            volatile_zeroize(&mut ikm);
+
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&derived[..32]);
+            volatile_zeroize(&mut derived);
+            Ok(key)
+        }
+        (VAULT_V4_FLAG_NO_PASSPHRASE, Some(_)) => {
+            volatile_zeroize(&mut master);
+            Err("Vault is not passphrase-protected, but a passphrase was supplied".to_string())
+        }
+        (VAULT_V4_FLAG_ARGON2ID, None) => {
+            volatile_zeroize(&mut master);
+            Err(
+                "Vault is passphrase-protected (Argon2id), but no passphrase was supplied"
+                    .to_string(),
+            )
+        }
+        _ => {
+            volatile_zeroize(&mut master);
+            Err("Invalid v4 vault flags".to_string())
+        }
+    }
+}
+
+pub fn encrypt_vault_payload_v4(
+    plaintext: &[u8],
+    header: &VaultV4Header,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let header_bytes = header.to_bytes();
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &header_bytes,
+            },
+        )
+        .map_err(|e| format!("Encryption error: {:?}", e))?;
+
+    let mut combined = Vec::with_capacity(VAULT_V4_HEADER_LEN + 12 + ciphertext.len());
+    combined.extend_from_slice(&header_bytes);
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ciphertext);
+    Ok(combined)
+}
+
+pub fn decrypt_vault_payload_v4(data: &[u8], passphrase: Option<&str>) -> Result<Vec<u8>, String> {
+    let header = VaultV4Header::parse_and_validate(data)?;
+    let header_bytes = &data[0..VAULT_V4_HEADER_LEN];
+    let nonce_bytes = &data[VAULT_V4_HEADER_LEN..VAULT_V4_HEADER_LEN + 12];
+    let ciphertext = &data[VAULT_V4_HEADER_LEN + 12..];
+
+    let mut key = derive_vault_key_v4(passphrase, &header)?;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let nonce = Nonce::from_slice(nonce_bytes);
+
+    let res = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: header_bytes,
+            },
+        )
+        .map_err(|_| {
+            "Decryption failed: Incorrect key, password, or corrupted v4 vault".to_string()
+        });
+    volatile_zeroize(&mut key);
+    res
+}
+
 pub fn encrypt_vault_payload(plaintext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let mut nonce_bytes = [0u8; 12];
@@ -2326,10 +2580,15 @@ pub fn load_vault(passphrase: Option<&str>) -> Result<VaultStore, String> {
         )
     })?;
 
-    let mut key = derive_vault_key(passphrase)?;
-    let decrypt_res = decrypt_vault_payload(&data, &key);
-    volatile_zeroize(&mut key);
-    let mut decrypted = decrypt_res?;
+    let mut decrypted = if data.starts_with(VAULT_V4_MAGIC) {
+        decrypt_vault_payload_v4(&data, passphrase)?
+    } else {
+        // Legacy v3 vault compatibility (read-only; upgraded to v4 on next save_vault)
+        let mut key = derive_vault_key(passphrase)?;
+        let decrypt_res = decrypt_vault_payload(&data, &key);
+        volatile_zeroize(&mut key);
+        decrypt_res?
+    };
     let store_res = serde_json::from_slice::<VaultStore>(&decrypted)
         .map_err(|e| format!("Failed to parse decrypted vault data: {}", e));
     volatile_zeroize(&mut decrypted);
@@ -2349,10 +2608,11 @@ pub fn save_vault(store: &VaultStore, passphrase: Option<&str>) -> Result<(), St
 
     let mut json_bytes =
         serde_json::to_vec(store).map_err(|e| format!("Failed to serialize vault: {}", e))?;
-    let mut key = derive_vault_key(passphrase).inspect_err(|_| {
+    let header = VaultV4Header::new(passphrase.is_some());
+    let mut key = derive_vault_key_v4(passphrase, &header).inspect_err(|_| {
         volatile_zeroize(&mut json_bytes);
     })?;
-    let encrypt_res = encrypt_vault_payload(&json_bytes, &key);
+    let encrypt_res = encrypt_vault_payload_v4(&json_bytes, &header, &key);
     volatile_zeroize(&mut json_bytes);
     volatile_zeroize(&mut key);
     let encrypted = encrypt_res?;

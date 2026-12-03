@@ -9,7 +9,7 @@
 SecretGuard operates across three core pillars plus an authenticated local dashboard backend:
 
 1. **Runtime Shield (`shield`, `firewall`, `ghost`, `clipboard`):** Shell pre-exec hooks (`zsh`, `bash`, `fish`, `nushell`, `powershell`), streaming child-output sanitization (`StreamSanitizer`), Ghost Token virtualization, clipboard auto-clear, and command firewall evaluation.
-2. **Encrypted Vault & Keystore (`vault`, `mesh`, `canary`):** AES-256-GCM + Argon2id / HKDF-SHA256 local keystore (`$HOME/.secretguard` or `%USERPROFILE%\.secretguard`, overrideable via `SECRETGUARD_DIR`), atomic file replacement, and P2P team key sharing.
+2. **Encrypted Vault & Keystore (`vault`, `mesh`, `canary`):** AES-256-GCM + Argon2id (`64 MiB`, `t=3`, `p=1`, 16-byte `OsRng` salt, 38-byte AAD-authenticated v4 header) / HKDF-SHA256 local keystore (`$HOME/.secretguard` or `%USERPROFILE%\.secretguard`, overrideable via `SECRETGUARD_DIR`, with read-only legacy v3 HKDF compatibility upgraded to v4 on save), atomic file replacement, and P2P team key sharing.
 3. **AI Agent & MCP Security Gateway (`identity`, `agent_session`, `mcp`, `ipc`, `tool_auth`, `workspace_fs`, `broker`, `policy`, `audit`):** Cooperative protocol-level mediation for AI coding agents and MCP clients:
 
 ```text

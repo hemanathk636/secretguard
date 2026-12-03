@@ -37,11 +37,12 @@ SecretGuard is engineered as a **local-first developer security firewall and zer
                                                          │
                                                          ▼
                                        ┌───────────────────────────────────┐
-                                       │   ZERO-KNOWLEDGE LOCAL VAULT      │
+                                       │   ZERO-KNOWLEDGE LOCAL VAULT (v4) │
                                        ├───────────────────────────────────┤
                                        │ • 256-bit CSPRNG (OsRng)          │
+                                       │ • Argon2id (64 MiB, t=3, p=1)     │
                                        │ • RFC 5869 HKDF-SHA256 expansion  │
-                                       │ • AES-256-GCM authentication      │
+                                       │ • AES-256-GCM + 38B header AAD    │
                                        │ • 0600 OS-isolated permissions    │
                                        │ • Atomic file replacement + fsync │
                                        └───────────────────────────────────┘
@@ -54,7 +55,8 @@ SecretGuard is engineered as a **local-first developer security firewall and zer
 ### Trusted Elements
 - **The Local Operating System Kernel & Hardware:** SecretGuard assumes the kernel, hardware RNG (`getrandom`/`BCryptGenRandom`), and standard system libraries are uncompromised.
 - **The Running User Account:** SecretGuard runs with the privileges of the active developer user. It assumes other processes running under the same user UID are not actively running debuggers (`ptrace`) or reading process memory (`/proc/$PID/mem`).
-- **Standard Cryptographic Primitives:** SecretGuard relies on vetted cryptographic implementations (`aes-gcm`, `sha2`, `hkdf`, `rand_core`).
+- **Standard Cryptographic Primitives:** SecretGuard relies on vetted cryptographic implementations (`aes-gcm`, `argon2`, `sha2`, `hkdf`, `rand_core`).
+- **Whole-File v4->v3 Rollback Limitation:** While v4 header AAD prevents parameter tampering, an attacker with write access to `~/.secretguard` could replace a v4 `vault.enc` with an older valid v3 `vault.enc` (legacy v3 compatibility is preserved for read-only migration; unauthenticated on-disk migration markers are intentionally avoided to prevent recovery lockouts). OS file/ACL protections (`0600`/`0700`, Windows DACLs) are the primary boundary against local vault-directory tampering.
 
 ### Untrusted Elements
 - **Terminal Inputs & Copy-Paste Buffers:** Developer clipboard and shell commands can contain accidental secrets, copied tokens, or malicious command lines.

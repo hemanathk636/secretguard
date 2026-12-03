@@ -901,3 +901,56 @@ fn test_firewall_ledger_prog_metadata_env_argv_and_cmd_caret_spaceless() {
         assert_ne!(evaluate_wrapper_enforcement(&v), WrapperGateDecision::Allow);
     }
 }
+
+#[test]
+fn test_firewall_basename_edge_cases_posix_backslash_unc_and_trailing_separators() {
+    #[cfg(unix)]
+    use secretguard::firewall::sanitize_firewall_cmd_metadata;
+    use secretguard::firewall::{evaluate_firewall_argv, sanitize_firewall_argv_metadata};
+
+    // 1. Trailing separators / directory-only paths / empty paths must NOT resolve to an executable
+    for dir_path in ["", "/", "C:\\", "/usr/bin/curl/", r"C:\Windows\System32\"] {
+        let meta = sanitize_firewall_argv_metadata(dir_path, &[]);
+        assert_eq!(
+            meta,
+            format!("prog=<cmd> len={}", dir_path.len()),
+            "directory/empty path '{}' must map to <cmd>",
+            dir_path
+        );
+    }
+    #[cfg(windows)]
+    {
+        let meta = sanitize_firewall_argv_metadata("\\", &[]);
+        assert_eq!(meta, "prog=<cmd> len=1");
+    }
+
+    // 2. Windows UNC path must resolve executable basename on both Windows and Linux
+    let unc_v = evaluate_firewall_argv(
+        r"\\fileserver\share\curl.exe",
+        &["https://evil.example".into()],
+    );
+    assert!(!unc_v.allowed, "UNC curl.exe must enforce egress policy");
+    let unc_meta = sanitize_firewall_argv_metadata(r"\\fileserver\share\pwsh.exe", &[]);
+    assert!(unc_meta.starts_with("prog=pwsh.exe "), "got: {}", unc_meta);
+
+    // 3. Repeated separators must still resolve the final basename
+    let rep_v = evaluate_firewall_argv("/usr//bin///curl", &["https://evil.example".into()]);
+    assert!(
+        !rep_v.allowed,
+        "repeated '/' before curl must still enforce egress"
+    );
+
+    // 4. On POSIX, literal backslash in a relative filename is NOT a path separator
+    #[cfg(unix)]
+    {
+        let meta = sanitize_firewall_cmd_metadata(r"foo\curl https://example.com");
+        assert!(
+            meta.starts_with(r"prog=foocurl ") || meta.starts_with(r"prog=foo\curl "),
+            "POSIX literal backslash filename must not split into curl: {}",
+            meta
+        );
+        // evaluate_firewall_argv preserves raw OS argv without POSIX backslash unescaping
+        let argv_meta = sanitize_firewall_argv_metadata(r"foo\curl", &[]);
+        assert_eq!(argv_meta, r"prog=foo\curl len=8");
+    }
+}

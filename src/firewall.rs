@@ -41,6 +41,36 @@ lazy_static::lazy_static! {
     ).unwrap();
 }
 
+fn cross_platform_basename(path: &str) -> &str {
+    if path.is_empty() {
+        return "";
+    }
+    let bytes = path.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = path.starts_with("\\\\");
+
+    if cfg!(windows) || is_windows_drive || is_unc {
+        if path.ends_with('/') || path.ends_with('\\') {
+            return "";
+        }
+        let base = path.rsplit(['/', '\\']).next().unwrap_or("");
+        if base.len() == 2 && base.as_bytes()[1] == b':' {
+            ""
+        } else {
+            base
+        }
+    } else {
+        // Native POSIX: only '/' is a path separator; '\' is a valid literal filename character.
+        if path.ends_with('/') {
+            return "";
+        }
+        path.rsplit('/').next().unwrap_or("")
+    }
+}
+
 /// Evaluates an OS-split executable and argument vector directly without flattening
 /// `argv` boundaries through shell string concatenation/re-tokenization.
 /// Preserves spaces and Windows backslashes in executable paths (e.g. `C:\Program Files\...`),
@@ -128,10 +158,7 @@ pub fn evaluate_firewall_argv(cmd: &str, args: &[String]) -> FirewallVerdict {
 
     // 3. If invoking a shell/cmd wrapper with an inline script argument, also evaluate that
     //    inline script string so Critical payloads inside quotes still escalate to Critical.
-    let raw_name = Path::new(cmd)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let raw_name = cross_platform_basename(cmd).to_ascii_lowercase();
     let prog = raw_name
         .strip_suffix(".exe")
         .or_else(|| raw_name.strip_suffix(".cmd"))
@@ -434,10 +461,7 @@ fn evaluate_segment_tokens(
         idx += 1;
     }
     if idx < tokens.len() {
-        let base = Path::new(&tokens[idx])
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        let base = cross_platform_basename(&tokens[idx]).to_ascii_lowercase();
         if base == "env" {
             idx += 1;
             while idx < tokens.len() {
@@ -492,10 +516,8 @@ fn evaluate_segment_tokens(
     let Some(prog_tok) = tokens.get(idx) else {
         return;
     };
-    let raw_name = Path::new(prog_tok)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
+    let raw_name = cross_platform_basename(prog_tok)
+        .to_ascii_lowercase()
         .replace('^', "");
     let prog = raw_name
         .strip_suffix(".exe")
@@ -816,10 +838,7 @@ pub fn sanitize_firewall_cmd_metadata(cmd: &str) -> String {
 /// space-joining or POSIX backslash unescaping.
 pub fn sanitize_firewall_argv_metadata(child_cmd: &str, child_args: &[String]) -> String {
     let total_len = child_cmd.len() + child_args.iter().map(|a| 1 + a.len()).sum::<usize>();
-    let raw_name = Path::new(child_cmd)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let raw_name = cross_platform_basename(child_cmd);
     let clean: String = raw_name
         .chars()
         .filter(|c| !c.is_control())
