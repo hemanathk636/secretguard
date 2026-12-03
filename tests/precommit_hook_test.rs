@@ -82,9 +82,25 @@ impl Drop for TempRepo {
 }
 
 fn path_with_test_binary() -> std::ffi::OsString {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_secretguard"));
-    let bin_dir = bin.parent().expect("binary parent dir").to_path_buf();
-    path_without_secretguard(Some(&bin_dir))
+    static ISOLATED_BIN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let bin_dir = ISOLATED_BIN_DIR.get_or_init(|| {
+        let bin = PathBuf::from(env!("CARGO_BIN_EXE_secretguard"));
+        let file_name = bin.file_name().expect("binary file name");
+        // Isolate the test binary from other target/debug artifacts (e.g., a stale
+        // extensionless ELF `secretguard` from WSL2 that breaks MSYS2 `command -v`).
+        let dir = std::env::temp_dir().join(format!(
+            "secretguard-precommit-test-bin-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create isolated test bin dir");
+        let dest = dir.join(file_name);
+        let _ = fs::remove_file(&dest);
+        if fs::hard_link(&bin, &dest).is_err() {
+            fs::copy(&bin, &dest).expect("copy test binary to isolated dir");
+        }
+        dir
+    });
+    path_without_secretguard(Some(bin_dir))
 }
 
 fn path_without_secretguard(extra_dir: Option<&Path>) -> std::ffi::OsString {

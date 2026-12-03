@@ -66,9 +66,35 @@ jobs:
         with:
           command: check
 
+  verify-macos:
+    name: Pre-Release macOS Validation Gate
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Verify formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy linter (-D warnings)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run Workspace Tests (macOS)
+        run: cargo test --locked --all -- --test-threads=1
+
   build:
     name: Build & Attest - ${{ matrix.target }}
-    needs: verify
+    needs: [verify, verify-macos]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -152,7 +178,7 @@ jobs:
 
   publish:
     name: Verify Digests/Provenance & Publish Release
-    needs: [verify, build]
+    needs: [verify, verify-macos, build]
     runs-on: ubuntu-latest
     environment: release
     permissions:

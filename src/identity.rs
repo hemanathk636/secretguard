@@ -108,12 +108,25 @@ impl IdentityContext {
 
     /// Derives IdentityContext for `pid` using an explicit verified interactive-TTY flag.
     pub fn from_pid_with_tty(pid: u32, is_interactive_tty: bool) -> Result<Self, String> {
-        let (current_exe, exe_name) = query_process_info_by_pid(pid)?;
-        let binary_hash = compute_file_sha256(&current_exe);
+        let self_hints = collect_environment_hints();
+        Self::from_pid_with_tty_and_self_hints(pid, is_interactive_tty, &self_hints)
+    }
+
+    fn from_pid_with_tty_and_self_hints(
+        pid: u32,
+        is_interactive_tty: bool,
+        self_env_hints: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let (current_exe, binary_hash, start_before) = query_live_process_snapshot(pid)?;
+        let exe_name = current_exe
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+
         let (working_dir, env_hints) = if pid == std::process::id() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let hints = collect_environment_hints();
-            (cwd, hints)
+            (cwd, self_env_hints.clone())
         } else {
             #[cfg(all(unix, target_os = "linux"))]
             {
@@ -123,7 +136,8 @@ impl IdentityContext {
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| PathBuf::from("."))
                 });
-                let mut hints = collect_environment_hints();
+                // Never inherit SecretGuard's own env hints onto a remote PID; read only target /proc/<pid>/environ.
+                let mut hints = HashMap::new();
                 if let Ok(env_data) = std::fs::read(format!("/proc/{}/environ", pid)) {
                     for entry in env_data.split(|&b| b == 0) {
                         if let Ok(s) = std::str::from_utf8(entry) {
@@ -141,9 +155,8 @@ impl IdentityContext {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| PathBuf::from("."));
-                // Inherit current process env hints (CI, CLAUDECODE, CURSOR_AGENT, etc.) so
-                // subshells spawned by AI agents or CI runners cannot escalate to HumanInteractive.
-                let hints = collect_environment_hints();
+                // Never inherit SecretGuard's own IDE/agent env hints onto a remote PID.
+                let hints = HashMap::new();
                 (cwd, hints)
             }
         };
@@ -151,6 +164,20 @@ impl IdentityContext {
 
         let lineage = collect_process_lineage(pid);
         let ppid = get_parent_pid(pid).ok();
+        if let Some(expected_start) = start_before {
+            let observed_start = query_process_start_time(pid).ok_or_else(|| {
+                format!(
+                    "Process PID {} terminated or became inaccessible during identity inspection",
+                    pid
+                )
+            })?;
+            if expected_start != observed_start {
+                return Err(format!(
+                    "Process PID {} start timestamp changed during identity inspection (possible PID reuse)",
+                    pid
+                ));
+            }
+        }
         let (requester_type, trust_tier, trust_score) = classify_requester_with_hash(
             &exe_name,
             binary_hash.as_deref(),
@@ -206,12 +233,6 @@ impl IdentityContext {
             git_repo: repo.map(|r| r.to_string()),
         }
     }
-}
-
-#[cfg(windows)]
-fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
-    let (path, exe_name, _) = query_windows_process_info_and_start_time(pid)?;
-    Ok((path, exe_name))
 }
 
 #[cfg(windows)]
@@ -295,6 +316,9 @@ fn query_windows_process_info_and_start_time(
 #[cfg(windows)]
 /// Queries the parent process ID from the OS kernel using Toolhelp32 snapshot
 pub fn get_parent_pid(pid: u32) -> Result<u32, String> {
+    if pid == 0 {
+        return Err("Invalid PID: 0".to_string());
+    }
     use std::os::windows::raw::HANDLE;
 
     #[repr(C)]
@@ -359,7 +383,7 @@ pub fn get_parent_pid(pid: u32) -> Result<u32, String> {
     found.ok_or_else(|| format!("Parent PID not found for PID {}", pid))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
     if pid == std::process::id() {
         if let Ok(exe) = std::env::current_exe() {
@@ -392,25 +416,145 @@ fn query_process_info_by_pid(pid: u32) -> Result<(PathBuf, String), String> {
         Ok((path, exe_name))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux")))]
     {
-        // On macOS and other Unix without /proc:
-        let exists = unsafe {
-            libc::kill(pid as i32, 0) == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        };
-        if !exists {
-            return Err(format!("Process with PID {} does not exist", pid));
-        }
-        let exe_path =
-            std::env::current_exe().unwrap_or_else(|_| PathBuf::from(format!("/proc_{}", pid)));
-        let exe_name = format!("proc_{}", pid);
-        Ok((exe_path, exe_name))
+        Err(format!(
+            "Process inspection for PID {} is unsupported on this Unix OS (fail-closed)",
+            pid
+        ))
     }
 }
 
+#[cfg(target_os = "macos")]
+fn validate_macos_pid(pid: u32) -> Result<libc::c_int, String> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(format!("Invalid macOS PID: {}", pid));
+    }
+    Ok(pid as libc::c_int)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_start_time_us(info: &libc::proc_bsdinfo) -> Option<u64> {
+    if info.pbi_start_tvsec == 0 && info.pbi_start_tvusec == 0 {
+        return None;
+    }
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_bsdinfo(pid: u32) -> Result<libc::proc_bsdinfo, String> {
+    let c_pid = validate_macos_pid(pid)?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let expected_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            c_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            expected_size,
+        )
+    };
+    if ret != expected_size {
+        return Err(format!(
+            "macOS proc_pidinfo(PROC_PIDTBSDINFO) failed for PID {} (ret={}, expected={})",
+            pid, ret, expected_size
+        ));
+    }
+    if info.pbi_pid != pid {
+        return Err(format!(
+            "macOS proc_pidinfo PID mismatch: requested {}, got {}",
+            pid, info.pbi_pid
+        ));
+    }
+    if info.pbi_status == libc::SZOMB {
+        return Err(format!("macOS process PID {} is a terminated zombie", pid));
+    }
+    Ok(info)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_pidpath_buffer(raw_bytes: &[u8]) -> Result<PathBuf, String> {
+    let nul_pos = raw_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_bytes.len());
+    let path_str = std::str::from_utf8(&raw_bytes[..nul_pos])
+        .map_err(|_| "macOS proc_pidpath returned non-UTF-8 executable path".to_string())?;
+    if path_str.is_empty() {
+        return Err("macOS proc_pidpath returned empty executable path".to_string());
+    }
+    let path = PathBuf::from(path_str);
+    if !path.is_absolute() {
+        return Err(format!(
+            "macOS proc_pidpath returned non-absolute path '{}'",
+            path_str
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_pidpath(pid: u32) -> Result<PathBuf, String> {
+    let c_pid = validate_macos_pid(pid)?;
+    let max_size = libc::PROC_PIDPATHINFO_MAXSIZE as usize;
+    let mut buf = vec![0u8; max_size];
+    let ret = unsafe {
+        libc::proc_pidpath(
+            c_pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            max_size as u32,
+        )
+    };
+    if ret <= 0 || (ret as usize) > max_size {
+        return Err(format!(
+            "macOS proc_pidpath failed for PID {} (ret={})",
+            pid, ret
+        ));
+    }
+    parse_pidpath_buffer(&buf[..ret as usize])
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_process_snapshot(pid: u32) -> Result<(PathBuf, String, u64), String> {
+    let bsd_before = query_macos_bsdinfo(pid)?;
+    let start_before = macos_start_time_us(&bsd_before).ok_or_else(|| {
+        format!(
+            "macOS process PID {} missing valid start timestamp (fail-closed)",
+            pid
+        )
+    })?;
+    let exe_path = query_macos_pidpath(pid)?;
+    let bsd_after = query_macos_bsdinfo(pid)?;
+    let start_after = macos_start_time_us(&bsd_after).ok_or_else(|| {
+        format!(
+            "macOS process PID {} missing valid start timestamp after path lookup",
+            pid
+        )
+    })?;
+    if start_before != start_after || bsd_before.pbi_ppid != bsd_after.pbi_ppid {
+        return Err(format!(
+            "macOS process PID {} identity changed during inspection (possible PID reuse or termination)",
+            pid
+        ));
+    }
+    let exe_name = exe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "macOS executable path '{}' has no filename",
+                exe_path.display()
+            )
+        })?;
+    Ok((exe_path, exe_name, start_after))
+}
+
 #[cfg(unix)]
-/// Queries the parent process ID from /proc/<pid>/stat or libc::getppid
+/// Queries the parent process ID from /proc/<pid>/stat, macOS proc_pidinfo, or libc::getppid
 pub fn get_parent_pid(pid: u32) -> Result<u32, String> {
     if pid == std::process::id() {
         return Ok(unsafe { libc::getppid() as u32 });
@@ -432,9 +576,17 @@ pub fn get_parent_pid(pid: u32) -> Result<u32, String> {
         }
         Err(format!("Parent PID not found for PID {}", pid))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        Ok(1)
+        let info = query_macos_bsdinfo(pid)?;
+        Ok(info.pbi_ppid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err(format!(
+            "Parent PID lookup for PID {} is unsupported on this Unix OS",
+            pid
+        ))
     }
 }
 
@@ -743,7 +895,26 @@ pub fn query_live_process_snapshot(
         let hash = compute_file_sha256(&path);
         Ok((path, hash, start))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (path, _name, start_before) = query_macos_process_snapshot(pid)?;
+        let hash = compute_file_sha256(&path);
+        let bsd_after = query_macos_bsdinfo(pid)?;
+        let start_after = macos_start_time_us(&bsd_after).ok_or_else(|| {
+            format!(
+                "macOS process PID {} missing valid start timestamp after binary hash",
+                pid
+            )
+        })?;
+        if start_before != start_after {
+            return Err(format!(
+                "macOS process PID {} restarted during binary hash verification",
+                pid
+            ));
+        }
+        Ok((path, hash, Some(start_after)))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let (path, _name) = query_process_info_by_pid(pid)?;
         let hash = compute_file_sha256(&path);
@@ -761,7 +932,18 @@ pub fn query_process_start_time(pid: u32) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
-#[cfg(not(any(windows, all(unix, target_os = "linux"))))]
+#[cfg(all(unix, target_os = "macos"))]
+pub fn query_process_start_time(pid: u32) -> Option<u64> {
+    query_macos_bsdinfo(pid)
+        .ok()
+        .and_then(|info| macos_start_time_us(&info))
+}
+
+#[cfg(not(any(
+    windows,
+    all(unix, target_os = "linux"),
+    all(unix, target_os = "macos")
+)))]
 pub fn query_process_start_time(_pid: u32) -> Option<u64> {
     None
 }
@@ -851,5 +1033,143 @@ mod tests {
             ppid_res
         );
         assert!(ppid_res.unwrap() > 0);
+    }
+
+    #[test]
+    fn test_parse_pidpath_buffer_validation() {
+        #[cfg(unix)]
+        let valid_path = b"/usr/bin/env\0garbage";
+        #[cfg(windows)]
+        let valid_path = br"C:\Windows\System32\cmd.exe\0garbage";
+        let parsed = parse_pidpath_buffer(valid_path).expect("valid absolute path");
+        assert!(parsed.is_absolute());
+
+        assert!(parse_pidpath_buffer(b"").is_err());
+        assert!(parse_pidpath_buffer(b"\0abc").is_err());
+        assert!(parse_pidpath_buffer(b"relative/bin").is_err());
+        assert!(parse_pidpath_buffer(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn test_invalid_and_nonexistent_pid_fail_closed() {
+        assert!(IdentityContext::from_pid(0).is_err());
+        assert!(IdentityContext::from_pid(u32::MAX).is_err());
+        assert!(query_live_process_snapshot(0).is_err());
+        assert!(query_live_process_snapshot(999_999_999).is_err());
+        assert!(get_parent_pid(0).is_err());
+        assert!(get_parent_pid(999_999_999).is_err());
+        assert_eq!(query_process_start_time(0), None);
+        assert_eq!(query_process_start_time(999_999_999), None);
+    }
+
+    #[test]
+    fn test_real_child_process_identity_and_termination_fail_closed() {
+        let my_pid = std::process::id();
+        let my_ident = IdentityContext::from_pid(my_pid).expect("current process identity");
+        assert_eq!(my_ident.pid, my_pid);
+        assert!(my_ident.executable_path.is_some());
+        assert!(query_process_start_time(my_pid).is_some());
+
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn child process");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child process");
+
+        let child_pid = child.id();
+        let child_ident = IdentityContext::from_pid(child_pid).expect("child identity");
+        assert_eq!(child_ident.pid, child_pid);
+        assert_eq!(child_ident.ppid, Some(my_pid));
+        assert_eq!(get_parent_pid(child_pid), Ok(my_pid));
+        assert_ne!(child_ident.executable_path, my_ident.executable_path);
+        assert!(query_process_start_time(child_pid).is_some());
+
+        let (live_path, _hash, live_start) =
+            query_live_process_snapshot(child_pid).expect("live snapshot");
+        assert_eq!(Some(live_path), child_ident.executable_path);
+        assert!(live_start.is_some());
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            query_live_process_snapshot(child_pid).is_err(),
+            "terminated child must fail closed"
+        );
+        assert!(
+            IdentityContext::from_pid(child_pid).is_err(),
+            "terminated child IdentityContext::from_pid must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_remote_pid_never_inherits_self_env_hints() {
+        let mut ide_hints = HashMap::new();
+        ide_hints.insert("VSCODE_PID".to_string(), "12345".to_string());
+        ide_hints.insert("CURSOR_APP_ID".to_string(), "cursor".to_string());
+
+        let mut agent_hints = HashMap::new();
+        agent_hints.insert("CLAUDECODE".to_string(), "1".to_string());
+        agent_hints.insert("CLAUDE_CODE".to_string(), "1".to_string());
+        agent_hints.insert("AIDER_MODEL".to_string(), "claude".to_string());
+        agent_hints.insert("MCP_SERVER_NAME".to_string(), "fs".to_string());
+
+        // Current process still classifies using its own env hints as intended
+        let my_pid = std::process::id();
+        let self_ide = IdentityContext::from_pid_with_tty_and_self_hints(my_pid, false, &ide_hints)
+            .expect("self ide identity");
+        assert_eq!(self_ide.requester_type, RequesterType::ApprovedIde);
+        assert_eq!(self_ide.trust_tier, TrustTier::Tier2StandardAgent);
+
+        let self_agent =
+            IdentityContext::from_pid_with_tty_and_self_hints(my_pid, false, &agent_hints)
+                .expect("self agent identity");
+        assert_eq!(self_agent.requester_type, RequesterType::AutonomousAgent);
+        assert_eq!(self_agent.trust_tier, TrustTier::Tier2StandardAgent);
+
+        // Spawn a remote unknown child process; it must NEVER inherit VSCODE_PID or CLAUDECODE
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("powershell")
+            .env_remove("VSCODE_PID")
+            .env_remove("CURSOR_APP_ID")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE")
+            .env_remove("AIDER_MODEL")
+            .env_remove("MCP_SERVER_NAME")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn remote child");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep")
+            .env_remove("VSCODE_PID")
+            .env_remove("CURSOR_APP_ID")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE")
+            .env_remove("AIDER_MODEL")
+            .env_remove("MCP_SERVER_NAME")
+            .arg("30")
+            .spawn()
+            .expect("spawn remote child");
+
+        let child_pid = child.id();
+        let remote_ide =
+            IdentityContext::from_pid_with_tty_and_self_hints(child_pid, false, &ide_hints)
+                .expect("remote ide check");
+        assert_eq!(remote_ide.requester_type, RequesterType::UnknownProcess);
+        assert_eq!(remote_ide.trust_tier, TrustTier::Tier0Blocked);
+
+        let remote_agent =
+            IdentityContext::from_pid_with_tty_and_self_hints(child_pid, false, &agent_hints)
+                .expect("remote agent check");
+        assert_eq!(remote_agent.requester_type, RequesterType::UnknownProcess);
+        assert_eq!(remote_agent.trust_tier, TrustTier::Tier0Blocked);
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

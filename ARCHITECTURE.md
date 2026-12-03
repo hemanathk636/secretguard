@@ -25,7 +25,7 @@ SecretGuard operates across three core pillars plus an authenticated local dashb
        [ ipc.rs (IpcServer / Local Loopback) ]
        • 64 KiB bounded request frames
        • Fixed-digest SHA-256 + constant_time_eq bearer token auth
-       • Kernel peer PID binding (SO_PEERCRED / GetExtendedTcpTable; fail-closed on macOS)
+       • Kernel peer PID binding (Linux SO_PEERCRED, macOS UDS LOCAL_PEEREPID, Windows GetExtendedTcpTable; TCP peer PID fail-closed on macOS)
                  │
                  ▼
        [ agent_session.rs (AgentSessionManager) ]
