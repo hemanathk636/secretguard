@@ -273,12 +273,12 @@ fn test_vault_get_parent_tty_and_pipe_blocking() {
     assert_eq!(req_type, RequesterType::HumanInteractive);
     assert_eq!(tier, TrustTier::Tier3Privileged);
 
-    // 2. Shell spawned inside CI or AI agent env -> must NOT escalate to HumanInteractive
+    // 2. Shell spawned inside CI or AI agent env -> must NOT escalate to HumanInteractive or Tier2
     let mut ai_env = HashMap::new();
     ai_env.insert("CLAUDECODE".to_string(), "1".to_string());
     let (ai_req, ai_tier, _) =
         classify_requester_with_hash("powershell.exe", None, &[], true, &ai_env);
-    assert_eq!(ai_req, RequesterType::AutonomousAgent);
+    assert_eq!(ai_req, RequesterType::UnknownProcess);
     assert!(ai_tier < TrustTier::Tier3Privileged);
 
     let mut ci_env = HashMap::new();

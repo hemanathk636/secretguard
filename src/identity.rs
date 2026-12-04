@@ -79,7 +79,7 @@ impl IdentityContext {
 
         Self {
             pid,
-            ppid: lineage.first().and_then(|s| s.parse::<u32>().ok()),
+            ppid: get_parent_pid(pid).ok(),
             executable_name: exe_name,
             executable_path: current_exe,
             binary_hash,
@@ -693,16 +693,54 @@ fn is_terminal_interactive() -> bool {
     }
 }
 
-/// Collects process tree names where supported
-fn collect_process_lineage(_pid: u32) -> Vec<String> {
+/// Queries the OS-verified executable name for a live process without reading environment variables.
+fn query_verified_process_exe_name(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        query_windows_process_info_and_start_time(pid)
+            .ok()
+            .and_then(|(p, _, _)| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = query_macos_bsdinfo(pid).ok()?;
+        query_macos_pidpath(pid)
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        query_process_info_by_pid(pid)
+            .ok()
+            .map(|(_, name)| name)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Collects verified OS parent process names up to a bounded depth.
+/// Fails closed (returns empty or partial verified ancestors) if parent lookup is unavailable.
+/// Never reads SecretGuard's own environment (e.g. `SECRETGUARD_CALLER_LINEAGE`).
+fn collect_process_lineage(pid: u32) -> Vec<String> {
+    const MAX_LINEAGE_DEPTH: usize = 6;
     let mut lineage = Vec::new();
-    if let Ok(parent_var) = std::env::var("SECRETGUARD_CALLER_LINEAGE") {
-        for part in parent_var.split(',') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                lineage.push(trimmed.to_string());
-            }
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(pid);
+    let mut current_pid = pid;
+
+    for _ in 0..MAX_LINEAGE_DEPTH {
+        let Ok(ppid) = get_parent_pid(current_pid) else {
+            break;
+        };
+        if ppid <= 1 || !visited.insert(ppid) {
+            break;
         }
+        let Some(parent_name) = query_verified_process_exe_name(ppid) else {
+            break;
+        };
+        lineage.push(parent_name);
+        current_pid = ppid;
     }
     lineage
 }
@@ -714,6 +752,8 @@ fn collect_environment_hints() -> HashMap<String, String> {
         "TERM_PROGRAM",
         "VSCODE_PID",
         "CURSOR_APP_ID",
+        "ZED_TERM",
+        "IDEA_INITIAL_DIRECTORY",
         "CLAUDE_CODE",
         "CLAUDECODE",
         "AIDER_MODEL",
@@ -729,6 +769,57 @@ fn collect_environment_hints() -> HashMap<String, String> {
     hints
 }
 
+/// Normalizes an executable name or path to its lowercase stem without `.exe`.
+fn normalize_exe_stem(exe_name: &str) -> String {
+    let base = exe_name.rsplit(['/', '\\']).next().unwrap_or(exe_name);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn is_agent_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "claude" | "claude-code" | "aider" | "copilot" | "github-copilot" | "cline" | "goose"
+    )
+}
+
+fn is_ide_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "code" | "code-insiders" | "cursor" | "idea" | "idea64" | "zed" | "windsurf"
+    )
+}
+
+fn is_mcp_stem(stem: &str) -> bool {
+    stem == "mcp"
+        || stem.starts_with("mcp-")
+        || stem.starts_with("mcp_")
+        || stem.ends_with("-mcp")
+        || stem.ends_with("_mcp")
+}
+
+fn is_mcp_runtime_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "node" | "nodejs" | "python" | "python3" | "npx" | "uvx" | "deno" | "bun"
+    )
+}
+
+fn is_build_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "cargo" | "npm" | "pnpm" | "yarn" | "python" | "python3"
+    )
+}
+
+fn is_secretguard_stem(stem: &str) -> bool {
+    stem == "secretguard" || stem.starts_with("secretguard-")
+}
+
+fn is_shell_stem(stem: &str) -> bool {
+    matches!(stem, "bash" | "zsh" | "sh" | "pwsh" | "powershell")
+}
+
 /// Deterministic heuristic classifier for process identity and trust assignment with cryptographic binary verification
 pub fn classify_requester_with_hash(
     exe_name: &str,
@@ -737,28 +828,20 @@ pub fn classify_requester_with_hash(
     is_tty: bool,
     env_hints: &HashMap<String, String>,
 ) -> (RequesterType, TrustTier, u8) {
-    let lower_exe = exe_name.to_lowercase();
+    let stem = normalize_exe_stem(exe_name);
 
     // 1. Check for autonomous AI agents with corroborating evidence
-    let has_agent_name = lower_exe.contains("claude")
-        || lower_exe.contains("aider")
-        || lower_exe.contains("copilot")
-        || lower_exe.contains("cline")
-        || lower_exe.contains("goose");
+    let has_agent_name = is_agent_stem(&stem);
     let has_agent_env = env_hints.contains_key("CLAUDE_CODE")
         || env_hints.contains_key("CLAUDECODE")
         || env_hints.contains_key("AIDER_MODEL")
         || env_hints.contains_key("COPILOT_AGENT")
         || env_hints.contains_key("GOOSE_PROVIDER");
-    let has_agent_lineage = lineage.iter().any(|p| {
-        let lp = p.to_lowercase();
-        lp.contains("claude")
-            || lp.contains("aider")
-            || lp.contains("copilot")
-            || lp.contains("cline")
-    });
+    let has_agent_lineage = lineage
+        .iter()
+        .any(|p| is_agent_stem(&normalize_exe_stem(p)));
 
-    if (has_agent_name && (has_agent_env || has_agent_lineage)) || has_agent_env {
+    if has_agent_name && (has_agent_env || has_agent_lineage) {
         return (
             RequesterType::AutonomousAgent,
             TrustTier::Tier2StandardAgent,
@@ -766,30 +849,24 @@ pub fn classify_requester_with_hash(
         );
     }
 
-    // 2. Check for MCP server processes
-    if lower_exe.contains("mcp")
-        || env_hints.contains_key("MCP_SERVER_NAME")
-        || lineage.iter().any(|p| p.to_lowercase().contains("mcp"))
+    // 2. Check for MCP server processes (require exact MCP stem/lineage or exact runtime stem + MCP_SERVER_NAME)
+    let is_mcp_runtime = is_mcp_runtime_stem(&stem);
+    if is_mcp_stem(&stem)
+        || (is_mcp_runtime && env_hints.contains_key("MCP_SERVER_NAME"))
+        || lineage.iter().any(|p| is_mcp_stem(&normalize_exe_stem(p)))
     {
         return (RequesterType::McpServer, TrustTier::Tier1Restricted, 45);
     }
 
-    // 3. Check for approved IDE environments with corroborating evidence
-    let has_ide_name = lower_exe.contains("code")
-        || lower_exe.contains("cursor")
-        || lower_exe.contains("idea")
-        || lower_exe.contains("zed")
-        || lower_exe.contains("windsurf");
+    // 3. Check for approved IDE environments with corroborating executable + env/lineage evidence
+    let has_ide_name = is_ide_stem(&stem);
     let has_ide_env = env_hints.contains_key("VSCODE_PID")
         || env_hints.contains_key("CURSOR_APP_ID")
         || env_hints.contains_key("ZED_TERM")
         || env_hints.contains_key("IDEA_INITIAL_DIRECTORY");
-    let has_ide_lineage = lineage.iter().any(|p| {
-        let lp = p.to_lowercase();
-        lp.contains("code") || lp.contains("cursor") || lp.contains("idea") || lp.contains("zed")
-    });
+    let has_ide_lineage = lineage.iter().any(|p| is_ide_stem(&normalize_exe_stem(p)));
 
-    if (has_ide_name && (has_ide_env || has_ide_lineage)) || has_ide_env {
+    if has_ide_name && (has_ide_env || has_ide_lineage) {
         return (
             RequesterType::ApprovedIde,
             TrustTier::Tier2StandardAgent,
@@ -798,13 +875,8 @@ pub fn classify_requester_with_hash(
     }
 
     // 4. Automated build systems or CI runners must never escalate to HumanInteractive even with a pseudo-TTY
-    if env_hints.contains_key("CI")
-        || env_hints.contains_key("GITHUB_ACTIONS")
-        || lower_exe.contains("cargo")
-        || lower_exe.contains("npm")
-        || lower_exe.contains("pnpm")
-        || lower_exe.contains("python")
-    {
+    let has_ci_env = env_hints.contains_key("CI") || env_hints.contains_key("GITHUB_ACTIONS");
+    if has_ci_env || is_build_stem(&stem) {
         return (RequesterType::BuildOrScript, TrustTier::Tier1Restricted, 40);
     }
 
@@ -812,7 +884,7 @@ pub fn classify_requester_with_hash(
     // SECURITY: Separate executable trust from human interactive privilege!
     // A matching cryptographic binary hash establishes executable integrity, but NEVER automatically
     // grants HumanInteractive / Tier3Privileged without an actual verified interactive terminal TTY.
-    if lower_exe.contains("secretguard") {
+    if is_secretguard_stem(&stem) {
         let is_verified_secretguard = if let Some(claimed_hash) = binary_hash {
             if let Ok(curr_exe) = std::env::current_exe() {
                 if let Some(curr_hash) = compute_file_sha256(&curr_exe) {
@@ -833,24 +905,32 @@ pub fn classify_requester_with_hash(
         }
 
         // Verified SecretGuard binary: human interactive privilege requires an actual interactive terminal TTY
-        if is_tty {
+        // and must not be inside an agent, IDE, or CI automation context.
+        if is_tty
+            && !has_agent_env
+            && !has_ide_env
+            && !has_ci_env
+            && !has_agent_lineage
+            && !has_ide_lineage
+        {
             return (
                 RequesterType::HumanInteractive,
                 TrustTier::Tier3Privileged,
                 90,
             );
         } else {
-            // Verified binary running in background or automated script
+            // Verified binary running in background, CI, or automated agent/IDE context
             return (RequesterType::BuildOrScript, TrustTier::Tier1Restricted, 50);
         }
     }
 
     if is_tty
-        && (lower_exe.contains("bash")
-            || lower_exe.contains("zsh")
-            || lower_exe.contains("sh")
-            || lower_exe.contains("pwsh")
-            || lower_exe.contains("powershell"))
+        && !has_agent_env
+        && !has_ide_env
+        && !has_ci_env
+        && !has_agent_lineage
+        && !has_ide_lineage
+        && is_shell_stem(&stem)
     {
         return (
             RequesterType::HumanInteractive,
@@ -1119,18 +1199,19 @@ mod tests {
         agent_hints.insert("AIDER_MODEL".to_string(), "claude".to_string());
         agent_hints.insert("MCP_SERVER_NAME".to_string(), "fs".to_string());
 
-        // Current process still classifies using its own env hints as intended
+        // Current process with non-agent/non-IDE executable must NOT escalate to ApprovedIde or AutonomousAgent
+        // from env hints alone, and must be blocked from Tier3Privileged when agent/IDE env hints are present.
         let my_pid = std::process::id();
         let self_ide = IdentityContext::from_pid_with_tty_and_self_hints(my_pid, false, &ide_hints)
             .expect("self ide identity");
-        assert_eq!(self_ide.requester_type, RequesterType::ApprovedIde);
-        assert_eq!(self_ide.trust_tier, TrustTier::Tier2StandardAgent);
+        assert_ne!(self_ide.requester_type, RequesterType::ApprovedIde);
+        assert!(self_ide.trust_tier < TrustTier::Tier3Privileged);
 
         let self_agent =
-            IdentityContext::from_pid_with_tty_and_self_hints(my_pid, false, &agent_hints)
+            IdentityContext::from_pid_with_tty_and_self_hints(my_pid, true, &agent_hints)
                 .expect("self agent identity");
-        assert_eq!(self_agent.requester_type, RequesterType::AutonomousAgent);
-        assert_eq!(self_agent.trust_tier, TrustTier::Tier2StandardAgent);
+        assert_ne!(self_agent.requester_type, RequesterType::AutonomousAgent);
+        assert!(self_agent.trust_tier < TrustTier::Tier3Privileged);
 
         // Spawn a remote unknown child process; it must NEVER inherit VSCODE_PID or CLAUDECODE
         #[cfg(windows)]
@@ -1171,5 +1252,187 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn test_phase17_2_spoofed_env_and_name_cannot_escalate_identity() {
+        let mut spoofed_agent = HashMap::new();
+        spoofed_agent.insert("CLAUDECODE".to_string(), "1".to_string());
+        spoofed_agent.insert("CLAUDE_CODE".to_string(), "1".to_string());
+
+        // 1. Unrelated binary with spoofed CLAUDECODE must remain Tier0Blocked
+        let (req, tier, _) = classify_requester("random_binary", &[], false, &spoofed_agent);
+        assert_eq!(req, RequesterType::UnknownProcess);
+        assert_eq!(tier, TrustTier::Tier0Blocked);
+
+        // 2. Interactive shell with spoofed CLAUDECODE must not become Tier2 or Tier3Privileged
+        let (req_tty, tier_tty, _) = classify_requester("bash", &[], true, &spoofed_agent);
+        assert_eq!(req_tty, RequesterType::UnknownProcess);
+        assert!(tier_tty < TrustTier::Tier3Privileged);
+
+        // 3. Unrelated binary with spoofed VSCODE_PID must not become ApprovedIde or Tier3
+        let mut spoofed_ide = HashMap::new();
+        spoofed_ide.insert("VSCODE_PID".to_string(), "4242".to_string());
+        let (req_ide, tier_ide, _) = classify_requester("curl", &[], false, &spoofed_ide);
+        assert_eq!(req_ide, RequesterType::UnknownProcess);
+        assert_eq!(tier_ide, TrustTier::Tier0Blocked);
+
+        let (req_ide_tty, tier_ide_tty, _) = classify_requester("zsh", &[], true, &spoofed_ide);
+        assert_eq!(req_ide_tty, RequesterType::UnknownProcess);
+        assert!(tier_ide_tty < TrustTier::Tier3Privileged);
+
+        // 4. Unverified executable using legitimate agent/IDE names without corroborating proof
+        let empty = HashMap::new();
+        for name in ["claude.exe", "aider", "cursor.exe", "code"] {
+            let (r, t, _) = classify_requester(name, &[], true, &empty);
+            assert_eq!(r, RequesterType::UnknownProcess, "unverified {}", name);
+            assert_eq!(t, TrustTier::Tier0Blocked, "unverified {}", name);
+        }
+
+        // 5. Legitimate supported agent and IDE with corroborating evidence stay Tier2StandardAgent
+        let (claude_req, claude_tier, _) =
+            classify_requester("claude-code", &[], false, &spoofed_agent);
+        assert_eq!(claude_req, RequesterType::AutonomousAgent);
+        assert_eq!(claude_tier, TrustTier::Tier2StandardAgent);
+
+        let (code_req, code_tier, _) = classify_requester("code", &[], false, &spoofed_ide);
+        assert_eq!(code_req, RequesterType::ApprovedIde);
+        assert_eq!(code_tier, TrustTier::Tier2StandardAgent);
+    }
+
+    #[test]
+    fn test_phase17_2_os_verified_lineage_for_child_process() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("powershell")
+            .env("CLAUDECODE", "1")
+            .env("VSCODE_PID", "1234")
+            .env("SECRETGUARD_CALLER_LINEAGE", "claude,cursor")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn child");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep")
+            .env("CLAUDECODE", "1")
+            .env("VSCODE_PID", "1234")
+            .env("SECRETGUARD_CALLER_LINEAGE", "claude,cursor")
+            .arg("30")
+            .spawn()
+            .expect("spawn child");
+
+        let child_pid = child.id();
+        let my_exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_default();
+
+        let lineage = collect_process_lineage(child_pid);
+        assert!(
+            !lineage.is_empty(),
+            "OS-verified lineage for live child must include parent executable"
+        );
+        assert_eq!(
+            lineage.first().map(String::as_str),
+            Some(my_exe_name.as_str()),
+            "first lineage entry must be verified OS parent executable"
+        );
+        assert!(
+            !lineage.iter().any(|p| p == "claude" || p == "cursor"),
+            "SECRETGUARD_CALLER_LINEAGE must never pollute verified lineage: {:?}",
+            lineage
+        );
+
+        let remote_ident = IdentityContext::from_pid(child_pid).expect("child identity");
+        assert_eq!(remote_ident.requester_type, RequesterType::UnknownProcess);
+        assert_eq!(remote_ident.trust_tier, TrustTier::Tier0Blocked);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            collect_process_lineage(999_999_999).is_empty(),
+            "nonexistent PID lineage must fail closed to empty"
+        );
+    }
+
+    #[test]
+    fn test_phase17_2_1_exact_stem_matching_and_ide_lineage_tier3_guard() {
+        let empty = HashMap::new();
+
+        // 1. Substring shell lookalikes must never classify as interactive shells (Tier3Privileged)
+        for non_shell in ["ssh", "ssh.exe", "crash", "flash", "push", "hash"] {
+            let (req, tier, _) = classify_requester(non_shell, &[], true, &empty);
+            assert_eq!(
+                req,
+                RequesterType::UnknownProcess,
+                "non-shell {}",
+                non_shell
+            );
+            assert_eq!(tier, TrustTier::Tier0Blocked, "non-shell {}", non_shell);
+        }
+
+        // 2. Substring IDE lookalikes must never classify as ApprovedIde, even with lookalike lineage or VSCODE_PID
+        let mut ide_env = HashMap::new();
+        ide_env.insert("VSCODE_PID".to_string(), "1234".to_string());
+        for non_ide in ["decode", "encode", "unicode", "xcodebuild"] {
+            let (req, tier, _) =
+                classify_requester(non_ide, &["encode".to_string()], false, &ide_env);
+            assert_eq!(req, RequesterType::UnknownProcess, "non-ide {}", non_ide);
+            assert_eq!(tier, TrustTier::Tier0Blocked, "non-ide {}", non_ide);
+        }
+
+        // 3. Substring MCP runtime lookalikes must never classify as McpServer
+        let mut mcp_env = HashMap::new();
+        mcp_env.insert("MCP_SERVER_NAME".to_string(), "fs".to_string());
+        for bad_runtime in ["node-malicious", "python-malicious"] {
+            let (req, tier, _) = classify_requester(bad_runtime, &[], false, &mcp_env);
+            assert_eq!(
+                req,
+                RequesterType::UnknownProcess,
+                "bad runtime {}",
+                bad_runtime
+            );
+            assert_eq!(tier, TrustTier::Tier0Blocked, "bad runtime {}", bad_runtime);
+        }
+
+        // 4. IDE-spawned shell with TTY and cleared env hints must remain below Tier3Privileged
+        let cursor_lineage = vec!["cursor".to_string()];
+        let (bash_req, bash_tier, _) = classify_requester("bash", &cursor_lineage, true, &empty);
+        assert_ne!(bash_req, RequesterType::HumanInteractive);
+        assert!(bash_tier < TrustTier::Tier3Privileged);
+
+        // 5. Verified secretguard binary with TTY and IDE lineage (cleared env hints) must remain below Tier3
+        let current_hash = IdentityContext::get_current_binary_hash();
+        let (sg_req, sg_tier, _) = classify_requester_with_hash(
+            "secretguard",
+            current_hash.as_deref(),
+            &cursor_lineage,
+            true,
+            &empty,
+        );
+        assert_eq!(sg_req, RequesterType::BuildOrScript);
+        assert!(sg_tier < TrustTier::Tier3Privileged);
+
+        // 6. Legitimate shell, IDE, agent, and MCP executable names retain intended classifications
+        let (sh_req, sh_tier, _) = classify_requester("pwsh.exe", &[], true, &empty);
+        assert_eq!(sh_req, RequesterType::HumanInteractive);
+        assert_eq!(sh_tier, TrustTier::Tier3Privileged);
+
+        let (code_req, code_tier, _) =
+            classify_requester("C:\\Program Files\\VS Code\\Code.exe", &[], false, &ide_env);
+        assert_eq!(code_req, RequesterType::ApprovedIde);
+        assert_eq!(code_tier, TrustTier::Tier2StandardAgent);
+
+        let mut agent_env = HashMap::new();
+        agent_env.insert("AIDER_MODEL".to_string(), "sonnet".to_string());
+        let (aider_req, aider_tier, _) = classify_requester("aider", &[], false, &agent_env);
+        assert_eq!(aider_req, RequesterType::AutonomousAgent);
+        assert_eq!(aider_tier, TrustTier::Tier2StandardAgent);
+
+        let (node_req, node_tier, _) = classify_requester("node", &[], false, &mcp_env);
+        assert_eq!(node_req, RequesterType::McpServer);
+        assert_eq!(node_tier, TrustTier::Tier1Restricted);
+
+        let (mcp_req, mcp_tier, _) = classify_requester("mcp-server", &[], false, &empty);
+        assert_eq!(mcp_req, RequesterType::McpServer);
+        assert_eq!(mcp_tier, TrustTier::Tier1Restricted);
     }
 }
