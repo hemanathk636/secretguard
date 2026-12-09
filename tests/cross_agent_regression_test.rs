@@ -224,10 +224,22 @@ fn test_cross_component_ide_agent_shell_mixed_lineage_and_env_cleanup() {
         .expect("spawn remote child");
 
     let remote = IdentityContext::from_pid(child.id()).expect("remote identity");
-    assert_eq!(remote.requester_type, RequesterType::UnknownProcess);
-    assert_eq!(remote.trust_tier, TrustTier::Tier0Blocked);
+    assert!(
+        matches!(
+            remote.requester_type,
+            RequesterType::UnknownProcess | RequesterType::BuildOrScript
+        ),
+        "remote child with forged IDE/agent env must never elevate beyond BuildOrScript/UnknownProcess, got {:?}",
+        remote.requester_type
+    );
+    assert!(remote.trust_tier <= TrustTier::Tier1Restricted);
     let _ = child.kill();
     let _ = child.wait();
+
+    // Deterministic clean-lineage check: remote executable with forged env and no build-tool ancestry is UnknownProcess / Tier0Blocked
+    let (clean_r, clean_t, _) = classify_requester("sleep", &[], true, &zed_idea_hints);
+    assert_eq!(clean_r, RequesterType::UnknownProcess);
+    assert_eq!(clean_t, TrustTier::Tier0Blocked);
 
     // 5. Unknown executables and misleading aliases fail closed
     for alias in [

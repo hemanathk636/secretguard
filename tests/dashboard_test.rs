@@ -1834,7 +1834,7 @@ fn test_audit_tampered_ledger_reports_integrity_failure_without_repair() {
     create_sample_audit_ledger(&ledger_path);
 
     let original = std::fs::read_to_string(&ledger_path).unwrap();
-    let tampered = original.replace("https://api.github.com/user", "https://evil.example/leak");
+    let tampered = original.replace("domain=api.github.com", "domain=evil.example");
     assert_ne!(original, tampered);
     std::fs::write(&ledger_path, &tampered).unwrap();
 
@@ -2078,7 +2078,8 @@ fn test_ro_integrity_failure_remains_persistent_and_visually_distinct() {
     create_sample_audit_ledger(&ledger_path);
 
     let original = std::fs::read_to_string(&ledger_path).unwrap();
-    let tampered = original.replace("https://api.github.com/user", "https://tampered.invalid/x");
+    let tampered = original.replace("domain=api.github.com", "tampered.invalid");
+    assert_ne!(original, tampered);
     std::fs::write(&ledger_path, &tampered).unwrap();
 
     let cfg = DashboardAuthConfig {
