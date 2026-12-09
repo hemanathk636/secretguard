@@ -34,6 +34,23 @@ pub const MAX_SCAN_DEPTH: usize = 32;
 /// Maximum number of regular files scanned in a single workspace scan invocation.
 pub const MAX_SCAN_FILES: usize = 5_000;
 
+#[cfg(unix)]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        libc::__error()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        libc::__errno_location()
+    }
+}
+
 /// Maximum number of directories visited in a single workspace scan invocation.
 pub const MAX_SCAN_DIRS: usize = 1_000;
 
@@ -286,11 +303,11 @@ impl WorkspaceDir {
             let mut names = Vec::new();
             loop {
                 unsafe {
-                    *libc::__errno_location() = 0;
+                    *errno_ptr() = 0;
                 }
                 let ent = unsafe { libc::readdir(dir_ptr) };
                 if ent.is_null() {
-                    let err_no = unsafe { *libc::__errno_location() };
+                    let err_no = unsafe { *errno_ptr() };
                     unsafe {
                         libc::closedir(dir_ptr);
                     }

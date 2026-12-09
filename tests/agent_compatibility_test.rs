@@ -423,9 +423,18 @@ fn test_ordinary_shells_and_secret_non_leakage_in_errors_and_audit() {
 
     let stdout = String::from_utf8_lossy(&out_blocked.stdout);
     let stderr = String::from_utf8_lossy(&out_blocked.stderr);
+    let leaked_stdout = stdout.contains(&gh_tok);
+    let leaked_stderr = stderr.contains(&gh_tok);
+    let redacted_stdout = stdout.replace(&gh_tok, "<REDACTED_TEST_TOKEN>");
+    let redacted_stderr = stderr.replace(&gh_tok, "<REDACTED_TEST_TOKEN>");
     assert!(
-        !stdout.contains(&gh_tok) && !stderr.contains(&gh_tok),
-        "raw token must never appear in firewall output or error messages"
+        !leaked_stdout && !leaked_stderr,
+        "raw token must never appear in firewall output or error messages (status={:?}, leaked_stdout={}, leaked_stderr={}, stdout={}, stderr={})",
+        out_blocked.status.code(),
+        leaked_stdout,
+        leaked_stderr,
+        redacted_stdout,
+        redacted_stderr
     );
 
     if let Ok(ledger) = fs::read_to_string(sg_dir.join("audit_ledger.json")) {

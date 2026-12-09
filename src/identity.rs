@@ -1243,14 +1243,35 @@ mod tests {
         let remote_ide =
             IdentityContext::from_pid_with_tty_and_self_hints(child_pid, false, &ide_hints)
                 .expect("remote ide check");
-        assert_eq!(remote_ide.requester_type, RequesterType::UnknownProcess);
-        assert_eq!(remote_ide.trust_tier, TrustTier::Tier0Blocked);
+        assert!(
+            matches!(
+                remote_ide.requester_type,
+                RequesterType::UnknownProcess | RequesterType::BuildOrScript
+            ),
+            "remote child must never escalate via self IDE hints, got {:?}",
+            remote_ide.requester_type
+        );
+        assert!(remote_ide.trust_tier <= TrustTier::Tier1Restricted);
 
         let remote_agent =
             IdentityContext::from_pid_with_tty_and_self_hints(child_pid, false, &agent_hints)
                 .expect("remote agent check");
-        assert_eq!(remote_agent.requester_type, RequesterType::UnknownProcess);
-        assert_eq!(remote_agent.trust_tier, TrustTier::Tier0Blocked);
+        assert!(
+            matches!(
+                remote_agent.requester_type,
+                RequesterType::UnknownProcess | RequesterType::BuildOrScript
+            ),
+            "remote child must never escalate via self agent hints, got {:?}",
+            remote_agent.requester_type
+        );
+        assert!(remote_agent.trust_tier <= TrustTier::Tier1Restricted);
+
+        // Deterministic clean-lineage check proves UnknownProcess / Tier0Blocked without CI runner ancestors
+        let empty = HashMap::new();
+        let (clean_req, clean_tier, _) =
+            classify_requester_with_hash("sleep", None, &[], false, &empty);
+        assert_eq!(clean_req, RequesterType::UnknownProcess);
+        assert_eq!(clean_tier, TrustTier::Tier0Blocked);
 
         let _ = child.kill();
         let _ = child.wait();
@@ -1344,8 +1365,21 @@ mod tests {
         );
 
         let remote_ident = IdentityContext::from_pid(child_pid).expect("child identity");
-        assert_eq!(remote_ident.requester_type, RequesterType::UnknownProcess);
-        assert_eq!(remote_ident.trust_tier, TrustTier::Tier0Blocked);
+        assert!(
+            matches!(
+                remote_ident.requester_type,
+                RequesterType::UnknownProcess | RequesterType::BuildOrScript
+            ),
+            "live child must not classify as AI agent/IDE/MCP/Human, got {:?}",
+            remote_ident.requester_type
+        );
+        assert!(remote_ident.trust_tier <= TrustTier::Tier1Restricted);
+
+        let empty = HashMap::new();
+        let (clean_req, clean_tier, _) =
+            classify_requester_with_hash("sleep", None, &[], false, &empty);
+        assert_eq!(clean_req, RequesterType::UnknownProcess);
+        assert_eq!(clean_tier, TrustTier::Tier0Blocked);
 
         let _ = child.kill();
         let _ = child.wait();

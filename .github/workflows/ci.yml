@@ -63,10 +63,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: RustSec Vulnerability Audit (cargo-audit)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - name: Install Rust toolchain (for cargo-audit)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          toolchain: "1.100.0"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: RustSec Vulnerability Audit (cargo-audit)
+        run: |
+          set -euo pipefail
+          cargo install --locked --version 0.23.0 cargo-audit
+          cargo audit --deny warnings
 
       - name: License & Dependency Policy Check (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
