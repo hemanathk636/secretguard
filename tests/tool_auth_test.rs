@@ -893,20 +893,37 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
         other => panic!("Expected AuthenticateResponse, got {:?}", other),
     };
 
-    let fp = fingerprint_session_id(&session_id);
+    let _auth_fp = fingerprint_session_id(&session_id);
 
-    // 2. Grant session capability to read files
+    let cwd = std::env::current_dir().expect("get current dir");
+
+    // 2. Register an explicit Tier0Blocked unvetted session and grant file_read capability;
+    // Tier0Blocked must remain denied even when session capability allows file_read.
+    let blocked_ident = AgentIdentity {
+        pid: my_pid,
+        requester_type: RequesterType::UnknownProcess,
+        trust_tier: TrustTier::Tier0Blocked,
+        working_dir: cwd.clone(),
+        process_start_time: Some(0),
+        ..synthetic_agent(my_pid, TrustTier::Tier0Blocked)
+    };
+    let blocked_sess = server
+        .agent_sessions
+        .create_session(blocked_ident, cwd.clone())
+        .expect("create Tier0Blocked session");
+    let blocked_sid = blocked_sess.session_id().to_string();
+    let blocked_fp = fingerprint_session_id(&blocked_sid);
     server.tool_auth.set_session_capability(
-        &fp,
+        &blocked_fp,
         SessionCapability {
             allow_file_read: true,
             ..Default::default()
         },
     );
 
-    // 3. Dispatch ToolAuthorizeRequest for unvetted client (Deny: Tier0Blocked enforcement)
+    // 3. Dispatch ToolAuthorizeRequest for Tier0Blocked client (Deny: Tier0Blocked enforcement)
     let block_req = IpcMessage::ToolAuthorizeRequest {
-        session_id: session_id.clone(),
+        session_id: blocked_sid,
         sequence: 1,
         action: ToolAction::FileRead {
             path: safe_file.clone(),
@@ -928,7 +945,6 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
     }
 
     // 4. Create an authorized Tier2Standard agent session bound to workspace
-    let cwd = std::env::current_dir().expect("get current dir");
     let trusted_ident = AgentIdentity {
         pid: my_pid,
         requester_type: RequesterType::AutonomousAgent,

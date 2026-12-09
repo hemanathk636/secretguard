@@ -12,9 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn workspace_tmp_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("sg_phase3_{}_{}", name, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sg_phase3_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -173,13 +171,16 @@ fn test_windows_acl_restricted_and_rejects_everyone_and_junctions() {
         .arg(&target_sub)
         .output()
         .expect("cmd mklink should run");
-    if mklink.status.success() {
-        let j_file = junction.join("test.enc");
-        assert!(
-            validate_secure_path(&j_file, true).is_err(),
-            "Reparse point junction must be rejected"
-        );
-    }
+    assert!(
+        mklink.status.success(),
+        "mklink /J must succeed so junction protection is verified (stderr: {})",
+        String::from_utf8_lossy(&mklink.stderr)
+    );
+    let j_file = junction.join("test.enc");
+    assert!(
+        validate_secure_path(&j_file, true).is_err(),
+        "Reparse point junction must be rejected"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1158,26 +1158,56 @@ fn run_bounded_ipc_pool_with_ready<S, I, F>(
 }
 
 trait DeadlineRead: Read {
-    fn set_deadline_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn wait_and_read(&mut self, buf: &mut [u8], remaining: Duration) -> std::io::Result<usize>;
 }
 
 impl DeadlineRead for TcpStream {
-    fn set_deadline_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.set_read_timeout(timeout)
+    fn wait_and_read(&mut self, buf: &mut [u8], remaining: Duration) -> std::io::Result<usize> {
+        self.set_read_timeout(Some(remaining))?;
+        self.read(buf)
     }
 }
 
 #[cfg(unix)]
 impl DeadlineRead for std::os::unix::net::UnixStream {
-    fn set_deadline_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.set_read_timeout(timeout)
+    fn wait_and_read(&mut self, buf: &mut [u8], remaining: Duration) -> std::io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+
+        // macOS XNU can reject SO_RCVTIMEO via setsockopt with EINVAL (os error 22) on Unix
+        // domain sockets; use non-blocking poll(2) + read(2) for deterministic deadlines.
+        self.set_nonblocking(true)?;
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: self.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC request deadline exceeded",
+            ));
+        }
+        match self.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Err(std::io::Error::new(
+                ErrorKind::Interrupted,
+                "Spurious poll wakeup",
+            )),
+            Err(e) => Err(e),
+        }
     }
 }
 
 #[cfg(test)]
 impl DeadlineRead for &[u8] {
-    fn set_deadline_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
-        Ok(())
+    fn wait_and_read(&mut self, buf: &mut [u8], _remaining: Duration) -> std::io::Result<usize> {
+        self.read(buf)
     }
 }
 
@@ -1218,9 +1248,8 @@ fn read_bounded_ipc_line_with_deadline<R: DeadlineRead>(
                 "IPC request deadline exceeded",
             ));
         }
-        reader.set_deadline_read_timeout(Some(remaining))?;
 
-        match reader.read(&mut chunk) {
+        match reader.wait_and_read(&mut chunk, remaining) {
             Ok(0) => {
                 if buf.is_empty() {
                     return Ok(None);
@@ -2468,6 +2497,59 @@ mod tests {
         assert!(!IpcServer::is_windows_already_exists_error(
             "Security Error: Failed to create target file exclusively at 'C:\\tmp\\ipc.token' (Win32 error: 5). Aborting."
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_uds_concurrent_requests_and_poll_deadline() {
+        use std::os::unix::net::UnixStream;
+
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = ScopedSecretGuardDir::new("uds_poll");
+
+        let server = Arc::new(IpcServer::new());
+        let token = server.expected_token.clone();
+        let guard = Arc::clone(&server)
+            .start_uds_background()
+            .expect("start_uds_background");
+        let sock_path = guard.socket_path().to_path_buf();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = sock_path.clone();
+            let tok = token.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..3 {
+                    let msg = IpcMessage::Authenticate {
+                        token: tok.clone(),
+                        client_name: "mcp-server".to_string(),
+                        pid: std::process::id(),
+                    };
+                    match send_ipc_request_uds(&p, &msg).expect("concurrent UDS request") {
+                        IpcMessage::AuthenticateResponse { authenticated, .. } => {
+                            assert!(authenticated);
+                        }
+                        other => panic!("unexpected response: {:?}", other),
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        // Verify poll(2)-backed DeadlineRead times out cleanly on partial UDS request without EINVAL
+        let (mut tx_sock, mut rx_sock) = UnixStream::pair().expect("UnixStream::pair");
+        tx_sock.write_all(b"{\"partial\":").expect("write partial");
+        let err = read_bounded_ipc_line_with_deadline(
+            &mut rx_sock,
+            MAX_IPC_REQUEST_BYTES,
+            Instant::now() + Duration::from_millis(80),
+        )
+        .expect_err("partial UDS stream must time out");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 
     #[test]
