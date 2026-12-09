@@ -353,10 +353,11 @@ impl ToolAuthorizationEngine {
             "fp={} cat={} rule={} res={}",
             session_fingerprint, action_category, rule_id, sanitized_resource
         );
-        let req = OperationRequest::new(
+        let req = OperationRequest::with_diagnostic_resource(
             ident,
             "TOOL_AUTH",
             OperationType::McpToolCall(action_category.to_string()),
+            &audit_target,
             &audit_target,
         );
 

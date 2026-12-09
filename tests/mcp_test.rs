@@ -1616,13 +1616,9 @@ fn test_mcp_scan_path_authorization_and_containment() {
         };
 
     // 1. Unauthenticated invocation fails closed
-    let unauth_state = McpGatewayState {
-        broker_server: std::sync::Arc::new(secretguard::ipc::IpcServer::new()),
-        broker_port: 0,
-        current_session_id: None,
-        current_session_fingerprint: None,
-        sequence: std::sync::atomic::AtomicU64::new(0),
-    };
+    let unauth_state = McpGatewayState::unauthenticated_for_test(std::sync::Arc::new(
+        secretguard::ipc::IpcServer::new(),
+    ));
     let r_unauth = call_scan(&unauth_state, 1, &app_file);
     assert_eq!(r_unauth["isError"], true);
     assert!(r_unauth["content"][0]["text"]
@@ -1739,13 +1735,9 @@ fn test_mcp_eval_firewall_policy_auth_atomic_audit_and_sanitization() {
     };
 
     // 1. Unauthenticated invocation fails closed
-    let unauth_state = McpGatewayState {
-        broker_server: std::sync::Arc::new(secretguard::ipc::IpcServer::new()),
-        broker_port: 0,
-        current_session_id: None,
-        current_session_fingerprint: None,
-        sequence: std::sync::atomic::AtomicU64::new(0),
-    };
+    let unauth_state = McpGatewayState::unauthenticated_for_test(std::sync::Arc::new(
+        secretguard::ipc::IpcServer::new(),
+    ));
     let r_unauth = call_fw(&unauth_state, 1, "cargo test");
     assert_eq!(r_unauth["isError"], true);
 

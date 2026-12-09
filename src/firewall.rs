@@ -620,7 +620,14 @@ fn evaluate_segment_tokens(
     if is_egress_tool {
         let policy_engine = PolicyEngine::default();
         let caller = IdentityContext::current();
-        let req = OperationRequest::new(caller, "NETWORK_EGRESS", OperationType::HttpGet, full_cmd);
+        let diag_cmd = sanitize_firewall_cmd_metadata(full_cmd);
+        let req = OperationRequest::with_diagnostic_resource(
+            caller,
+            "NETWORK_EGRESS",
+            OperationType::HttpGet,
+            full_cmd,
+            &diag_cmd,
+        );
         if let AuthorizationDecision::Deny { reason } = policy_engine.evaluate(&req) {
             if *risk_level != RiskLevel::Critical {
                 *risk_level = RiskLevel::Suspicious;
@@ -881,10 +888,11 @@ pub fn record_firewall_wrapper_decision_with_metadata(
     custom_audit_path: Option<&Path>,
 ) -> Result<(), String> {
     let ident = IdentityContext::current();
-    let req = OperationRequest::new(
+    let req = OperationRequest::with_diagnostic_resource(
         ident,
         "AGENT_FIREWALL",
         OperationType::McpToolCall("wrapper_gate".to_string()),
+        sanitized_target,
         sanitized_target,
     );
     let decision = match gate {
@@ -916,10 +924,11 @@ pub fn check_and_record_firewall_command(
     let verdict = evaluate_firewall_command(target_cmd);
     let sanitized_target = sanitize_firewall_cmd_metadata(target_cmd);
     let ident = IdentityContext::current();
-    let req = OperationRequest::new(
+    let req = OperationRequest::with_diagnostic_resource(
         ident,
         "AGENT_FIREWALL",
         OperationType::McpToolCall("command_check".to_string()),
+        &sanitized_target,
         &sanitized_target,
     );
     let decision = if verdict.allowed {

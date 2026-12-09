@@ -27,6 +27,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -705,30 +709,240 @@ impl IpcServer {
         run_bounded_ipc_pool(self, listener.incoming().flatten(), process_tcp_stream);
         Ok(())
     }
+}
+
+/// Transport endpoint used by local MCP/broker clients to reach `IpcServer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcTransport {
+    /// Loopback TCP port (used on Windows with OS-verified peer PID).
+    Tcp(u16),
+    /// Unix domain socket path (used on Linux with `SO_PEERCRED` and macOS with `LOCAL_PEEREPID`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Uds(PathBuf),
+    /// Explicitly unconfigured/disabled transport (always fails closed).
+    Disabled,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static UDS_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII guard for a per-gateway Unix domain socket inside an isolated `0700` directory.
+/// Signals listener shutdown, joins the listener & scoped worker pool, and cleans up only
+/// its own non-symlink socket and directory on drop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub struct UdsGatewaySocket {
+    dir: PathBuf,
+    socket_path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    listener_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl UdsGatewaySocket {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for UdsGatewaySocket {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        use std::os::unix::net::UnixStream;
+
+        self.shutdown.store(true, Ordering::Release);
+
+        let current_uid = unsafe { libc::geteuid() };
+        let valid_dir = fs::symlink_metadata(&self.dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == current_uid)
+            .unwrap_or(false);
+
+        if valid_dir {
+            let valid_sock = fs::symlink_metadata(&self.socket_path)
+                .map(|m| {
+                    !m.file_type().is_symlink()
+                        && m.file_type().is_socket()
+                        && m.uid() == current_uid
+                })
+                .unwrap_or(false);
+
+            if valid_sock {
+                // Wake blocked accept() without polling by connecting once to our own verified socket.
+                let _ = UnixStream::connect(&self.socket_path);
+            }
+        }
+
+        if let Some(handle) = self.listener_handle.take() {
+            let _ = handle.join();
+        }
+
+        if valid_dir {
+            if let Ok(sock_meta) = fs::symlink_metadata(&self.socket_path) {
+                if !sock_meta.file_type().is_symlink()
+                    && sock_meta.file_type().is_socket()
+                    && sock_meta.uid() == current_uid
+                {
+                    let _ = fs::remove_file(&self.socket_path);
+                }
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_secure_uds_dir() -> Result<PathBuf, std::io::Error> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let seq = UDS_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf = format!("sg-mcp-{}-{}", std::process::id(), seq);
+    let mut base = std::env::temp_dir();
+    // macOS sun_path is limited to 104 bytes; fall back to /tmp if TMPDIR is unusually long
+    if base.join(&leaf).join("s.sock").as_os_str().len() >= 100 {
+        base = PathBuf::from("/tmp");
+    }
+    let dir = base.join(&leaf);
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
+    let current_uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != current_uid {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "Refusing insecure or non-owned UDS socket directory",
+        ));
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+impl IpcServer {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Starts an authenticated Unix domain socket IPC listener in a private `0700` directory
+    /// with `0600` socket permissions and kernel-verified peer credentials (`SO_PEERCRED` / `LOCAL_PEEREPID`).
+    pub fn start_uds_background(self: Arc<Self>) -> Result<UdsGatewaySocket, std::io::Error> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = create_secure_uds_dir()?;
+        let socket_path = dir.join("s.sock");
+        match fs::symlink_metadata(&socket_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Ok(_) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "Unexpected pre-existing file at UDS socket path",
+                ));
+            }
+            Err(e) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        }
+
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&socket_path);
+            let _ = fs::remove_dir(&dir);
+            return Err(e);
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_iter = Arc::clone(&shutdown);
+        let server = Arc::clone(&self);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+
+        let listener_handle = match std::thread::Builder::new()
+            .name("secretguard-uds-listener".to_string())
+            .spawn(move || {
+                let incoming = std::iter::from_fn(move || loop {
+                    if shutdown_iter.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _addr)) => {
+                            if shutdown_iter.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            return Some(stream);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    }
+                });
+                run_bounded_ipc_pool_with_ready(
+                    &server,
+                    incoming,
+                    process_unix_stream,
+                    Some(ready_tx),
+                );
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&socket_path);
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        };
+
+        let _ = ready_rx.recv();
+        Ok(UdsGatewaySocket {
+            dir,
+            socket_path,
+            shutdown,
+            listener_handle: Some(listener_handle),
+        })
+    }
 
     #[cfg(unix)]
     /// Runs local Unix domain socket IPC transport listener with kernel-verified peer credentials
     /// and a fixed-size bounded worker pool.
     pub fn run_unix_socket_listener(&self, socket_path: &Path) -> Result<(), std::io::Error> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(socket_path);
+        let current_uid = unsafe { libc::geteuid() };
+        match fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.file_type().is_socket()
+                    || meta.uid() != current_uid
+                {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "Refusing to remove symlink, non-socket, or foreign-owned UDS path",
+                    ));
+                }
+                fs::remove_file(socket_path)?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let listener = UnixListener::bind(socket_path)?;
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
         println!(
             "🛡️  SecretGuard Authenticated Unix Socket listening on {}",
             socket_path.display()
         );
 
-        run_bounded_ipc_pool(self, listener.incoming().flatten(), |server, stream| {
-            let timeout = Some(Duration::from_secs(IPC_IO_TIMEOUT_SECS));
-            let _ = stream.set_read_timeout(timeout);
-            let _ = stream.set_write_timeout(timeout);
-            let peer_pid = get_unix_domain_peer_pid(&stream);
-            handle_ipc_stream(server, stream, peer_pid);
-        });
+        run_bounded_ipc_pool(self, listener.incoming().flatten(), process_unix_stream);
         Ok(())
     }
+}
+
+#[cfg(unix)]
+/// Processes an accepted Unix domain socket stream with read/write timeouts and kernel peer PID verification.
+fn process_unix_stream(server: &IpcServer, stream: std::os::unix::net::UnixStream) {
+    let timeout = Some(Duration::from_secs(IPC_IO_TIMEOUT_SECS));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let peer_pid = get_unix_domain_peer_pid(&stream);
+    handle_ipc_stream(server, stream, peer_pid);
 }
 
 /// Processes an accepted loopback TCP stream with read/write timeouts and OS peer PID verification.
@@ -1235,26 +1449,71 @@ fn get_unix_domain_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u
     None
 }
 
-/// Client helper: sends an authenticated IPC message across loopback socket
+fn exchange_ipc_message<S: Read + Write + DeadlineRead>(
+    stream: &mut S,
+    msg: &IpcMessage,
+    timeout: Duration,
+) -> Result<IpcMessage, String> {
+    let json_req = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    writeln!(stream, "{}", json_req).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let deadline = Instant::now() + timeout;
+    let line = read_bounded_ipc_line_with_deadline(stream, MAX_IPC_REQUEST_BYTES, deadline)
+        .map_err(|e| format!("Failed to read IPC response: {}", e))?
+        .ok_or_else(|| "Empty IPC response".to_string())?;
+
+    serde_json::from_str::<IpcMessage>(line.trim())
+        .map_err(|e| format!("Invalid IPC response: {}", e))
+}
+
+/// Client helper: sends an authenticated IPC message across loopback TCP socket
 /// with bounded connect/write/read timeouts and bounded response framing.
 pub fn send_ipc_request(port: u16, msg: &IpcMessage) -> Result<IpcMessage, String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("Failed to connect to SecretGuard IPC service: {}", e))?;
+    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    exchange_ipc_message(&mut stream, msg, timeout)
+}
 
-    let json_req = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-    writeln!(stream, "{}", json_req).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Client helper: sends an authenticated IPC message across a Unix domain socket
+/// after verifying the target is a real socket owned by the current user and not a symlink.
+pub fn send_ipc_request_uds(socket_path: &Path, msg: &IpcMessage) -> Result<IpcMessage, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixStream;
 
-    let deadline = Instant::now() + timeout;
-    let line = read_bounded_ipc_line_with_deadline(&mut stream, MAX_IPC_REQUEST_BYTES, deadline)
-        .map_err(|e| format!("Failed to read IPC response: {}", e))?
-        .ok_or_else(|| "Empty IPC response".to_string())?;
+    let meta = fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("Failed to stat SecretGuard UDS socket: {}", e))?;
+    let current_uid = unsafe { libc::geteuid() };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != current_uid {
+        return Err(
+            "Refusing to connect to symlink, non-socket, or foreign-owned UDS path".to_string(),
+        );
+    }
 
-    serde_json::from_str::<IpcMessage>(line.trim())
-        .map_err(|e| format!("Invalid IPC response: {}", e))
+    let timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("Failed to connect to SecretGuard UDS IPC service: {}", e))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    exchange_ipc_message(&mut stream, msg, timeout)
+}
+
+/// Sends an authenticated IPC message over the configured `IpcTransport`, failing closed if disabled.
+pub fn send_ipc_request_transport(
+    transport: &IpcTransport,
+    msg: &IpcMessage,
+) -> Result<IpcMessage, String> {
+    match transport {
+        IpcTransport::Tcp(port) => send_ipc_request(*port, msg),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        IpcTransport::Uds(path) => send_ipc_request_uds(path, msg),
+        IpcTransport::Disabled => Err("SecretGuard IPC transport is not configured".to_string()),
+    }
 }
 
 fn session_to_identity(session: &AuthenticatedSession) -> IdentityContext {
@@ -1797,6 +2056,256 @@ mod tests {
         buf.extend_from_slice(row_bytes);
         if cfg!(target_endian = "little") {
             assert_eq!(parse_tcp_table_owner_pid(&buf, 8080, 12345), None);
+        }
+    }
+
+    /// RAII guard that isolates `SECRETGUARD_DIR` in a unique temporary directory and
+    /// restores the previous environment value and cleans up the directory on drop (including panics).
+    struct ScopedSecretGuardDir {
+        prev_val: Option<std::ffi::OsString>,
+        temp_dir: std::path::PathBuf,
+    }
+
+    impl ScopedSecretGuardDir {
+        fn new(label: &str) -> Self {
+            static ENV_SEQ: AtomicUsize = AtomicUsize::new(1);
+            let seq = ENV_SEQ.fetch_add(1, Ordering::Relaxed);
+            let prev_val = std::env::var_os("SECRETGUARD_DIR");
+            let temp_dir = std::env::temp_dir().join(format!(
+                "sg_ipc_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            std::fs::create_dir_all(&temp_dir).expect("create isolated SECRETGUARD_DIR");
+            std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+            Self { prev_val, temp_dir }
+        }
+    }
+
+    impl Drop for ScopedSecretGuardDir {
+        fn drop(&mut self) {
+            match &self.prev_val {
+                Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+                None => std::env::remove_var("SECRETGUARD_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+
+    #[test]
+    fn test_scoped_secretguard_dir_restores_env_on_normal_and_panic() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let original = std::env::var_os("SECRETGUARD_DIR");
+        let sentinel = std::ffi::OsString::from("sg_test_sentinel_dir_value");
+        std::env::set_var("SECRETGUARD_DIR", &sentinel);
+
+        let normal_dir;
+        {
+            let guard = ScopedSecretGuardDir::new("normal_restore");
+            normal_dir = guard.temp_dir.clone();
+            assert!(normal_dir.exists());
+            assert_eq!(
+                std::env::var_os("SECRETGUARD_DIR").as_deref(),
+                Some(normal_dir.as_os_str())
+            );
+        }
+        assert!(!normal_dir.exists(), "temp_dir must be cleaned up on drop");
+        assert_eq!(std::env::var_os("SECRETGUARD_DIR"), Some(sentinel.clone()));
+
+        let panic_dir = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let panic_dir_clone = Arc::clone(&panic_dir);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let guard = ScopedSecretGuardDir::new("panic_restore");
+            *panic_dir_clone.lock().unwrap() = Some(guard.temp_dir.clone());
+            panic!("intentional unwind test");
+        }));
+        assert!(res.is_err());
+        let captured = panic_dir.lock().unwrap().take().expect("captured dir");
+        assert!(
+            !captured.exists(),
+            "temp_dir must be cleaned up during panic unwind"
+        );
+        assert_eq!(
+            std::env::var_os("SECRETGUARD_DIR"),
+            Some(sentinel),
+            "SECRETGUARD_DIR must be restored during panic unwind"
+        );
+
+        match original {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+    }
+
+    #[test]
+    fn test_disabled_transport_fails_closed() {
+        let msg = IpcMessage::Authenticate {
+            token: "tok".to_string(),
+            client_name: "mcp-server".to_string(),
+            pid: std::process::id(),
+        };
+        let err = send_ipc_request_transport(&IpcTransport::Disabled, &msg)
+            .expect_err("Disabled IPC transport must fail closed");
+        assert!(err.contains("not configured"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_uds_gateway_permissions_auth_spoofed_pid_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = ScopedSecretGuardDir::new("uds_perm");
+
+        let server = Arc::new(IpcServer::new());
+        let expected_token = server.expected_token.clone();
+        let guard = Arc::clone(&server)
+            .start_uds_background()
+            .expect("start_uds_background");
+        let sock_path = guard.socket_path().to_path_buf();
+        let dir_path = sock_path.parent().expect("socket parent").to_path_buf();
+
+        let dir_mode = fs::symlink_metadata(&dir_path)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "UDS directory must be 0700");
+
+        let sock_mode = fs::symlink_metadata(&sock_path)
+            .expect("sock meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "UDS socket must be 0600");
+
+        // Valid peer PID succeeds via OS kernel credentials (SO_PEERCRED / LOCAL_PEEREPID)
+        let ok_auth = IpcMessage::Authenticate {
+            token: expected_token.clone(),
+            client_name: "mcp-server".to_string(),
+            pid: std::process::id(),
+        };
+        match send_ipc_request_uds(&sock_path, &ok_auth).expect("uds auth") {
+            IpcMessage::AuthenticateResponse { authenticated, .. } => {
+                assert!(authenticated, "valid peer PID must authenticate");
+            }
+            other => panic!("unexpected response: {:?}", other),
+        }
+
+        // Spoofed PID fails closed
+        let spoof_auth = IpcMessage::Authenticate {
+            token: expected_token,
+            client_name: "mcp-server".to_string(),
+            pid: std::process::id().saturating_add(99_999),
+        };
+        match send_ipc_request_uds(&sock_path, &spoof_auth).expect("spoof uds auth") {
+            IpcMessage::AuthenticateResponse { authenticated, .. } => {
+                assert!(!authenticated, "spoofed PID must be rejected fail-closed");
+            }
+            other => panic!("unexpected response: {:?}", other),
+        }
+
+        // Symlink and non-socket regular file must be rejected by client helper
+        let symlink_path = dir_path.join("link.sock");
+        std::os::unix::fs::symlink(&sock_path, &symlink_path).expect("create symlink");
+        let sym_err = send_ipc_request_uds(&symlink_path, &ok_auth)
+            .expect_err("symlink UDS path must be rejected");
+        assert!(sym_err.contains("symlink"));
+        let _ = fs::remove_file(&symlink_path);
+
+        let reg_path = dir_path.join("not_a_socket");
+        fs::write(&reg_path, b"x").expect("write regular file");
+        let reg_err = send_ipc_request_uds(&reg_path, &ok_auth)
+            .expect_err("non-socket UDS path must be rejected");
+        assert!(reg_err.contains("non-socket"));
+        let _ = fs::remove_file(&reg_path);
+
+        drop(guard);
+        assert!(
+            !sock_path.exists(),
+            "UDS socket must be cleaned up on guard drop"
+        );
+        assert!(
+            !dir_path.exists(),
+            "UDS private directory must be cleaned up on guard drop"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_uds_concurrent_gateway_startup_and_shutdown() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = ScopedSecretGuardDir::new("uds_conc");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(std::thread::spawn(|| {
+                let server = Arc::new(IpcServer::new());
+                let token = server.expected_token.clone();
+                let guard = Arc::clone(&server)
+                    .start_uds_background()
+                    .expect("concurrent start_uds_background");
+                let sock_path = guard.socket_path().to_path_buf();
+                let auth = IpcMessage::Authenticate {
+                    token,
+                    client_name: "mcp-server".to_string(),
+                    pid: std::process::id(),
+                };
+                match send_ipc_request_uds(&sock_path, &auth).expect("concurrent uds auth") {
+                    IpcMessage::AuthenticateResponse { authenticated, .. } => {
+                        assert!(authenticated);
+                    }
+                    other => panic!("unexpected response: {:?}", other),
+                }
+                drop(guard);
+                assert!(!sock_path.exists());
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_uds_listener_shuts_down_on_guard_drop_and_repeated_restarts() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = ScopedSecretGuardDir::new("uds_restart");
+
+        for _ in 0..5 {
+            let server = Arc::new(IpcServer::new());
+            let token = server.expected_token.clone();
+            let guard = Arc::clone(&server)
+                .start_uds_background()
+                .expect("start_uds_background");
+            let sock_path = guard.socket_path().to_path_buf();
+            let auth = IpcMessage::Authenticate {
+                token,
+                client_name: "mcp-server".to_string(),
+                pid: std::process::id(),
+            };
+            match send_ipc_request_uds(&sock_path, &auth).expect("uds auth") {
+                IpcMessage::AuthenticateResponse { authenticated, .. } => {
+                    assert!(authenticated);
+                }
+                other => panic!("unexpected response: {:?}", other),
+            }
+            assert!(guard.listener_handle.is_some());
+            drop(guard);
+            assert!(!sock_path.exists());
+            let post_drop_err = send_ipc_request_uds(&sock_path, &auth)
+                .expect_err("UDS socket must be unreachable after guard drop");
+            assert!(post_drop_err.contains("Failed to stat SecretGuard UDS socket"));
         }
     }
 }

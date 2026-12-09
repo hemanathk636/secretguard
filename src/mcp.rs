@@ -29,7 +29,9 @@ struct JsonRpcResponse {
 /// State for the MCP AI Security Gateway connected to verified broker IPC service
 pub struct McpGatewayState {
     pub broker_server: std::sync::Arc<crate::ipc::IpcServer>,
-    pub broker_port: u16,
+    pub broker_transport: crate::ipc::IpcTransport,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    _uds_socket_guard: Option<std::sync::Arc<crate::ipc::UdsGatewaySocket>>,
     pub current_session_id: Option<String>,
     pub current_session_fingerprint: Option<String>,
     pub sequence: std::sync::atomic::AtomicU64,
@@ -64,13 +66,24 @@ impl McpGatewayState {
     pub fn new_with_server(server: std::sync::Arc<crate::ipc::IpcServer>) -> Self {
         // Start the real authenticated broker IPC transport listener with genuine OS peer verification
         let expected_token = server.expected_token.clone();
-        let port = match std::sync::Arc::clone(&server).start_background() {
-            Ok(p) => p,
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (broker_transport, uds_guard) = match std::sync::Arc::clone(&server)
+            .start_uds_background()
+        {
+            Ok(guard) => {
+                let transport = crate::ipc::IpcTransport::Uds(guard.socket_path().to_path_buf());
+                (transport, Some(std::sync::Arc::new(guard)))
+            }
             Err(e) => {
-                eprintln!("Failed to start SecretGuard IPC transport listener: {}", e);
+                eprintln!(
+                    "Failed to start SecretGuard UDS IPC transport listener: {}",
+                    e
+                );
                 return Self {
                     broker_server: server,
-                    broker_port: 0,
+                    broker_transport: crate::ipc::IpcTransport::Disabled,
+                    _uds_socket_guard: None,
                     current_session_id: None,
                     current_session_fingerprint: None,
                     sequence: std::sync::atomic::AtomicU64::new(0),
@@ -78,8 +91,35 @@ impl McpGatewayState {
             }
         };
 
+        #[cfg(windows)]
+        let broker_transport = match std::sync::Arc::clone(&server).start_background() {
+            Ok(p) => crate::ipc::IpcTransport::Tcp(p),
+            Err(e) => {
+                eprintln!("Failed to start SecretGuard IPC transport listener: {}", e);
+                return Self {
+                    broker_server: server,
+                    broker_transport: crate::ipc::IpcTransport::Disabled,
+                    current_session_id: None,
+                    current_session_fingerprint: None,
+                    sequence: std::sync::atomic::AtomicU64::new(0),
+                };
+            }
+        };
+
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let broker_transport = {
+            eprintln!("SecretGuard MCP IPC transport is unsupported on this OS without OS-verified peer credentials");
+            return Self {
+                broker_server: server,
+                broker_transport: crate::ipc::IpcTransport::Disabled,
+                current_session_id: None,
+                current_session_fingerprint: None,
+                sequence: std::sync::atomic::AtomicU64::new(0),
+            };
+        };
+
         // Authenticate by connecting to the real transport socket as a client.
-        // The OS kernel establishes the client PID from the TCP socket connection (GetExtendedTcpTable / /proc/net/tcp).
+        // The OS kernel establishes the client PID (UDS SO_PEERCRED/LOCAL_PEEREPID on Unix, GetExtendedTcpTable on Windows).
         let my_pid = std::process::id();
         let auth_msg = crate::ipc::IpcMessage::Authenticate {
             token: expected_token,
@@ -87,7 +127,8 @@ impl McpGatewayState {
             pid: my_pid,
         };
 
-        let session_id = match crate::ipc::send_ipc_request(port, &auth_msg) {
+        let session_id = match crate::ipc::send_ipc_request_transport(&broker_transport, &auth_msg)
+        {
             Ok(crate::ipc::IpcMessage::AuthenticateResponse {
                 authenticated,
                 session_id,
@@ -116,9 +157,24 @@ impl McpGatewayState {
 
         Self {
             broker_server: server,
-            broker_port: port,
+            broker_transport,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            _uds_socket_guard: uds_guard,
             current_session_id: session_id,
             current_session_fingerprint,
+            sequence: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Creates an unauthenticated `McpGatewayState` with a disabled IPC transport for testing fail-closed paths.
+    pub fn unauthenticated_for_test(server: std::sync::Arc<crate::ipc::IpcServer>) -> Self {
+        Self {
+            broker_server: server,
+            broker_transport: crate::ipc::IpcTransport::Disabled,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            _uds_socket_guard: None,
+            current_session_id: None,
+            current_session_fingerprint: None,
             sequence: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -708,7 +764,10 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                     action,
                                 };
 
-                                match crate::ipc::send_ipc_request(state.broker_port, &auth_req) {
+                                match crate::ipc::send_ipc_request_transport(
+                                    &state.broker_transport,
+                                    &auth_req,
+                                ) {
                                     Ok(crate::ipc::IpcMessage::ToolAuthorizeResponse {
                                         allowed,
                                         decision,
@@ -794,7 +853,10 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                     sequence: Some(sequence),
                                 };
 
-                                match crate::ipc::send_ipc_request(state.broker_port, &auth_req) {
+                                match crate::ipc::send_ipc_request_transport(
+                                    &state.broker_transport,
+                                    &auth_req,
+                                ) {
                                     Ok(crate::ipc::IpcMessage::AuthorizeResponse {
                                         decision,
                                         allowed,
@@ -879,7 +941,10 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                     sequence: Some(sequence),
                                 };
 
-                                match crate::ipc::send_ipc_request(state.broker_port, &call_req) {
+                                match crate::ipc::send_ipc_request_transport(
+                                    &state.broker_transport,
+                                    &call_req,
+                                ) {
                                     Ok(crate::ipc::IpcMessage::DelegatedCallResponse {
                                         status_code,
                                         body,
@@ -1436,7 +1501,7 @@ fn authorize_mcp_file_read(
             path: path.to_path_buf(),
         },
     };
-    match crate::ipc::send_ipc_request(state.broker_port, &auth_req) {
+    match crate::ipc::send_ipc_request_transport(&state.broker_transport, &auth_req) {
         Ok(crate::ipc::IpcMessage::ToolAuthorizeResponse { allowed, .. }) => Ok(allowed),
         Ok(crate::ipc::IpcMessage::Error { code, message }) => {
             Err(format!("Tool Authorization Error [{}]: {}", code, message))
@@ -1653,21 +1718,73 @@ fn scan_mcp_text_contents(
 mod tests {
     use super::*;
 
+    /// RAII guard isolating `SECRETGUARD_DIR` and `SECRETGUARD_MCP_ALLOW_READ` per test
+    /// and restoring prior values + cleaning up the temporary directory on drop (including panics).
+    struct McpTestEnvGuard {
+        prev_dir: Option<std::ffi::OsString>,
+        prev_allow_read: Option<std::ffi::OsString>,
+        base: std::path::PathBuf,
+    }
+
+    impl McpTestEnvGuard {
+        fn new(label: &str, allow_read: Option<&str>) -> (Self, std::path::PathBuf) {
+            static MCP_TEST_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(1);
+            let seq = MCP_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "sg_mcp_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let ws = base.join("ws");
+            let sg_dir = base.join(".secretguard");
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&ws).expect("create test workspace");
+            std::fs::create_dir_all(&sg_dir).expect("create test sg_dir");
+
+            let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+            let prev_allow_read = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
+            std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+            match allow_read {
+                Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
+                None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
+            }
+
+            (
+                Self {
+                    prev_dir,
+                    prev_allow_read,
+                    base,
+                },
+                ws,
+            )
+        }
+    }
+
+    impl Drop for McpTestEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_dir {
+                Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+                None => std::env::remove_var("SECRETGUARD_DIR"),
+            }
+            match &self.prev_allow_read {
+                Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
+                None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
+            }
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
     #[test]
     fn test_scan_mcp_directory_enforces_dir_count_and_entry_limits() {
-        let base = std::env::temp_dir().join(format!("sg_mcp_dir_limit_{}", std::process::id()));
-        let ws = base.join("ws");
-        let sg_dir = base.join(".secretguard");
-        let _ = std::fs::remove_dir_all(&base);
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, ws) = McpTestEnvGuard::new("dir_limit", Some("1"));
         for i in 0..5 {
             std::fs::create_dir_all(ws.join(format!("d{}", i))).unwrap();
         }
-        std::fs::create_dir_all(&sg_dir).unwrap();
-
-        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
-        let prev_r = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
-        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
-        std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", "1");
 
         let state = McpGatewayState::try_new_with_workspace(Some(ws.clone())).unwrap();
         let sess_id = state
@@ -1711,16 +1828,6 @@ mod tests {
 
         assert_eq!(budget.dirs_visited, 2);
         assert!(budget.truncated);
-
-        match prev_dir {
-            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
-            None => std::env::remove_var("SECRETGUARD_DIR"),
-        }
-        match prev_r {
-            Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
-            None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1742,15 +1849,10 @@ mod tests {
 
     #[test]
     fn test_get_security_posture_requires_authenticated_session() {
-        let base = std::env::temp_dir().join(format!("sg_mcp_posture_auth_{}", std::process::id()));
-        let ws = base.join("ws");
-        let sg_dir = base.join(".secretguard");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&sg_dir).unwrap();
-
-        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
-        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, ws) = McpTestEnvGuard::new("posture_auth", None);
 
         let mut state = McpGatewayState::try_new_with_workspace(Some(ws)).unwrap();
         state.current_session_id = None;
@@ -1766,12 +1868,6 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true);
         let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(msg.contains("unauthenticated"));
-
-        match prev_dir {
-            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
-            None => std::env::remove_var("SECRETGUARD_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1797,15 +1893,10 @@ mod tests {
 
     #[test]
     fn test_get_security_posture_rejects_revoked_session() {
-        let base = std::env::temp_dir().join(format!("sg_mcp_posture_rev_{}", std::process::id()));
-        let ws = base.join("ws");
-        let sg_dir = base.join(".secretguard");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&sg_dir).unwrap();
-
-        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
-        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, ws) = McpTestEnvGuard::new("posture_rev", None);
 
         let state = McpGatewayState::try_new_with_workspace(Some(ws)).unwrap();
         let sess_id = state.current_session_id.as_deref().unwrap().to_string();
@@ -1827,29 +1918,16 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true);
         let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(msg.to_lowercase().contains("revoked"));
-
-        match prev_dir {
-            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
-            None => std::env::remove_var("SECRETGUARD_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_scan_path_truncation_exposes_top_level_flag_and_accurate_leaks_found() {
-        let base = std::env::temp_dir().join(format!("sg_mcp_trunc_flag_{}", std::process::id()));
-        let ws = base.join("ws");
-        let sg_dir = base.join(".secretguard");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&sg_dir).unwrap();
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, ws) = McpTestEnvGuard::new("trunc_flag", Some("1"));
         // Create an 11 MB clean file (> 10 MB scan_path limit) to trigger truncation
         std::fs::write(ws.join("huge.bin"), vec![b'a'; 11 * 1024 * 1024]).unwrap();
-
-        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
-        let prev_r = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
-        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
-        std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", "1");
 
         let state = McpGatewayState::try_new_with_workspace(Some(ws)).unwrap();
         let fp = state.current_session_fingerprint.as_deref().unwrap();
@@ -1875,31 +1953,15 @@ mod tests {
         assert_eq!(body["leaks_found"], 0);
         assert_eq!(body["truncated"], true);
         assert!(!body["warnings"].as_array().unwrap().is_empty());
-
-        match prev_dir {
-            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
-            None => std::env::remove_var("SECRETGUARD_DIR"),
-        }
-        match prev_r {
-            Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
-            None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_scan_mcp_directory_stops_before_authorizing_beyond_max_depth() {
-        let base = std::env::temp_dir().join(format!("sg_mcp_depth_auth_{}", std::process::id()));
-        let ws = base.join("ws");
-        let sg_dir = base.join(".secretguard");
-        let _ = std::fs::remove_dir_all(&base);
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, ws) = McpTestEnvGuard::new("depth_auth", Some("1"));
         std::fs::create_dir_all(ws.join("sub").join("deep")).unwrap();
-        std::fs::create_dir_all(&sg_dir).unwrap();
-
-        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
-        let prev_r = std::env::var_os("SECRETGUARD_MCP_ALLOW_READ");
-        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
-        std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", "1");
 
         let state = McpGatewayState::try_new_with_workspace(Some(ws.clone())).unwrap();
         let sess_id = state.current_session_id.clone().unwrap();
@@ -1944,15 +2006,5 @@ mod tests {
             0,
             "subdir beyond max_depth must not be authorized"
         );
-
-        match prev_dir {
-            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
-            None => std::env::remove_var("SECRETGUARD_DIR"),
-        }
-        match prev_r {
-            Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_READ", v),
-            None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_READ"),
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

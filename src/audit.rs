@@ -716,7 +716,8 @@ impl AuditLedger {
         let sanitized_cred = engine
             .scan_and_sanitize(&req.credential_name)
             .sanitized_text;
-        let sanitized_target = sanitize_audit_target(&req.target_resource);
+        let diag_target = req.safe_diagnostic_resource();
+        let sanitized_target = sanitize_audit_target(&diag_target);
         let sanitized_decision = engine.scan_and_sanitize(&decision_str).sanitized_text;
 
         let hash = AuditRecord::compute_hash(
