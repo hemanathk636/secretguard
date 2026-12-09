@@ -66,7 +66,7 @@ impl IdentityContext {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let binary_hash = current_exe.as_ref().and_then(|p| compute_file_sha256(p));
+        let binary_hash = IdentityContext::get_current_binary_hash();
         let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let git_repo = detect_current_git_repo(&working_dir);
 
@@ -93,11 +93,10 @@ impl IdentityContext {
         }
     }
 
-    /// Returns the SHA-256 binary hash of the currently running executable
+    /// Returns the SHA-256 binary hash of the currently running executable (cached once per process).
+    /// Remote process binaries are never cached and are always hashed fresh for TOCTOU safety.
     pub fn get_current_binary_hash() -> Option<String> {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| compute_file_sha256(&p))
+        cached_self_binary_hash().map(|s| s.to_string())
     }
 
     /// Derives IdentityContext directly from the operating system kernel for a given process ID (PID)
@@ -719,6 +718,18 @@ fn query_verified_process_exe_name(pid: u32) -> Option<String> {
     }
 }
 
+static SELF_EXECUTABLE_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn cached_self_binary_hash() -> Option<&'static str> {
+    SELF_EXECUTABLE_HASH
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| compute_file_sha256(&p))
+        })
+        .as_deref()
+}
+
 /// Collects verified OS parent process names up to a bounded depth.
 /// Fails closed (returns empty or partial verified ancestors) if parent lookup is unavailable.
 /// Never reads SecretGuard's own environment (e.g. `SECRETGUARD_CALLER_LINEAGE`).
@@ -885,18 +896,9 @@ pub fn classify_requester_with_hash(
     // A matching cryptographic binary hash establishes executable integrity, but NEVER automatically
     // grants HumanInteractive / Tier3Privileged without an actual verified interactive terminal TTY.
     if is_secretguard_stem(&stem) {
-        let is_verified_secretguard = if let Some(claimed_hash) = binary_hash {
-            if let Ok(curr_exe) = std::env::current_exe() {
-                if let Some(curr_hash) = compute_file_sha256(&curr_exe) {
-                    claimed_hash == curr_hash
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
+        let is_verified_secretguard = match (binary_hash, cached_self_binary_hash()) {
+            (Some(claimed_hash), Some(curr_hash)) => claimed_hash == curr_hash,
+            _ => false,
         };
 
         if !is_verified_secretguard {

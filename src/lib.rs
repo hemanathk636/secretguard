@@ -77,9 +77,12 @@ pub struct ScanResult {
     pub findings: Vec<FindingMatch>,
 }
 
+static BUILTIN_PATTERNS: std::sync::OnceLock<Vec<SecretPattern>> = std::sync::OnceLock::new();
+
 #[derive(Clone)]
 pub struct SecretGuardEngine {
-    patterns: Vec<SecretPattern>,
+    builtin_patterns: &'static [SecretPattern],
+    custom_patterns: Vec<SecretPattern>,
     whitelist: Vec<String>,
 }
 
@@ -328,15 +331,18 @@ pub fn strip_ansi_escapes(s: &str) -> String {
 impl SecretGuardEngine {
     pub fn new() -> Self {
         let cfg = config::SecretGuardConfig::load();
-        let mut patterns = get_high_confidence_patterns();
+        let builtin_patterns = BUILTIN_PATTERNS
+            .get_or_init(get_high_confidence_patterns)
+            .as_slice();
+        let mut custom_patterns = Vec::with_capacity(cfg.custom_patterns.len());
 
         for cp in &cfg.custom_patterns {
             if let Ok(re) = regex::Regex::new(&cp.regex) {
-                patterns.push(SecretPattern {
+                custom_patterns.push(SecretPattern {
                     rule_id: "SG900",
-                    name: Box::leak(cp.name.clone().into_boxed_str()),
-                    description: Box::leak(
-                        cp.description.clone().unwrap_or_default().into_boxed_str(),
+                    name: std::borrow::Cow::Owned(cp.name.clone()),
+                    description: std::borrow::Cow::Owned(
+                        cp.description.clone().unwrap_or_default(),
                     ),
                     severity: Severity::High,
                     regex: re,
@@ -345,7 +351,8 @@ impl SecretGuardEngine {
         }
 
         Self {
-            patterns,
+            builtin_patterns,
+            custom_patterns,
             whitelist: cfg.whitelist,
         }
     }
@@ -356,7 +363,13 @@ impl SecretGuardEngine {
     }
 
     pub fn patterns_len(&self) -> usize {
-        self.patterns.len()
+        self.builtin_patterns.len() + self.custom_patterns.len()
+    }
+
+    fn all_patterns(&self) -> impl Iterator<Item = &SecretPattern> {
+        self.builtin_patterns
+            .iter()
+            .chain(self.custom_patterns.iter())
     }
 
     fn is_token_whitelisted(&self, candidate: &str) -> bool {
@@ -368,24 +381,24 @@ impl SecretGuardEngine {
 
     /// Fast scan, sanitize (with redaction masks), and generate format-preserving synthetic mocks.
     pub fn scan_and_sanitize(&self, input: &str) -> ScanResult {
-        let mut sanitized = input.to_string();
-        let mut synthetic = input.to_string();
+        let mut sanitized: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(input);
+        let mut synthetic: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(input);
         let mut matched_rules = Vec::new();
         let mut redacted_pairs = Vec::new();
         let mut findings = Vec::new();
 
         // Tier 1: High-confidence structured patterns (with ANSI/OSC + invisible-Unicode normalization + mapped redaction)
-        let mut norm_cache = if contains_evasion_seq(&sanitized) {
-            Some(strip_evasion_seqs_with_map(&sanitized))
+        let mut norm_cache = if contains_evasion_seq(sanitized.as_ref()) {
+            Some(strip_evasion_seqs_with_map(sanitized.as_ref()))
         } else {
             None
         };
 
-        for p in &self.patterns {
+        for p in self.all_patterns() {
             let matches_to_redact: Vec<(usize, usize, String, String)> = match &norm_cache {
                 None => p
                     .regex
-                    .find_iter(&sanitized)
+                    .find_iter(sanitized.as_ref())
                     .filter(|m| !self.is_token_whitelisted(m.as_str()))
                     .map(|m| {
                         let s = m.as_str().to_string();
@@ -449,14 +462,17 @@ impl SecretGuardEngine {
                         continue;
                     }
                     prev_start = orig_start;
-                    sanitized.replace_range(orig_start..orig_end, "[REDACTED]");
-                    let mock_val = generate_synthetic_token(p.name, &norm_matched);
-                    synthetic = synthetic.replace(&orig_matched, &mock_val);
+                    sanitized
+                        .to_mut()
+                        .replace_range(orig_start..orig_end, "[REDACTED]");
+                    let mock_val = generate_synthetic_token(p.name.as_ref(), &norm_matched);
+                    let updated_synth = synthetic.replace(&orig_matched, &mock_val);
+                    synthetic = std::borrow::Cow::Owned(updated_synth);
                 }
 
                 if norm_cache.is_some() {
-                    norm_cache = if contains_evasion_seq(&sanitized) {
-                        Some(strip_evasion_seqs_with_map(&sanitized))
+                    norm_cache = if contains_evasion_seq(sanitized.as_ref()) {
+                        Some(strip_evasion_seqs_with_map(sanitized.as_ref()))
                     } else {
                         None
                     };
@@ -466,8 +482,8 @@ impl SecretGuardEngine {
 
         // Tier 2: Contextual entropy (catches passwords, random JWTs, unknown tokens)
         let mut entropy_hits: Vec<(usize, usize, String, Confidence, String)> =
-            if contains_evasion_seq(&sanitized) {
-                let (norm, jumps) = strip_evasion_seqs_with_map(&sanitized);
+            if contains_evasion_seq(sanitized.as_ref()) {
+                let (norm, jumps) = strip_evasion_seqs_with_map(sanitized.as_ref());
                 scan_contextual_entropy_detailed(&norm)
                     .into_iter()
                     .filter_map(|hit| {
@@ -490,7 +506,7 @@ impl SecretGuardEngine {
                     })
                     .collect()
             } else {
-                scan_contextual_entropy_detailed(&sanitized)
+                scan_contextual_entropy_detailed(sanitized.as_ref())
                     .into_iter()
                     .filter(|hit| !self.is_token_whitelisted(&hit.value))
                     .map(|hit| (hit.start, hit.end, hit.value, hit.confidence, hit.reason))
@@ -517,8 +533,11 @@ impl SecretGuardEngine {
                 let mock_val = generate_synthetic_token("Entropy", &orig_val);
                 let masked = "[REDACTED]".to_string();
                 redacted_pairs.push((orig_val.clone(), masked.clone()));
-                sanitized.replace_range(orig_start..orig_end, &masked);
-                synthetic = synthetic.replace(&orig_val, &mock_val);
+                sanitized
+                    .to_mut()
+                    .replace_range(orig_start..orig_end, &masked);
+                let updated_synth = synthetic.replace(&orig_val, &mock_val);
+                synthetic = std::borrow::Cow::Owned(updated_synth);
                 let sev = match confidence {
                     Confidence::High => Severity::High,
                     Confidence::Medium => Severity::Medium,
@@ -537,8 +556,8 @@ impl SecretGuardEngine {
         }
 
         // Tier 3: In-Memory Encoded Secret Inspection (Base64 & URL percent-encoding)
-        let tier3_norm_map = if contains_ansi_or_c1(&sanitized) {
-            Some(strip_evasion_seqs_with_map(&sanitized))
+        let tier3_norm_map = if contains_ansi_or_c1(sanitized.as_ref()) {
+            Some(strip_evasion_seqs_with_map(sanitized.as_ref()))
         } else {
             None
         };
@@ -560,7 +579,7 @@ impl SecretGuardEngine {
             }
             let mut detected_rule = None;
             let mut detected_conf = Confidence::Medium;
-            for p in &self.patterns {
+            for p in self.all_patterns() {
                 if p.regex
                     .find_iter(&decoded_norm)
                     .any(|m| !self.is_token_whitelisted(m.as_str()))
@@ -589,10 +608,10 @@ impl SecretGuardEngine {
                             || scan_contextual_entropy(pass)
                                 .into_iter()
                                 .any(|(val, _, _)| !self.is_token_whitelisted(&val)))
-                        && (lower.contains("pass")
-                            || lower.contains("secret")
-                            || input.to_lowercase().contains("basic")
-                            || input.to_lowercase().contains("auth"))
+                        && (lower.contains("pass") || lower.contains("secret") || {
+                            let input_lower = input.to_ascii_lowercase();
+                            input_lower.contains("basic") || input_lower.contains("auth")
+                        })
                 } else {
                     false
                 };
@@ -629,8 +648,11 @@ impl SecretGuardEngine {
                     }
                 };
                 redacted_pairs.push((orig_encoded.clone(), mask.clone()));
-                sanitized = sanitized.replace(&orig_encoded, &mask);
-                synthetic = synthetic.replace(&orig_encoded, "[SYNTHETIC_MOCK_ENCODED_TOKEN]");
+                let updated_san = sanitized.replace(&orig_encoded, &mask);
+                sanitized = std::borrow::Cow::Owned(updated_san);
+                let updated_syn =
+                    synthetic.replace(&orig_encoded, "[SYNTHETIC_MOCK_ENCODED_TOKEN]");
+                synthetic = std::borrow::Cow::Owned(updated_syn);
                 findings.push(FindingMatch {
                     rule_id: "SG200".to_string(),
                     rule_name: rule,
@@ -648,8 +670,8 @@ impl SecretGuardEngine {
 
         ScanResult {
             has_secret,
-            sanitized_text: sanitized,
-            synthetic_text: synthetic,
+            sanitized_text: sanitized.into_owned(),
+            synthetic_text: synthetic.into_owned(),
             matched_rules,
             redacted_pairs,
             findings,

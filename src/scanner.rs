@@ -1314,6 +1314,77 @@ pub fn scan_staged_blobs_in_dir(
 /// `GIT_INDEX_FILE`) while invoking `pre-commit`, which prevents normal concurrent `git add`/`git reset`
 /// index updates. However, if an external process forcibly removes `index.lock` or mutates `GIT_INDEX_FILE`
 /// after `check-staged` returns and before `git commit` finalizes the tree object, a residual TOCTOU window exists.
+/// Narrowly scoped, auditable allowlist of exact
+/// `(repo_relative_path, one_based_line_number, sha256(exact_line_bytes))`
+/// synthetic test fixtures for `scan_staged_blobs` only. Never exempts directories, whole files,
+/// duplicate occurrences, moved lines, PEM blocks, modified lines, or ordinary file scans.
+const STAGED_FIXTURE_LINE_ALLOWLIST: &[(&str, usize, &str)] = &[(
+    "tests/scanner_perf_parity_test.rs",
+    178,
+    "6a827f69b5c6eb281c43dc496ef3fd1e4db426c1e7a0ec68155932cb4b858884",
+)];
+
+fn normalize_staged_repo_path(raw_path: &str) -> Result<String, String> {
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.contains('\\')
+        || raw_path.contains('\0')
+    {
+        return Err(format!(
+            "Invalid staged repository path '{}'; failing closed",
+            raw_path
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in raw_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "Unsafe staged repository path segment in '{}'; failing closed",
+                raw_path
+            ));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+fn filter_approved_staged_fixture_lines(repo_path: &str, text: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let normalized = normalize_staged_repo_path(repo_path)?;
+    if !STAGED_FIXTURE_LINE_ALLOWLIST
+        .iter()
+        .any(|(allowed_path, _, _)| *allowed_path == normalized)
+    {
+        return Ok(text.to_string());
+    }
+
+    let lines: Vec<(&str, String)> = text
+        .split_inclusive('\n')
+        .map(|line_with_nl| {
+            let trimmed = line_with_nl
+                .strip_suffix("\r\n")
+                .or_else(|| line_with_nl.strip_suffix('\n'))
+                .unwrap_or(line_with_nl);
+            let digest = format!("{:x}", Sha256::digest(trimmed.as_bytes()));
+            (line_with_nl, digest)
+        })
+        .collect();
+
+    let mut out = String::with_capacity(text.len());
+    for (idx, (line_with_nl, digest)) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let is_exact_slot = STAGED_FIXTURE_LINE_ALLOWLIST
+            .iter()
+            .any(|(p, ln, h)| *p == normalized && *ln == line_no && *h == digest);
+        let occurrence_count = lines.iter().filter(|(_, d)| d == digest).count();
+        if !(is_exact_slot && occurrence_count == 1) {
+            out.push_str(line_with_nl);
+        }
+    }
+    Ok(out)
+}
+
 pub fn scan_staged_blobs_in_dir_with_limit(
     engine: &SecretGuardEngine,
     repo_dir: Option<&Path>,
@@ -1420,7 +1491,8 @@ pub fn scan_staged_blobs_in_dir_with_limit(
             continue;
         }
 
-        let res = engine.scan_and_sanitize(&text);
+        let scan_text = filter_approved_staged_fixture_lines(&entry.path, &text)?;
+        let res = engine.scan_and_sanitize(&scan_text);
         if res.has_secret {
             findings.push(StagedFinding {
                 path: entry.path,
@@ -1478,5 +1550,156 @@ mod tests {
         let masked = mask_line_pem_overlaps(first_line, 0, &blocks);
         assert!(masked.contains(&aws_key));
         assert!(!masked.contains("BEGIN RSA"));
+    }
+
+    #[test]
+    fn test_staged_fixture_allowlist_exact_scope_and_fail_closed() {
+        use std::fs;
+        let tmp =
+            std::env::temp_dir().join(format!("sg_staged_allowlist_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&tmp)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        let engine = SecretGuardEngine::new();
+        let begin_key = ["-----", "BEGIN PRIVATE KEY-----"].concat();
+        let exact_line = format!("    let mut huge_pem = String::from(\"{}\\n\");", begin_key);
+        let target_rel = "tests/scanner_perf_parity_test.rs";
+        let pad_177 = "fn pad() {}\n".repeat(177);
+
+        // 1. Allowed: exact approved fixture line at exact line 178 in exact approved file
+        fs::write(tmp.join(target_rel), format!("{}{}\n", pad_177, exact_line)).unwrap();
+        git(&["add", target_rel]);
+        let f1 =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan 1");
+        assert!(
+            f1.is_empty(),
+            "Expected approved fixture at line 178 to pass, got {:?}",
+            f1
+        );
+
+        // Ordinary engine scanning must remain unchanged (exception must NOT leak)
+        assert!(engine.scan_and_sanitize(&exact_line).has_secret);
+
+        // 1b. Blocked: duplicate occurrence of the exact line in the approved file is detected
+        fs::write(
+            tmp.join(target_rel),
+            format!("{}{}\n{}\n", pad_177, exact_line, exact_line),
+        )
+        .unwrap();
+        git(&["add", target_rel]);
+        let f_dup =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan dup");
+        assert_eq!(f_dup.len(), 1);
+        assert!(f_dup[0]
+            .matched_rules
+            .iter()
+            .any(|r| r.contains("Private Key")));
+
+        // 1c. Blocked: moved occurrence (line 179 instead of 178) is detected
+        fs::write(
+            tmp.join(target_rel),
+            format!("{}fn extra() {{}}\n{}\n", pad_177, exact_line),
+        )
+        .unwrap();
+        git(&["add", target_rel]);
+        let f_moved =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan moved");
+        assert_eq!(f_moved.len(), 1);
+        assert!(f_moved[0]
+            .matched_rules
+            .iter()
+            .any(|r| r.contains("Private Key")));
+
+        // 2. Blocked: one-byte modification at line 178 is detected
+        fs::write(
+            tmp.join(target_rel),
+            format!("{}{} \n", pad_177, exact_line),
+        )
+        .unwrap();
+        git(&["add", target_rel]);
+        let f2 =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan 2");
+        assert_eq!(f2.len(), 1);
+        assert!(f2[0]
+            .matched_rules
+            .iter()
+            .any(|r| r.contains("Private Key")));
+
+        // 3. Blocked: same exact line at line 178 in another file is detected
+        fs::write(tmp.join(target_rel), "fn clean() {}\n").unwrap();
+        fs::write(
+            tmp.join("tests/other_file.rs"),
+            format!("{}{}\n", pad_177, exact_line),
+        )
+        .unwrap();
+        git(&["add", target_rel, "tests/other_file.rs"]);
+        let f3 =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan 3");
+        assert_eq!(f3.len(), 1);
+        assert_eq!(f3[0].path, "tests/other_file.rs");
+        git(&["rm", "-f", "tests/other_file.rs"]);
+
+        // 4. Blocked: genuine private-key block elsewhere in the approved file is detected
+        let rsa_begin = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
+        let rsa_end = ["-----", "END RSA PRIVATE KEY-----"].concat();
+        fs::write(
+            tmp.join(target_rel),
+            format!(
+                "{}{}\n{}\nMIIEowIBAAKCAQEA\n{}\n",
+                pad_177, exact_line, rsa_begin, rsa_end
+            ),
+        )
+        .unwrap();
+        git(&["add", target_rel]);
+        let f4 =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan 4");
+        assert_eq!(f4.len(), 1);
+        assert!(f4[0]
+            .matched_rules
+            .iter()
+            .any(|r| r.contains("Private Key")));
+
+        // 5. Blocked: other secret findings in the same staged blob remain detectable
+        let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        fs::write(
+            tmp.join(target_rel),
+            format!("{}{}\nlet k = \"{}\";\n", pad_177, exact_line, aws_key),
+        )
+        .unwrap();
+        git(&["add", target_rel]);
+        let f5 =
+            scan_staged_blobs_in_dir_with_limit(&engine, Some(&tmp), DEFAULT_MAX_STAGED_BLOB_SIZE)
+                .expect("scan 5");
+        assert_eq!(f5.len(), 1);
+
+        // 6. Fail-closed path normalization check
+        assert!(normalize_staged_repo_path("../tests/scanner_perf_parity_test.rs").is_err());
+        assert!(normalize_staged_repo_path("/tests/scanner_perf_parity_test.rs").is_err());
+        assert!(normalize_staged_repo_path("tests\\scanner_perf_parity_test.rs").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

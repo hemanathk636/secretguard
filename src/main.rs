@@ -1183,19 +1183,7 @@ fn main() {
             if args.len() >= 3 && args[2] == "--staged" {
                 run_check_staged(&engine);
             }
-            let input = if args.len() >= 3 {
-                if args[2] == "-" || args[2] == "--stdin" {
-                    let mut buffer = String::new();
-                    io::stdin().read_to_string(&mut buffer).unwrap_or(0);
-                    buffer
-                } else {
-                    args[2..].join(" ")
-                }
-            } else {
-                let mut buffer = String::new();
-                io::stdin().read_to_string(&mut buffer).unwrap_or(0);
-                buffer
-            };
+            let input = read_cli_input_or_exit(&args[2..]);
 
             let result = engine.scan_and_sanitize(&input);
             if result.has_secret {
@@ -1206,19 +1194,7 @@ fn main() {
             }
         }
         "sanitize" => {
-            let input = if args.len() >= 3 {
-                if args[2] == "-" || args[2] == "--stdin" {
-                    let mut buffer = String::new();
-                    io::stdin().read_to_string(&mut buffer).unwrap_or(0);
-                    buffer
-                } else {
-                    args[2..].join(" ")
-                }
-            } else {
-                let mut buffer = String::new();
-                io::stdin().read_to_string(&mut buffer).unwrap_or(0);
-                buffer
-            };
+            let input = read_cli_input_or_exit(&args[2..]);
 
             let result = engine.scan_and_sanitize(&input);
             print!("{}", result.sanitized_text);
@@ -1230,19 +1206,7 @@ fn main() {
             }
         }
         "mock" => {
-            let input = if args.len() >= 3 {
-                if args[2] == "-" || args[2] == "--stdin" {
-                    let mut buffer = String::new();
-                    io::stdin().read_to_string(&mut buffer).unwrap_or(0);
-                    buffer
-                } else {
-                    args[2..].join(" ")
-                }
-            } else {
-                let mut buffer = String::new();
-                io::stdin().read_to_string(&mut buffer).unwrap_or(0);
-                buffer
-            };
+            let input = read_cli_input_or_exit(&args[2..]);
 
             let result = engine.scan_and_sanitize(&input);
             print!("{}", result.synthetic_text);
@@ -1480,5 +1444,119 @@ fn main() {
             print_usage();
             process::exit(2);
         }
+    }
+}
+
+const MAX_CLI_STDIN_BYTES: usize = 16 * 1024 * 1024; // 16 MiB fail-closed cap
+
+fn read_bounded_reader<R: io::Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read input: {}", e))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Security Fail-Closed: stdin input exceeds maximum allowed size of {} bytes",
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| "Input must be valid UTF-8".to_string())
+}
+
+fn read_cli_input_or_exit(rest_args: &[String]) -> String {
+    if !rest_args.is_empty() && rest_args[0] != "-" && rest_args[0] != "--stdin" {
+        return rest_args.join(" ");
+    }
+    let stdin = io::stdin();
+    match read_bounded_reader(stdin.lock(), MAX_CLI_STDIN_BYTES) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[secretguard] {}", e);
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_resource_tests {
+    use super::*;
+
+    struct InterruptedThenOkReader {
+        chunks: Vec<Result<Vec<u8>, io::ErrorKind>>,
+        idx: usize,
+        offset: usize,
+    }
+
+    impl io::Read for InterruptedThenOkReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.idx < self.chunks.len() {
+                match &self.chunks[self.idx] {
+                    Err(kind) => {
+                        let k = *kind;
+                        self.idx += 1;
+                        return Err(io::Error::new(k, "simulated read error"));
+                    }
+                    Ok(data) => {
+                        if self.offset >= data.len() {
+                            self.idx += 1;
+                            self.offset = 0;
+                            continue;
+                        }
+                        let n = (data.len() - self.offset).min(buf.len());
+                        buf[..n].copy_from_slice(&data[self.offset..self.offset + n]);
+                        self.offset += n;
+                        return Ok(n);
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn test_read_bounded_reader_rejects_oversized_input_fail_closed() {
+        let ok_data = vec![b'a'; 128];
+        assert_eq!(
+            read_bounded_reader(io::Cursor::new(ok_data), 128)
+                .unwrap()
+                .len(),
+            128
+        );
+
+        let oversized = vec![b'a'; 129];
+        let err = read_bounded_reader(io::Cursor::new(oversized), 128).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn test_read_bounded_reader_rejects_invalid_utf8_and_midstream_io_error() {
+        let bad_utf8 = vec![0xff, 0xfe, 0xfd];
+        let err = read_bounded_reader(io::Cursor::new(bad_utf8), 128).unwrap_err();
+        assert!(err.contains("UTF-8"));
+
+        let retry_reader = InterruptedThenOkReader {
+            chunks: vec![
+                Ok(b"hello ".to_vec()),
+                Err(io::ErrorKind::Interrupted),
+                Ok(b"world".to_vec()),
+            ],
+            idx: 0,
+            offset: 0,
+        };
+        assert_eq!(
+            read_bounded_reader(retry_reader, 128).unwrap(),
+            "hello world"
+        );
+
+        let failing_reader = InterruptedThenOkReader {
+            chunks: vec![
+                Ok(b"partial-secret-".to_vec()),
+                Err(io::ErrorKind::BrokenPipe),
+            ],
+            idx: 0,
+            offset: 0,
+        };
+        assert!(read_bounded_reader(failing_reader, 128).is_err());
     }
 }

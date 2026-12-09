@@ -588,6 +588,38 @@ impl AgentSessionManager {
         store.sessions.values().map(AgentSession::summary).collect()
     }
 
+    /// Returns the set of fingerprints for currently active (non-expired, non-idle-timed-out) sessions.
+    /// Fails closed with `AgentSessionError::LockPoisoned` if the session-store mutex is poisoned.
+    pub fn active_session_fingerprints(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, AgentSessionError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| AgentSessionError::LockPoisoned)?;
+        let now = Instant::now();
+        Ok(store
+            .sessions
+            .values()
+            .filter(|s| {
+                matches!(s.state, AgentSessionState::Active)
+                    && now < s.expires_at
+                    && now.saturating_duration_since(s.last_active_at) <= s.idle_timeout
+            })
+            .map(|s| s.session_fingerprint.clone())
+            .collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_store_for_test(mgr: &std::sync::Arc<Self>) {
+        let mgr_c = std::sync::Arc::clone(mgr);
+        let _ = std::thread::spawn(move || {
+            let _guard = mgr_c.store.lock().unwrap();
+            panic!("intentional test store lock poison");
+        })
+        .join();
+    }
+
     fn cleanup_expired_locked(
         store: &mut AgentSessionStore,
         now: Instant,
@@ -932,5 +964,9 @@ mod tests {
         );
         assert_eq!(mgr.active_session_count(), 0);
         assert!(mgr.active_session_summaries().is_empty());
+        assert_eq!(
+            mgr.active_session_fingerprints().unwrap_err(),
+            AgentSessionError::LockPoisoned
+        );
     }
 }

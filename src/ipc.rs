@@ -23,7 +23,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
@@ -1142,11 +1142,27 @@ fn find_linux_tcp_peer_pid(server_port: u16, client_port: u16) -> Option<u32> {
     let inode = target_inode?;
     let inode_str = format!("socket:[{}]", inode);
 
-    // Search /proc/*/fd/* for matching socket inode
+    // Fast path: check current process's own /proc/<self>/fd/* before scanning all PIDs
+    let self_pid = std::process::id();
+    let self_fd_dir = format!("/proc/{}/fd", self_pid);
+    if let Ok(fds) = std::fs::read_dir(self_fd_dir) {
+        for fd_entry in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd_entry.path()) {
+                if target.to_string_lossy() == inode_str {
+                    return Some(self_pid);
+                }
+            }
+        }
+    }
+
+    // Fallback: search /proc/*/fd/* for matching socket inode
     let proc_dir = std::fs::read_dir("/proc").ok()?;
     for entry in proc_dir.flatten() {
         if let Ok(file_name) = entry.file_name().into_string() {
             if let Ok(pid) = file_name.parse::<u32>() {
+                if pid == self_pid {
+                    continue;
+                }
                 let fd_dir = entry.path().join("fd");
                 if let Ok(fds) = std::fs::read_dir(fd_dir) {
                     for fd_entry in fds.flatten() {
@@ -1220,19 +1236,22 @@ fn get_unix_domain_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u
 }
 
 /// Client helper: sends an authenticated IPC message across loopback socket
+/// with bounded connect/write/read timeouts and bounded response framing.
 pub fn send_ipc_request(port: u16, msg: &IpcMessage) -> Result<IpcMessage, String> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port))
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("Failed to connect to SecretGuard IPC service: {}", e))?;
+    let _ = stream.set_write_timeout(Some(timeout));
 
     let json_req = serde_json::to_string(msg).map_err(|e| e.to_string())?;
     writeln!(stream, "{}", json_req).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("Failed to read IPC response: {}", e))?;
+    let deadline = Instant::now() + timeout;
+    let line = read_bounded_ipc_line_with_deadline(&mut stream, MAX_IPC_REQUEST_BYTES, deadline)
+        .map_err(|e| format!("Failed to read IPC response: {}", e))?
+        .ok_or_else(|| "Empty IPC response".to_string())?;
 
     serde_json::from_str::<IpcMessage>(line.trim())
         .map_err(|e| format!("Invalid IPC response: {}", e))

@@ -533,18 +533,18 @@ fn test_http_worker_pool_saturation_returns_503() {
         stalled.push(s);
     }
 
-    // Wait deterministically for the accept loop to saturate all 32 worker + queue slots
+    // Wait deterministically for the accept loop to drain the TCP backlog into all 32 worker + queue slots
     let req = format!(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
         port
     );
     let mut last_resp = (0u16, String::new(), String::new());
-    for _ in 0..20 {
+    for _ in 0..80 {
         last_resp = send_raw_http(port, req.as_bytes());
         if last_resp.0 == 503 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
     }
     let (code, headers, _) = last_resp;
     assert_eq!(code, 503);

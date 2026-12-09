@@ -86,11 +86,8 @@ else
   fi
 
   HTTP_CODE="$(curl -sS -L -w '%{http_code}' -o "$DOWNLOAD_FILE" "${RELEASE_URL}/${TARBALL}" 2>"$CURL_ERR" || echo "000")"
-  if [ "$HTTP_CODE" = "404" ]; then
-    echo "Release archive not found (HTTP 404) for ${VERSION}; falling back to source build."
-    build_from_source
-  elif [ "$HTTP_CODE" != "200" ]; then
-    echo "::error::Failed to download release archive ${TARBALL} (HTTP ${HTTP_CODE}); failing closed."
+  if [ "$HTTP_CODE" != "200" ]; then
+    echo "::error::Failed to download release archive ${TARBALL} (HTTP ${HTTP_CODE}); failing closed (silent fallback prohibited)." >&2
     exit 1
   else
     CS_CODE="$(curl -sS -L -w '%{http_code}' -o "$CHECKSUM_FILE" "${RELEASE_URL}/${TARBALL}.sha256" 2>"$CURL_ERR" || echo "000")"
@@ -107,7 +104,8 @@ else
     fi
 
     # Strict format: 64 hex chars + whitespace + optional '*' + exact TARBALL filename
-    if ! printf '%s\n' "$CLEAN_CHECKSUM" | grep -Eq "^[0-9a-fA-F]{64}[[:space:]]+\*?${TARBALL}$"; then
+    TARBALL_RE="${TARBALL//./\\.}"
+    if ! printf '%s\n' "$CLEAN_CHECKSUM" | grep -Eq "^[0-9a-fA-F]{64}[[:space:]]+\*?${TARBALL_RE}$"; then
       echo "::error::Invalid SHA-256 checksum line format or filename mismatch; failing closed."
       exit 1
     fi

@@ -192,12 +192,12 @@ case_missing_checksum() {
 run_case "missing_checksum" 1 case_missing_checksum
 [ ! -f "${TEST_ROOT}/case_missing_checksum/cargo_called" ] || exit 1
 
-# 5. HTTP 404 on archive -> source-build fallback succeeds
+# 5. HTTP 404 on archive -> fail closed, NO source-build fallback
 case_http_404() {
   write_mock_curl 404 "" 404 ""
 }
-run_case "http_404_fallback" 0 case_http_404
-[ -f "${TEST_ROOT}/case_http_404_fallback/cargo_called" ] || { echo "404 should fall back to source build"; exit 1; }
+run_case "http_404_fail_closed" 1 case_http_404
+[ ! -f "${TEST_ROOT}/case_http_404_fail_closed/cargo_called" ] || { echo "404 must NEVER fall back to source build"; exit 1; }
 
 # 6. HTTP 403 / 500 -> fail closed, NO fallback
 case_http_403() {

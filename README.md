@@ -80,31 +80,46 @@ Download the archive and `.sha256` checksum for your platform from [**GitHub Rel
 - **Linux (`x86_64`):** `secretguard-x86_64-unknown-linux-gnu.tar.gz`
 - **Windows (`x86_64`):** `secretguard-x86_64-pc-windows-msvc.zip`
 
-### One-Line Installer (macOS / Linux)
-Requires `gh` (GitHub CLI) for mandatory Sigstore/SLSA build provenance verification (or an explicitly pinned `SECRETGUARD_MINISIGN_PUBKEY`):
+### One-Line Installers (macOS / Linux & Windows PowerShell)
+Both `install.sh` and `install.ps1` enforce **mandatory dual-layer verification** before extraction — **both** `gh` (GitHub CLI) **and** `minisign` (with `SECRETGUARD_MINISIGN_PUBKEY` pinned) are required. Missing tools, missing public-key configuration, API failures, or verification errors **fail closed** with no single-layer downgrade, no stale version fallback, and no automatic `cargo install` fallback.
+
+> **Current Trust State:** Production Minisign public-key configuration in `scripts/release_trust.json` is currently `UNCONFIGURED_AWAITING_OFFLINE_KEY`; automated online installer runs fail closed until the maintainer supplies and pins the air-gapped Minisign public key.
+
+**macOS / Linux:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash
+SECRETGUARD_MINISIGN_PUBKEY="<PINNED_MINISIGN_PUBKEY>" \
+  curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+$env:SECRETGUARD_MINISIGN_PUBKEY = "<PINNED_MINISIGN_PUBKEY>"
+irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex
 ```
 
 ### Cargo (Rust)
+Source-build alternative: `cargo install secretguard --locked` builds SecretGuard from its crates.io source distribution. This is separate from authenticated release-binary installation and is not covered by SecretGuard's offline Minisign signature or GitHub OIDC SLSA provenance verification.
 ```bash
-cargo install secretguard
+cargo install secretguard --locked
 ```
 
 ### Verify Release Integrity & Authenticity
-Verify both the SHA-256 checksum (download integrity) and the Sigstore/SLSA provenance attestation (build authenticity):
+Verify **all three layers**: (1) the offline Minisign signature over `SHA256SUMS`, (2) the SHA-256 checksum against `SHA256SUMS`, and (3) the GitHub OIDC SLSA provenance attestation:
 ```bash
-# 1. Integrity
-sha256sum -c secretguard-<TARGET>.tar.gz.sha256   # or: shasum -a 256 -c ...
+# 1. Offline Minisign signature over SHA256SUMS
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "<PINNED_MINISIGN_PUBKEY>"
 
-# 2. Authenticity & SLSA provenance
+# 2. Integrity
+sha256sum -c SHA256SUMS --ignore-missing   # or: shasum -a 256 -c SHA256SUMS --ignore-missing
+
+# 3. Authenticity & SLSA provenance
 gh attestation verify secretguard-<TARGET>.tar.gz \
   --repo hemanathk636/secretguard \
   --signer-workflow hemanathk636/secretguard/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0 \
+  --source-ref refs/tags/<TAG> \
   --deny-self-hosted-runners
 ```
-See [SECURITY.md](SECURITY.md) for Windows PowerShell verification commands.
+See [SECURITY.md](SECURITY.md) for Windows PowerShell verification commands and current trust status.
 
 ---
 

@@ -4,12 +4,19 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      promote_tag:
+        description: "Draft release tag to verify (OIDC + offline Minisign) and promote (e.g. v1.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: github.event_name == 'push'
     name: Pre-Release Quality, Tag Policy & Supply-Chain Gate
     runs-on: ubuntu-latest
     permissions:
@@ -67,6 +74,7 @@ jobs:
           command: check
 
   verify-macos:
+    if: github.event_name == 'push'
     name: Pre-Release macOS Validation Gate
     runs-on: macos-latest
     permissions:
@@ -93,6 +101,7 @@ jobs:
         run: cargo test --locked --all -- --test-threads=1
 
   build:
+    if: github.event_name == 'push'
     name: Build & Attest - ${{ matrix.target }}
     needs: [verify, verify-macos]
     runs-on: ${{ matrix.os }}
@@ -136,30 +145,31 @@ jobs:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Package binary (Unix)
-        if: matrix.os != 'windows-latest'
+      - name: Set deterministic build environment (SOURCE_DATE_EPOCH)
+        shell: bash
         run: |
           set -euo pipefail
-          cd target/${{ matrix.target }}/release
-          tar -czvf ../../../${{ matrix.archive }} ${{ matrix.bin }}
-          cd ../../..
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
-          else
-            shasum -a 256 ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
-          fi
+          COMMIT_EPOCH="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=${COMMIT_EPOCH}" >> "$GITHUB_ENV"
 
-      - name: Package binary (Windows)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
+      - name: Build release binary
+        shell: bash
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/secretguard-src"
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Package binary deterministically
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "${{ matrix.archive }}"
-          $hash = (Get-FileHash "${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ matrix.archive }}" | Set-Content -Path "${{ matrix.archive }}.sha256"
+          set -euo pipefail
+          PYTHON_BIN="python3"
+          if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+            PYTHON_BIN="python"
+          fi
+          "$PYTHON_BIN" scripts/package_release.py --binary \
+            "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            "${{ matrix.archive }}" \
+            "${SOURCE_DATE_EPOCH}"
 
       - name: Generate build provenance attestation (Sigstore / SLSA)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
@@ -176,14 +186,80 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
-    name: Verify Digests/Provenance & Publish Release
-    needs: [verify, verify-macos, build]
+  verify-reproducibility:
+    if: github.event_name == 'push'
+    name: Same-Target Reproducibility Gate (x86_64-unknown-linux-gnu)
+    needs: [verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      repro_hash_1: ${{ steps.repro.outputs.repro_hash_1 }}
+      repro_hash_2: ${{ steps.repro.outputs.repro_hash_2 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Verify independent same-target build reproducibility
+        id: repro
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH="${COMMIT_EPOCH}"
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/secretguard-src"
+
+          CARGO_TARGET_DIR="${RUNNER_TEMP}/repro-target-1" cargo build --locked --release --target x86_64-unknown-linux-gnu
+          python3 scripts/package_release.py --binary \
+            "${RUNNER_TEMP}/repro-target-1/x86_64-unknown-linux-gnu/release/secretguard" \
+            "${RUNNER_TEMP}/repro-1.tar.gz" \
+            "${SOURCE_DATE_EPOCH}"
+
+          CARGO_TARGET_DIR="${RUNNER_TEMP}/repro-target-2" cargo build --locked --release --target x86_64-unknown-linux-gnu
+          python3 scripts/package_release.py --binary \
+            "${RUNNER_TEMP}/repro-target-2/x86_64-unknown-linux-gnu/release/secretguard" \
+            "${RUNNER_TEMP}/repro-2.tar.gz" \
+            "${SOURCE_DATE_EPOCH}"
+
+          HASH_1="$(sha256sum "${RUNNER_TEMP}/repro-1.tar.gz" | awk '{print tolower($1)}')"
+          HASH_2="$(sha256sum "${RUNNER_TEMP}/repro-2.tar.gz" | awk '{print tolower($1)}')"
+          if ! [[ "${HASH_1}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${HASH_2}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Malformed reproducibility SHA-256 output; failing closed."
+            exit 1
+          fi
+          echo "Build 1 SHA-256: ${HASH_1}"
+          echo "Build 2 SHA-256: ${HASH_2}"
+          if [ "${HASH_1}" != "${HASH_2}" ]; then
+            echo "::error::Same-target reproducibility check failed for x86_64-unknown-linux-gnu!"
+            exit 1
+          fi
+          echo "repro_hash_1=${HASH_1}" >> "$GITHUB_OUTPUT"
+          echo "repro_hash_2=${HASH_2}" >> "$GITHUB_OUTPUT"
+
+  prepare-draft-release:
+    if: github.event_name == 'push'
+    name: Verify Evidence/Provenance & Stage Draft Release
+    needs: [verify, verify-macos, verify-reproducibility, build]
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Download aarch64-apple-darwin artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -208,10 +284,12 @@ jobs:
           name: release-x86_64-pc-windows-msvc
           path: release-assets
 
-      - name: Verify all artifact checksums and SLSA provenance before publishing
+      - name: Verify all artifact checksums, reproducibility parity and SLSA provenance before publishing
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPRO_HASH_1: ${{ needs.verify-reproducibility.outputs.repro_hash_1 }}
+          REPRO_HASH_2: ${{ needs.verify-reproducibility.outputs.repro_hash_2 }}
         run: |
           set -euo pipefail
           cd release-assets
@@ -231,6 +309,53 @@ jobs:
               --deny-self-hosted-runners
           done
 
+          LINUX_ARCHIVE="secretguard-x86_64-unknown-linux-gnu.tar.gz"
+          ACTUAL_LINUX_SHA="$(sha256sum "$LINUX_ARCHIVE" | awk '{print tolower($1)}')"
+          if ! [[ "${REPRO_HASH_1}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${REPRO_HASH_2}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${ACTUAL_LINUX_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or malformed SHA-256 for Linux reproducibility parity check; failing closed."
+            exit 1
+          fi
+          if [ "${ACTUAL_LINUX_SHA}" != "${REPRO_HASH_1}" ] || [ "${ACTUAL_LINUX_SHA}" != "${REPRO_HASH_2}" ]; then
+            echo "::error::Published Linux archive hash (${ACTUAL_LINUX_SHA}) does not match reproducibility hashes (${REPRO_HASH_1}, ${REPRO_HASH_2}); failing closed."
+            exit 1
+          fi
+          echo "✅ Linux release archive matches independent reproducibility builds (${ACTUAL_LINUX_SHA})."
+
+      - name: Generate and verify release evidence (SBOM, release-manifest.json, SHA256SUMS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          python3 scripts/release_evidence.py --generate \
+            --assets-dir release-assets \
+            --cargo-lock Cargo.lock \
+            --version "$CARGO_VER" \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --toolchain "1.100.0"
+          python3 scripts/release_evidence.py --verify \
+            --require-exact-assets \
+            --assets-dir release-assets \
+            --cargo-lock Cargo.lock \
+            --version "$CARGO_VER" \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA"
+
+      - name: Attest SBOM provenance (Sigstore / SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-assets/secretguard-${{ github.ref_name }}.cdx.json
+
+      - name: Attest release-manifest.json provenance (Sigstore / SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-assets/release-manifest.json
+
+      - name: Attest SHA256SUMS provenance (Sigstore / SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-assets/SHA256SUMS
+
       - name: Create draft GitHub Release and upload all assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -244,18 +369,22 @@ jobs:
             release-assets/secretguard-x86_64-unknown-linux-gnu.tar.gz.sha256
             release-assets/secretguard-x86_64-pc-windows-msvc.zip
             release-assets/secretguard-x86_64-pc-windows-msvc.zip.sha256
+            release-assets/secretguard-${{ github.ref_name }}.cdx.json
+            release-assets/release-manifest.json
+            release-assets/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify all uploaded draft assets before publishing
+      - name: Verify all uploaded draft assets, evidence and provenance before publishing
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
           mkdir -p draft-verify
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir draft-verify
-          cd draft-verify
+          pushd draft-verify >/dev/null
           EXPECTED_ARCHIVES=(
             "secretguard-aarch64-apple-darwin.tar.gz"
             "secretguard-x86_64-apple-darwin.tar.gz"
@@ -271,31 +400,195 @@ jobs:
               --source-ref "$GITHUB_REF" \
               --deny-self-hosted-runners
           done
+          for evidence in "secretguard-${GITHUB_REF_NAME}.cdx.json" "release-manifest.json" "SHA256SUMS"; do
+            [ -f "$evidence" ]
+            gh attestation verify "$evidence" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+          popd >/dev/null
+          python3 scripts/release_evidence.py --verify \
+            --require-exact-assets \
+            --assets-dir draft-verify \
+            --cargo-lock Cargo.lock \
+            --version "$CARGO_VER" \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA"
 
-      - name: Publish verified draft release
+      - name: Record offline Minisign handoff instructions (draft remains unpublished)
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Draft Release Staged (${GITHUB_REF_NAME}) — Offline Minisign Signature Required"
+            echo ""
+            echo "This draft release is **NOT** published. To promote it:"
+            echo "1. Download \`SHA256SUMS\` and verify its OIDC attestation locally (\`gh attestation verify\`)."
+            echo "2. Sign \`SHA256SUMS\` on your air-gapped device: \`minisign -Sm SHA256SUMS\` -> \`SHA256SUMS.minisig\`."
+            echo "3. Upload \`SHA256SUMS.minisig\` to the draft release \`${GITHUB_REF_NAME}\`."
+            echo "4. Ensure \`scripts/release_trust.json\` has the pinned production public key (\`status: CONFIGURED\`)."
+            echo "5. Trigger **Release** workflow via \`workflow_dispatch\` with \`promote_tag=${GITHUB_REF_NAME}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    name: Verify Offline Minisign + OIDC Provenance & Promote Release
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate promote_tag, Cargo version, main ancestry & production trust config
+        id: meta
+        shell: bash
+        env:
+          PROMOTE_TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          TAG="$PROMOTE_TAG"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid promote_tag format '$TAG'; failing closed."
+            exit 1
+          fi
+          git fetch origin tag "$TAG" --no-tags
+          git fetch origin main
+          SOURCE_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if ! git merge-base --is-ancestor "$SOURCE_COMMIT" origin/main; then
+            echo "::error::Tagged commit $SOURCE_COMMIT is not an ancestor of origin/main; failing closed."
+            exit 1
+          fi
+          CARGO_VER="$(awk -F'"' '/^version = /{print $2; exit}' "$SOURCE_COMMIT:Cargo.toml" 2>/dev/null || git show "${SOURCE_COMMIT}:Cargo.toml" | awk -F'"' '/^version = /{print $2; exit}')"
+          if [[ "$TAG" != "v${CARGO_VER}" && "$TAG" != "v${CARGO_VER}-"* ]]; then
+            echo "::error::Tag '$TAG' does not match Cargo.toml version 'v${CARGO_VER}'; failing closed."
+            exit 1
+          fi
+          PINNED_PUBKEY="$(python3 scripts/release_evidence.py --check-trust-config)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit=${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          echo "pubkey=${PINNED_PUBKEY}" >> "$GITHUB_OUTPUT"
+
+      - name: Install minisign
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+
+      - name: Verify draft release, offline Minisign signature, exact 12-file asset set & OIDC provenance
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.meta.outputs.commit }}
+          CARGO_VER: ${{ steps.meta.outputs.version }}
+          PINNED_PUBKEY: ${{ steps.meta.outputs.pubkey }}
         run: |
           set -euo pipefail
-          gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+          IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q '.isDraft')"
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::Release '$TAG' is not a draft (isDraft=$IS_DRAFT); failing closed."
+            exit 1
+          fi
+          mkdir -p draft-verify
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir draft-verify
+          pushd draft-verify >/dev/null
+          EXPECTED_ARCHIVES=(
+            "secretguard-aarch64-apple-darwin.tar.gz"
+            "secretguard-x86_64-apple-darwin.tar.gz"
+            "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-x86_64-pc-windows-msvc.zip"
+          )
+          for archive in "${EXPECTED_ARCHIVES[@]}"; do
+            [ -f "$archive" ] && [ -f "${archive}.sha256" ]
+            sha256sum -c "${archive}.sha256"
+            gh attestation verify "$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}" \
+              --deny-self-hosted-runners
+          done
+          for evidence in "secretguard-${TAG}.cdx.json" "release-manifest.json" "SHA256SUMS"; do
+            [ -f "$evidence" ]
+            gh attestation verify "$evidence" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}" \
+              --deny-self-hosted-runners
+          done
+          [ -f "SHA256SUMS.minisig" ]
+          minisign -Vm SHA256SUMS -P "$PINNED_PUBKEY"
+          popd >/dev/null
+          git show "${SOURCE_COMMIT}:Cargo.lock" > "${RUNNER_TEMP}/Cargo.lock.tag"
+          python3 scripts/release_evidence.py --verify \
+            --require-exact-assets \
+            --require-minisig \
+            --assets-dir draft-verify \
+            --cargo-lock "${RUNNER_TEMP}/Cargo.lock.tag" \
+            --version "$CARGO_VER" \
+            --tag "$TAG" \
+            --commit "$SOURCE_COMMIT"
+
+      - name: Promote verified draft release to published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
   verify-release:
-    name: Post-Publication Asset & Provenance Verification
-    needs: publish
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    name: Post-Publication Asset, Minisign & Provenance Verification
+    needs: [promote-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - name: Download and verify published release assets
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install minisign
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+
+      - name: Download and verify published release assets, Minisign signature and evidence
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROMOTE_TAG: ${{ inputs.promote_tag }}
         run: |
           set -euo pipefail
+          TAG="$PROMOTE_TAG"
+          git fetch origin tag "$TAG" --no-tags
+          SOURCE_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          CARGO_VER="$(git show "${SOURCE_COMMIT}:Cargo.toml" | awk -F'"' '/^version = /{print $2; exit}')"
+          PINNED_PUBKEY="$(python3 scripts/release_evidence.py --check-trust-config)"
+
+          IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q '.isDraft')"
+          if [ "$IS_DRAFT" != "false" ]; then
+            echo "::error::Published release '$TAG' is still a draft; failing closed."
+            exit 1
+          fi
+
           mkdir -p verified-release
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir verified-release
-          cd verified-release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir verified-release
+          pushd verified-release >/dev/null
           EXPECTED_ARCHIVES=(
             "secretguard-aarch64-apple-darwin.tar.gz"
             "secretguard-x86_64-apple-darwin.tar.gz"
@@ -307,6 +600,24 @@ jobs:
             gh attestation verify "$archive" \
               --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
-              --source-ref "$GITHUB_REF" \
+              --source-ref "refs/tags/${TAG}" \
               --deny-self-hosted-runners
           done
+          for evidence in "secretguard-${TAG}.cdx.json" "release-manifest.json" "SHA256SUMS"; do
+            gh attestation verify "$evidence" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}" \
+              --deny-self-hosted-runners
+          done
+          minisign -Vm SHA256SUMS -P "$PINNED_PUBKEY"
+          popd >/dev/null
+          git show "${SOURCE_COMMIT}:Cargo.lock" > "${RUNNER_TEMP}/Cargo.lock.tag"
+          python3 scripts/release_evidence.py --verify \
+            --require-exact-assets \
+            --require-minisig \
+            --assets-dir verified-release \
+            --cargo-lock "${RUNNER_TEMP}/Cargo.lock.tag" \
+            --version "$CARGO_VER" \
+            --tag "$TAG" \
+            --commit "$SOURCE_COMMIT"

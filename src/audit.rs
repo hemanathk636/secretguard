@@ -21,6 +21,31 @@ type HmacSha256 = Hmac<Sha256>;
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+pub const MAX_AUDIT_KEY_FILE_BYTES: usize = 64;
+pub const MAX_AUDIT_CHECKPOINT_BYTES: usize = 1024 * 1024;
+pub const MAX_AUDIT_LEDGER_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_file(
+    file: &mut fs::File,
+    max_bytes: usize,
+    label: &str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        crate::vault::volatile_zeroize(&mut data);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum allowed size of {} bytes",
+                label, max_bytes
+            ),
+        ));
+    }
+    Ok(data)
+}
+
 #[cfg(test)]
 static TEST_AUDIT_KEY: std::sync::RwLock<Option<[u8; 32]>> = std::sync::RwLock::new(None);
 
@@ -45,9 +70,7 @@ pub fn get_or_create_audit_key() -> Result<[u8; 32], std::io::Error> {
     if let Some(mut file) = crate::vault::open_secure_file_for_read(&key_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?
     {
-        use std::io::Read;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
+        let mut data = read_bounded_file(&mut file, MAX_AUDIT_KEY_FILE_BYTES, "audit.hmac.key")?;
         if data.len() == 32 {
             let mut k = [0u8; 32];
             k.copy_from_slice(&data);
@@ -90,9 +113,8 @@ pub fn get_or_create_audit_key() -> Result<[u8; 32], std::io::Error> {
             if let Some(mut file) = crate::vault::open_secure_file_for_read(&key_path)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?
             {
-                use std::io::Read;
-                let mut data = Vec::new();
-                file.read_to_end(&mut data)?;
+                let mut data =
+                    read_bounded_file(&mut file, MAX_AUDIT_KEY_FILE_BYTES, "audit.hmac.key")?;
                 if data.len() == 32 {
                     let mut existing = [0u8; 32];
                     existing.copy_from_slice(&data);
@@ -937,11 +959,10 @@ impl AuditLedger {
             }
             return Ok(());
         };
-        use std::io::Read;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).map_err(|e| {
-            AuditIntegrityError::KeyError(format!("Failed to read checkpoint: {}", e))
-        })?;
+        let data = read_bounded_file(&mut file, MAX_AUDIT_CHECKPOINT_BYTES, "Audit checkpoint")
+            .map_err(|e| {
+                AuditIntegrityError::KeyError(format!("Failed to read checkpoint: {}", e))
+            })?;
         let cp: AuditCheckpoint =
             serde_json::from_slice(&data).map_err(|e| AuditIntegrityError::TruncationDetected {
                 expected_seq: 0,
@@ -1004,7 +1025,6 @@ impl AuditLedger {
     }
 
     fn load_locked(path: &Path) -> Result<Self, String> {
-        use std::io::Read;
         let mut attempts = 0;
         let file_opt = loop {
             match crate::vault::open_secure_file_for_read(path) {
@@ -1033,8 +1053,7 @@ impl AuditLedger {
             }
         };
 
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)
+        let data = read_bounded_file(&mut file, MAX_AUDIT_LEDGER_BYTES, "Audit ledger")
             .map_err(|e| format!("Failed to read audit ledger: {}", e))?;
 
         if data.is_empty() {
@@ -1056,6 +1075,70 @@ impl AuditLedger {
             .map_err(|e| format!("Security Alert: Audit ledger verification failed: {}", e))?;
 
         Ok(ledger)
+    }
+}
+
+#[derive(Debug)]
+pub enum AuditReadonlyLoad {
+    NotInitialized,
+    PathUnreadable,
+    Loaded(AuditLedger),
+    LoadError { ledger_exists: bool, error: String },
+}
+
+impl AuditLedger {
+    /// Atomically probes existence and loads the audit ledger under the shared audit lock,
+    /// preventing uncoordinated `FILE_SHARE_READ`-only handles from colliding with `ReplaceFileW`
+    /// on Windows and never creating key/ledger/lock files when uninitialized.
+    pub fn probe_and_load_readonly(custom_path: Option<&Path>) -> AuditReadonlyLoad {
+        let ledger_path = custom_path
+            .map(PathBuf::from)
+            .unwrap_or_else(Self::get_default_path);
+        let checkpoint_path = AuditCheckpoint::path_for(&ledger_path);
+
+        let ledger_meta = fs::symlink_metadata(&ledger_path);
+        let checkpoint_meta = fs::symlink_metadata(&checkpoint_path);
+        if matches!(&ledger_meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && matches!(&checkpoint_meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return AuditReadonlyLoad::NotInitialized;
+        }
+
+        let _inproc = lock_inproc_audit();
+        let resolved = crate::vault::resolve_canonical_security_path(&ledger_path)
+            .unwrap_or_else(|_| ledger_path.clone());
+        let parent = resolved.parent().unwrap_or_else(|| Path::new("."));
+        let _kernel_lock = match AuditKernelLock::acquire_shared(parent) {
+            Ok(lock) => lock,
+            Err(e) => {
+                return AuditReadonlyLoad::LoadError {
+                    ledger_exists: ledger_meta.is_ok(),
+                    error: e,
+                }
+            }
+        };
+
+        let ledger_exists = match crate::vault::open_secure_file_for_read(&ledger_path) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => return AuditReadonlyLoad::PathUnreadable,
+        };
+        let checkpoint_exists = matches!(
+            crate::vault::open_secure_file_for_read(&checkpoint_path),
+            Ok(Some(_))
+        );
+
+        if !ledger_exists && !checkpoint_exists {
+            return AuditReadonlyLoad::NotInitialized;
+        }
+
+        match Self::load_locked(&resolved) {
+            Ok(ledger) => AuditReadonlyLoad::Loaded(ledger),
+            Err(e) => AuditReadonlyLoad::LoadError {
+                ledger_exists,
+                error: e,
+            },
+        }
     }
 
     /// Loads and cryptographically validates audit ledger from disk under OS shared lock

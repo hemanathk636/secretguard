@@ -162,6 +162,8 @@ pub struct ToolAuthPolicy {
     pub explicit_deny_paths: Vec<PathBuf>,
 }
 
+pub const MAX_SESSION_CAPABILITIES: usize = 256;
+
 /// Central structured AI-agent tool authorization engine.
 pub struct ToolAuthorizationEngine {
     sessions: Arc<AgentSessionManager>,
@@ -194,8 +196,24 @@ impl ToolAuthorizationEngine {
     }
 
     /// Grants least-privilege capabilities to a specific session by fingerprint.
+    /// Acquires `policy.write()` before snapshotting active session fingerprints
+    /// (consistent `policy -> sessions.store` lock order) so concurrent session
+    /// creation and capability grants cannot be evicted by a stale snapshot.
+    /// Fails closed without modifying capabilities if `active_session_fingerprints`
+    /// fails (e.g., poisoned session-store mutex).
     pub fn set_session_capability(&self, session_fingerprint: &str, cap: SessionCapability) {
         if let Ok(mut pol) = self.policy.write() {
+            if pol.session_capabilities.len() >= 64 {
+                let Ok(active) = self.sessions.active_session_fingerprints() else {
+                    return;
+                };
+                pol.session_capabilities.retain(|fp, _| active.contains(fp));
+            }
+            if pol.session_capabilities.len() >= MAX_SESSION_CAPABILITIES
+                && !pol.session_capabilities.contains_key(session_fingerprint)
+            {
+                return;
+            }
             pol.session_capabilities
                 .insert(session_fingerprint.to_string(), cap);
         }
@@ -1373,5 +1391,55 @@ mod tests {
             None => std::env::remove_var("SECRETGUARD_DIR"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_set_session_capability_does_not_prune_when_session_store_poisoned() {
+        let sessions = Arc::new(AgentSessionManager::new(SessionLimits::default()));
+        let engine =
+            ToolAuthorizationEngine::new(Arc::clone(&sessions), ToolAuthPolicy::default(), None);
+
+        // Seed 64 capability entries to reach the pruning threshold.
+        for i in 0..64 {
+            engine.set_session_capability(
+                &format!("existing_fp_{}", i),
+                SessionCapability {
+                    allow_file_read: false,
+                    ..SessionCapability::default()
+                },
+            );
+        }
+
+        // Poison the session-store mutex using the cfg(test) helper.
+        AgentSessionManager::poison_store_for_test(&sessions);
+
+        // Attempt to grant a new capability at the pruning threshold.
+        engine.set_session_capability(
+            "new_fp_while_poisoned",
+            SessionCapability {
+                allow_file_read: true,
+                ..SessionCapability::default()
+            },
+        );
+
+        let pol = engine.policy().read().unwrap();
+        assert_eq!(
+            pol.session_capabilities.len(),
+            64,
+            "existing capabilities must not be wiped when session store is poisoned"
+        );
+        for i in 0..64 {
+            assert!(
+                pol.session_capabilities
+                    .contains_key(&format!("existing_fp_{}", i)),
+                "existing_fp_{} must remain intact",
+                i
+            );
+        }
+        assert!(
+            !pol.session_capabilities
+                .contains_key("new_fp_while_poisoned"),
+            "no new capability may be inserted when snapshot fails"
+        );
     }
 }

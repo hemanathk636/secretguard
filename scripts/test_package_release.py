@@ -204,6 +204,71 @@ class TestReleasePackagerSecurity(unittest.TestCase):
         self.assertTrue(len(errs) > 0, f"Modified PEM block must be rejected, got: {errs}")
         self.assertIn("private key block", errs[0].lower())
 
+    def test_source_archives_are_bit_for_bit_reproducible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            out1 = os.path.join(tmp, "out1")
+            out2 = os.path.join(tmp, "out2")
+            os.makedirs(repo)
+            init_test_repo(repo)
+
+            tar1, zip1, tar_h1, zip_h1, _, sha1 = pr.package_clean_release(repo, out1, "v1.0.0-repro")
+            tar2, zip2, tar_h2, zip_h2, _, sha2 = pr.package_clean_release(repo, out2, "v1.0.0-repro")
+
+            self.assertEqual(sha1, sha2)
+            self.assertEqual(tar_h1, tar_h2)
+            self.assertEqual(zip_h1, zip_h2)
+            with open(tar1, "rb") as f1, open(tar2, "rb") as f2:
+                self.assertEqual(f1.read(), f2.read())
+            with open(zip1, "rb") as f1, open(zip2, "rb") as f2:
+                self.assertEqual(f1.read(), f2.read())
+
+    def test_binary_archives_are_bit_for_bit_reproducible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = os.path.join(tmp, "secretguard")
+            with open(bin_path, "wb") as f:
+                f.write(b"\x7fELF-deterministic-test-binary")
+
+            tar1 = os.path.join(tmp, "r1", "secretguard-x86_64-unknown-linux-gnu.tar.gz")
+            tar2 = os.path.join(tmp, "r2", "secretguard-x86_64-unknown-linux-gnu.tar.gz")
+            zip1 = os.path.join(tmp, "r1", "secretguard-x86_64-pc-windows-msvc.zip")
+            zip2 = os.path.join(tmp, "r2", "secretguard-x86_64-pc-windows-msvc.zip")
+
+            th1 = pr.package_binary_archive(bin_path, tar1, mtime=1700000000)
+            th2 = pr.package_binary_archive(bin_path, tar2, mtime=1700000000)
+            zh1 = pr.package_binary_archive(bin_path, zip1, mtime=1700000000)
+            zh2 = pr.package_binary_archive(bin_path, zip2, mtime=1700000000)
+
+            self.assertEqual(th1, th2)
+            self.assertEqual(zh1, zh2)
+            with open(tar1 + ".sha256", encoding="utf-8") as sf:
+                self.assertEqual(
+                    sf.read(),
+                    f"{th1}  secretguard-x86_64-unknown-linux-gnu.tar.gz\n",
+                )
+
+    def test_empty_and_non_regular_binary_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_bin = os.path.join(tmp, "empty_secretguard")
+            with open(empty_bin, "wb") as f:
+                pass
+            out_archive = os.path.join(tmp, "out", "secretguard.tar.gz")
+
+            with self.assertRaises(ValueError) as ctx:
+                pr.package_binary_archive(empty_bin, out_archive)
+            self.assertIn("empty (0 bytes)", str(ctx.exception))
+            self.assertFalse(os.path.exists(out_archive))
+
+            missing_bin = os.path.join(tmp, "does_not_exist")
+            with self.assertRaises(FileNotFoundError):
+                pr.package_binary_archive(missing_bin, out_archive)
+
+            dir_bin = os.path.join(tmp, "not_a_file")
+            os.makedirs(dir_bin)
+            with self.assertRaises(ValueError) as dir_ctx:
+                pr.package_binary_archive(dir_bin, out_archive)
+            self.assertIn("regular file", str(dir_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""
+Phase 19.5 & 19.6 Installer & Action Hardening Security Tests.
+
+Executes `install.ps1` end-to-end under PowerShell against a local HTTP test server
+and mocked CLI shims (`gh.cmd`, `minisign.cmd`, `cargo.cmd`) to prove fail-closed
+dual-layer verification (BOTH GitHub OIDC SLSA provenance AND Minisign signature
+over SHA256SUMS are mandatory with zero single-layer downgrade paths), and verifies
+`install.sh` / `scripts/setup_action_binary.sh` hardening contracts.
+"""
+
+import functools
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INSTALL_PS1 = os.path.join(REPO_ROOT, "install.ps1")
+INSTALL_SH = os.path.join(REPO_ROOT, "install.sh")
+SETUP_ACTION_SH = os.path.join(REPO_ROOT, "scripts", "setup_action_binary.sh")
+
+ARCHIVE_NAME = "secretguard-x86_64-pc-windows-msvc.zip"
+DUMMY_PUBKEY = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+class _LocalReleaseServer:
+    def __init__(self, directory: str):
+        handler = functools.partial(_QuietHandler, directory=directory)
+        self.httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return f"http://127.0.0.1:{self.port}"
+
+    def __exit__(self, exc_type, exc, tb):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _build_windows_zip_fixture(tag_dir: str, inner_name: str = "secretguard.exe") -> str:
+    os.makedirs(tag_dir, exist_ok=True)
+    zip_path = os.path.join(tag_dir, ARCHIVE_NAME)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(inner_name, b"MZ-synthetic-secretguard-test-binary")
+    with open(zip_path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    with open(zip_path + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{digest}  {ARCHIVE_NAME}\n")
+    with open(os.path.join(tag_dir, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{digest}  {ARCHIVE_NAME}\n")
+    with open(os.path.join(tag_dir, "SHA256SUMS.minisig"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("untrusted comment: mock\nAAAA\ntrusted comment: mock\nBBBB\n")
+    return digest
+
+
+def _write_cmd_shim(bin_dir: str, name: str, body: str) -> None:
+    with open(os.path.join(bin_dir, f"{name}.cmd"), "w", encoding="utf-8") as f:
+        f.write("@echo off\r\n" + body.replace("\n", "\r\n"))
+
+
+@unittest.skipUnless(sys.platform.startswith("win") and shutil.which("powershell.exe"), "Windows PowerShell required")
+class TestInstallPs1Security(unittest.TestCase):
+    def _run_ps1(
+        self,
+        serve_dir: str,
+        mock_bin: str,
+        install_dir: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        with _LocalReleaseServer(serve_dir) as base_url:
+            env = os.environ.copy()
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            env["PATH"] = f"{mock_bin};{sys_root}\\System32;{sys_root}\\System32\\WindowsPowerShell\\v1.0"
+            env["SECRETGUARD_INSTALL_DIR"] = install_dir
+            env["SECRETGUARD_RELEASE_BASE_URL"] = base_url
+            env["SECRETGUARD_RELEASE_API_URL"] = f"{base_url}/latest.json"
+            env["SECRETGUARD_SKIP_PATH_UPDATE"] = "1"
+            for k in ("SECRETGUARD_VERSION", "SECRETGUARD_MINISIGN_PUBKEY"):
+                env.pop(k, None)
+            if extra_env:
+                env.update(extra_env)
+
+            return subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    INSTALL_PS1,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    def test_valid_dual_layer_install_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            _build_windows_zip_fixture(os.path.join(serve, "v1.2.3"))
+            with open(os.path.join(serve, "latest.json"), "w", encoding="utf-8") as f:
+                json.dump({"tag_name": "v1.2.3"}, f)
+            _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "cargo", f'echo called > "{tmp}\\cargo_called"\nexit /b 0\n')
+
+            proc = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard.exe")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
+
+    def test_no_single_layer_downgrade_when_pubkey_or_tool_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            _build_windows_zip_fixture(os.path.join(serve, "v1.2.3"))
+
+            # 1. Missing SECRETGUARD_MINISIGN_PUBKEY must fail even if gh & minisign exist
+            _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+            proc1 = self._run_ps1(serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"})
+            self.assertNotEqual(proc1.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+            # 2. Missing minisign CLI must fail even if gh succeeds and pubkey is set
+            os.remove(os.path.join(mock_bin, "minisign.cmd"))
+            proc2 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc2.returncode, 0)
+
+            # 3. Missing gh CLI must fail even if minisign succeeds and pubkey is set
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+            os.remove(os.path.join(mock_bin, "gh.cmd"))
+            proc3 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc3.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+    def test_fails_closed_on_api_failure_and_invalid_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            _build_windows_zip_fixture(os.path.join(serve, "v1.0.0"))
+            _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+
+            # Missing latest.json must not fall back to v1.0.0
+            proc1 = self._run_ps1(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY}
+            )
+            self.assertNotEqual(proc1.returncode, 0)
+
+            # Case-sensitive / multi-line / invalid tag formats must fail closed
+            for bad_tag in ("V1.0.0", "v1.0.0\nevil", "main", "v1.0.0;calc"):
+                proc_tag = self._run_ps1(
+                    serve,
+                    mock_bin,
+                    inst_dir,
+                    extra_env={"SECRETGUARD_VERSION": bad_tag, "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                )
+                self.assertNotEqual(proc_tag.returncode, 0, f"Tag {bad_tag!r} should be rejected")
+                self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+    def test_fails_closed_on_404_without_cargo_install_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(serve)
+            os.makedirs(mock_bin)
+            _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "cargo", f'echo called > "{tmp}\\cargo_called"\nexit /b 0\n')
+
+            proc = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+    def test_fails_closed_on_checksum_gh_or_minisign_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            tag_dir = os.path.join(serve, "v1.2.3")
+            digest = _build_windows_zip_fixture(tag_dir)
+
+            # 1. gh fails even when minisign succeeds -> fail closed
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+            _write_cmd_shim(mock_bin, "gh", "exit /b 1\n")
+            proc1 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc1.returncode, 0)
+
+            # 2. minisign fails even when gh succeeds -> fail closed
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 1\n")
+            _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
+            proc2 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc2.returncode, 0)
+
+            # 3. Duplicate SHA256SUMS entry -> fail closed
+            _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
+            with open(os.path.join(tag_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+                f.write(f"{digest}  {ARCHIVE_NAME}\n{digest}  {ARCHIVE_NAME}\n")
+            proc3 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc3.returncode, 0)
+
+            # 4. Nested/unexpected binary layout inside zip -> fail closed
+            with open(os.path.join(tag_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+                f.write(f"{digest}  {ARCHIVE_NAME}\n")
+            _build_windows_zip_fixture(tag_dir, inner_name="nested/secretguard.exe")
+            proc4 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc4.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+
+class TestUnixScriptHardeningContracts(unittest.TestCase):
+    def test_install_sh_enforces_dual_layer_and_no_fallbacks(self):
+        with open(INSTALL_SH, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertNotIn('LATEST_TAG="v1.0.0"', content)
+        self.assertNotIn("cargo install", content)
+        self.assertNotIn("AUTHENTICITY_VERIFIED", content)
+        self.assertIn("SHA256SUMS.minisig", content)
+        self.assertIn("MATCHED_SUM_COUNT", content)
+        self.assertIn("ARCHIVE_RE=", content)
+        self.assertIn("gh attestation verify", content)
+        self.assertIn("--deny-self-hosted-runners", content)
+
+    def test_setup_action_binary_has_no_404_source_fallback(self):
+        with open(SETUP_ACTION_SH, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertNotIn('if [ "$HTTP_CODE" = "404" ]', content)
+        self.assertNotIn("falling back to source build", content)
+        self.assertIn("TARBALL_RE=", content)
+        self.assertIn("gh attestation verify", content)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

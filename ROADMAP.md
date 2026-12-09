@@ -1,6 +1,6 @@
 # SecretGuard Master Development Roadmap (v2.0 — 41 Phases)
 
-> **Vision:** Build SecretGuard into a professional, provider-independent, local-first security control plane for AI-assisted software development—complementing native AI security controls rather than competing with them.
+> **Vision — Provider-Independent Developer Security Fabric:** Protect developer credentials, source code, AI agents, MCP tools, and sensitive-data workflows across multiple AI providers and runtime environments—complementing NVIDIA OpenShell and other security runtimes rather than attempting to duplicate their kernel-level isolation capabilities.
 
 ---
 
@@ -41,43 +41,50 @@
 | 15 | Independent Security Audit | Pending |
 | 16 | Cross-Platform Compatibility | Pending |
 | 17 | Real-World AI Agent Compatibility | Pending |
-| 18 | Performance & Reliability Engineering | Pending |
+| 18 | Performance & Reliability Engineering | Accepted (18.1–18.7 + Cleanup) |
 | 19 | Secure Build, Signing & Release Engineering | Pending |
 | 20 | Release Candidate & Acceptance Testing | Pending |
 | 21 | SecretGuard Production Release | Pending |
+
+> **Phase 17 Strategic Scope (Non-Reopening):** Preserve existing agent compatibility coverage, treat NVIDIA OpenShell as a first-class compatibility target, and explicitly document supported integration boundaries and limitations without reopening accepted work unless specific missing requirements are identified.
+>
+> **Phase 18 Completion & Open Gate Status:**
+> - **Phases 18.1–18.7 & Final Cleanup:** Accepted and complete (`18.1` Baseline Audit, `18.2` Scanner & Pre-commit Optimization, `18.3` Identity & IPC Efficiency, `18.4` Concurrency & Flake Elimination, `18.5` Bounded Resources & Degradation, `18.6` Reliability & Regression, `18.7` Independent Adversarial Review — `ACCEPT` with 0 Critical/High/Medium findings, plus `tests/identity_perf_test.rs` `ScopedEnvGuard` cleanup).
+> - **Retained Informational Observations (Non-Blocking):** (1) `MockProxyServer` 503 overload path (`src/proxy.rs`) closes without draining buffered request bytes; (2) `IpcServer::start_background` (`src/ipc.rs`) spawns listener/worker threads without a shutdown channel.
+> - **Open Gate (Separate from Phase 18):** Phase 16 `macos-latest` CI runtime verification remains **OPEN**. Phase 19 (`Secure Build, Signing & Release Engineering`) remains `Pending` (not started).
 
 ---
 
 ## Stage 4 — Futuristic Security Command Center (Planned UI)
 
-*The Phase 7 authenticated backend is implemented; Stage 4 builds the full Command Center UI connected to real authenticated SecretGuard APIs (no fabricated telemetry).*
+*The Phase 7 authenticated backend is implemented; Stage 4 builds the Unified Developer Security Command Center UI connected to real authenticated SecretGuard APIs (no fabricated telemetry), covering live security overview using authenticated real data, secret and credential intelligence, AI agent identity and session monitoring, MCP and tool monitoring, firewall and runtime security visibility, OpenShell integration visibility, audit and incident investigation, policy management, diagnostics/visualization/alerts, and security & UX acceptance.*
 
-| Phase | Development Area | Status |
-| :--- | :--- | :--- |
-| 22 | Dashboard Architecture & Design System | Planned |
-| 23 | Live Security Overview | Planned |
-| 24 | Secret Intelligence Center | Planned |
-| 25 | AI Agent Command Center | Planned |
-| 26 | MCP & Tool Monitoring | Planned |
-| 27 | Firewall Control Center | Planned |
-| 28 | Audit & Investigation Center | Planned |
-| 29 | Policy & Configuration Center | Planned |
-| 30 | Performance & Diagnostics Center | Planned |
-| 31 | Advanced Visualization & Alerts | Planned |
-| 32 | Dashboard Security & UX Acceptance | Planned |
+| Phase | Development Area | Status | Deliverable Focus |
+| :--- | :--- | :--- | :--- |
+| 22 | Dashboard Architecture & Design System | Planned | Unified Developer Security Command Center layout, auth/CSRF-bound API client |
+| 23 | Live Security Overview | Planned | Live security overview using authenticated real data (no fabricated telemetry) |
+| 24 | Secret Intelligence Center | Planned | Secret and credential intelligence across vaults, scans, and exposures |
+| 25 | AI Agent Command Center | Planned | AI agent identity, trust-tier, and session monitoring |
+| 26 | MCP & Tool Monitoring | Planned | MCP server, tool authorization, and capability-profile monitoring |
+| 27 | Firewall Control Center | Planned | Firewall, runtime security, and OpenShell integration visibility |
+| 28 | Audit & Investigation Center | Planned | Tamper-evident audit ledger inspection and incident investigation |
+| 29 | Policy & Configuration Center | Planned | Policy management, rules, and `secretguard.toml` configuration |
+| 30 | Performance & Diagnostics Center | Planned | System diagnostics, scanner/IPC latency, and health telemetry |
+| 31 | Advanced Visualization & Alerts | Planned | Cross-component risk visualization and real-time security alerts |
+| 32 | Dashboard Security & UX Acceptance | Planned | End-to-end security, auth/CSRF, and UX acceptance verification |
 
 ---
 
 ## Stage 5 — Advanced Platform Capabilities (Planned)
 
-| Phase | Development Area | Status |
-| :--- | :--- | :--- |
-| 33 | Advanced AI Threat Detection | Planned |
-| 34 | Behavioral Analysis & Anomaly Detection | Planned |
-| 35 | Multi-Agent Security Orchestration | Planned |
-| 36 | Advanced Secret Intelligence | Planned |
-| 37 | Enterprise Security & Administration | Planned |
-| 38 | Compliance & Security Reporting | Planned |
-| 39 | Developer Ecosystem & Integrations | Planned |
-| 40 | Open-Source Community & Governance | Planned |
-| 41 | Commercial Platform & Optional Premium Features | Planned |
+| Phase | Development Area | Status | Strategic Deliverables |
+| :--- | :--- | :--- | :--- |
+| 33 | Advanced AI Threat Detection | Planned | Detect suspicious prompts, tool requests, credential exposure, and known threat patterns using deterministic enforcement for security decisions |
+| 34 | Behavioral Analysis & Anomaly Detection | Planned | Establish agent behavior baselines, detect unusual cross-agent and tool activity, and provide explainable findings |
+| 35 | Multi-Agent Security Orchestration | Planned | Cross-runtime identity and trust, coordinated authorization and permissions, OpenShell and other runtime interoperability, and policy coordination without replacing existing runtime enforcement |
+| 36 | Advanced Secret Intelligence | Planned | Credential origin and lifecycle intelligence |
+| 37 | Enterprise Security & Administration | Planned | Enterprise policy governance and administration |
+| 38 | Compliance & Security Reporting | Planned | Compliance reporting and audit evidence export |
+| 39 | Developer Ecosystem & Integrations | Planned | Ecosystem SDKs and developer tool integrations |
+| 40 | Open-Source Community & Governance | Planned | Community governance, contribution standards, and ecosystem stewardship |
+| 41 | Commercial Platform & Optional Premium Features | Planned | Optional commercial and enterprise platform capabilities |

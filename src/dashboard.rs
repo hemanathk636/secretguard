@@ -143,35 +143,18 @@ fn current_epoch_secs() -> u64 {
 /// Never auto-initializes, repairs, or mutates ledger or HMAC key files.
 pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityDTO {
     let checked_at = current_epoch_secs();
-    let ledger_path = custom_path
-        .map(PathBuf::from)
-        .unwrap_or_else(crate::audit::AuditLedger::get_default_path);
-    let checkpoint_path = crate::audit::AuditCheckpoint::path_for(&ledger_path);
 
-    let ledger_probe = crate::vault::open_secure_file_for_read(&ledger_path);
-    let checkpoint_probe = crate::vault::open_secure_file_for_read(&checkpoint_path);
-
-    let ledger_exists = match ledger_probe {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        Err(_) => {
-            return AuditIntegrityDTO {
-                state: AuditIntegrityState::Unavailable,
-                ledger_available: false,
-                verified_at_epoch_secs: checked_at,
-                record_count: None,
-                head_sequence: None,
-                external_integrity_anchor: false,
-                sanitized_error: Some("Audit ledger path unreadable"),
-            };
-        }
-    };
-
-    let checkpoint_exists = matches!(checkpoint_probe, Ok(Some(_)));
-
-    // Fail closed without creating audit.hmac.key or audit_ledger.json when uninitialized
-    if !ledger_exists && !checkpoint_exists {
-        return AuditIntegrityDTO {
+    match crate::audit::AuditLedger::probe_and_load_readonly(custom_path) {
+        crate::audit::AuditReadonlyLoad::PathUnreadable => AuditIntegrityDTO {
+            state: AuditIntegrityState::Unavailable,
+            ledger_available: false,
+            verified_at_epoch_secs: checked_at,
+            record_count: None,
+            head_sequence: None,
+            external_integrity_anchor: false,
+            sanitized_error: Some("Audit ledger path unreadable"),
+        },
+        crate::audit::AuditReadonlyLoad::NotInitialized => AuditIntegrityDTO {
             state: AuditIntegrityState::Unavailable,
             ledger_available: false,
             verified_at_epoch_secs: checked_at,
@@ -179,11 +162,8 @@ pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityD
             head_sequence: None,
             external_integrity_anchor: false,
             sanitized_error: Some("Audit ledger not initialized"),
-        };
-    }
-
-    match crate::audit::AuditLedger::load(Some(&ledger_path)) {
-        Ok(ledger) => {
+        },
+        crate::audit::AuditReadonlyLoad::Loaded(ledger) => {
             if ledger.records.is_empty() {
                 return AuditIntegrityDTO {
                     state: AuditIntegrityState::Unverified,
@@ -241,7 +221,10 @@ pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityD
                 }
             }
         }
-        Err(err) => {
+        crate::audit::AuditReadonlyLoad::LoadError {
+            ledger_exists,
+            error: err,
+        } => {
             let is_integrity = err.contains("Security Alert")
                 || err.contains("Invalid audit JSON")
                 || err.contains("checkpoint")
