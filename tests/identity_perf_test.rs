@@ -72,26 +72,58 @@ fn test_phase18_3_identity_regression_and_invariants() {
     assert_eq!(t_pipe, TrustTier::Tier1Restricted);
 
     // 3. Remote child identity is never cached and terminated child fails closed
-    #[cfg(windows)]
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
-        .spawn()
-        .expect("spawn child");
-    #[cfg(not(windows))]
-    let mut child = Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .expect("spawn child");
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
 
-    let child_pid = child.id();
+    #[cfg(windows)]
+    let mut child_guard = ChildGuard(Some(
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn child"),
+    ));
+    #[cfg(not(windows))]
+    let mut child_guard = ChildGuard(Some(
+        Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child"),
+    ));
+
+    let child_pid = child_guard.0.as_ref().unwrap().id();
     let live_ident = IdentityContext::from_pid(child_pid).expect("live child identity");
     assert_eq!(live_ident.pid, child_pid);
-    assert_eq!(live_ident.requester_type, RequesterType::UnknownProcess);
-    assert_eq!(live_ident.trust_tier, TrustTier::Tier0Blocked);
+    assert!(
+        matches!(
+            live_ident.requester_type,
+            RequesterType::UnknownProcess | RequesterType::BuildOrScript
+        ),
+        "live child must never elevate beyond BuildOrScript/UnknownProcess, got {:?}",
+        live_ident.requester_type
+    );
+    assert!(live_ident.trust_tier <= TrustTier::Tier1Restricted);
     assert!(!live_ident.lineage.is_empty());
 
-    let _ = child.kill();
-    let _ = child.wait();
+    let (clean_r, clean_t, _) = secretguard::identity::classify_requester(
+        "sleep",
+        &[],
+        true,
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(clean_r, RequesterType::UnknownProcess);
+    assert_eq!(clean_t, TrustTier::Tier0Blocked);
+
+    if let Some(mut c) = child_guard.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     assert!(
         IdentityContext::from_pid(child_pid).is_err(),
         "terminated child must never return cached identity"

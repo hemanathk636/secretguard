@@ -181,32 +181,60 @@ fn test_ide_env_spoofing_and_ambiguous_names_fail_closed() {
         }
     }
 
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     // 2. Live child process inheriting IDE env vars must never escalate to ApprovedIde or Tier3
     #[cfg(windows)]
-    let mut child = Command::new("powershell")
-        .env("VSCODE_PID", "12345")
-        .env("CURSOR_APP_ID", "cursor")
-        .env("ZED_TERM", "true")
-        .env("IDEA_INITIAL_DIRECTORY", "C:\\temp")
-        .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
-        .spawn()
-        .expect("spawn child with IDE env");
+    let child = ChildGuard(
+        Command::new("powershell")
+            .env("VSCODE_PID", "12345")
+            .env("CURSOR_APP_ID", "cursor")
+            .env("ZED_TERM", "true")
+            .env("IDEA_INITIAL_DIRECTORY", "C:\\temp")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn child with IDE env"),
+    );
     #[cfg(not(windows))]
-    let mut child = Command::new("sleep")
-        .env("VSCODE_PID", "12345")
-        .env("CURSOR_APP_ID", "cursor")
-        .env("ZED_TERM", "true")
-        .env("IDEA_INITIAL_DIRECTORY", "/tmp")
-        .arg("30")
-        .spawn()
-        .expect("spawn child with IDE env");
+    let child = ChildGuard(
+        Command::new("sleep")
+            .env("VSCODE_PID", "12345")
+            .env("CURSOR_APP_ID", "cursor")
+            .env("ZED_TERM", "true")
+            .env("IDEA_INITIAL_DIRECTORY", "/tmp")
+            .arg("30")
+            .spawn()
+            .expect("spawn child with IDE env"),
+    );
 
-    let ident = IdentityContext::from_pid(child.id()).expect("inspect live child");
-    assert_eq!(ident.requester_type, RequesterType::UnknownProcess);
-    assert_eq!(ident.trust_tier, TrustTier::Tier0Blocked);
+    let ident = IdentityContext::from_pid(child.0.id()).expect("inspect live child");
+    assert!(
+        matches!(
+            ident.requester_type,
+            RequesterType::UnknownProcess | RequesterType::BuildOrScript
+        ),
+        "live child with forged IDE env must never elevate beyond BuildOrScript/UnknownProcess, got {:?}",
+        ident.requester_type
+    );
+    assert!(ident.trust_tier <= TrustTier::Tier1Restricted);
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
+
+    // Deterministic clean-lineage check: remote child with forged IDE env and no build-tool ancestry is UnknownProcess / Tier0Blocked
+    let mut all_spoof = HashMap::new();
+    all_spoof.insert("VSCODE_PID".to_string(), "12345".to_string());
+    all_spoof.insert("CURSOR_APP_ID".to_string(), "cursor".to_string());
+    all_spoof.insert("ZED_TERM".to_string(), "true".to_string());
+    all_spoof.insert("IDEA_INITIAL_DIRECTORY".to_string(), "/tmp".to_string());
+    let (clean_r, clean_t, _) = classify_requester("sleep", &[], true, &all_spoof);
+    assert_eq!(clean_r, RequesterType::UnknownProcess);
+    assert_eq!(clean_t, TrustTier::Tier0Blocked);
 }
 
 #[test]

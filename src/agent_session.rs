@@ -918,7 +918,16 @@ fn is_standard_home_shape(canon: &Path) -> bool {
                 _ => None,
             })
             .collect();
-        match comps.as_slice() {
+        // On macOS APFS, /home and /Users firmlinks canonicalize under /System/Volumes/Data/.
+        let effective = match comps.as_slice() {
+            [sys, vol, data, rest @ ..]
+                if sys == "System" && vol == "Volumes" && data == "Data" =>
+            {
+                rest
+            }
+            other => other,
+        };
+        match effective {
             [dir] => dir == "home" || dir == "Users",
             [dir, _user] => dir == "home" || dir == "Users",
             _ => false,
@@ -968,5 +977,27 @@ mod tests {
             mgr.active_session_fingerprints().unwrap_err(),
             AgentSessionError::LockPoisoned
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_is_standard_home_shape_handles_macos_firmlink_prefix() {
+        assert!(is_standard_home_shape(Path::new("/home")));
+        assert!(is_standard_home_shape(Path::new("/home/alice")));
+        assert!(is_standard_home_shape(Path::new("/Users")));
+        assert!(is_standard_home_shape(Path::new("/Users/alice")));
+        assert!(is_standard_home_shape(Path::new(
+            "/System/Volumes/Data/home"
+        )));
+        assert!(is_standard_home_shape(Path::new(
+            "/System/Volumes/Data/home/alice"
+        )));
+        assert!(is_standard_home_shape(Path::new(
+            "/System/Volumes/Data/Users/alice"
+        )));
+        assert!(!is_standard_home_shape(Path::new(
+            "/System/Volumes/Data/home/alice/project"
+        )));
+        assert!(!is_standard_home_shape(Path::new("/workspace/project-a")));
     }
 }

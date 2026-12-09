@@ -1400,10 +1400,11 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                         .unwrap_or_else(|| std::path::PathBuf::from(".")),
                                     git_repo: None,
                                 };
-                                let op_req = OperationRequest::new(
+                                let op_req = OperationRequest::with_diagnostic_resource(
                                     ident,
                                     "TERMINAL_COMMAND",
                                     OperationType::McpToolCall("eval_firewall_policy".to_string()),
+                                    &sanitized_cmd,
                                     &sanitized_cmd,
                                 );
                                 let decision = if verdict.allowed {

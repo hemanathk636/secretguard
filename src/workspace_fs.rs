@@ -948,8 +948,30 @@ fn relative_components_within_root(
                 root.display()
             )));
         }
+        let mut prefix_mismatch = false;
         for i in 0..root_segs.len() {
             if root_segs[i].0 != target_segs[i].0 {
+                prefix_mismatch = true;
+                break;
+            }
+        }
+        if prefix_mismatch {
+            // Handle Windows 8.3 short-path aliases (e.g. RUNNER~1 vs runneradmin) on the root
+            // ancestor without trusting or canonicalizing any child component inside the workspace.
+            let target_prefix: PathBuf = target
+                .components()
+                .filter(|c| !matches!(c, Component::CurDir))
+                .take(root_segs.len())
+                .collect();
+            let prefix_ok = std::fs::symlink_metadata(&target_prefix)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+                && std::fs::canonicalize(&target_prefix)
+                    .ok()
+                    .and_then(|c| to_win_segs(&c))
+                    .as_ref()
+                    == Some(&root_segs);
+            if !prefix_ok {
                 return Err(WorkspaceOpenError::WorkspaceEscape(format!(
                     "Target path '{}' escapes workspace '{}'",
                     target.display(),
@@ -968,25 +990,82 @@ fn relative_components_within_root(
 
     #[cfg(not(windows))]
     {
-        let stripped = target.strip_prefix(root).map_err(|_| {
-            WorkspaceOpenError::WorkspaceEscape(format!(
-                "Target path '{}' escapes workspace '{}'",
-                target.display(),
-                root.display()
-            ))
-        })?;
-        let mut out = Vec::new();
-        for comp in stripped.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(s) => out.push(s.to_os_string()),
-                _ => {
-                    return Err(WorkspaceOpenError::WorkspaceEscape(
-                        "Invalid path component after workspace prefix".to_string(),
-                    ));
+        if let Ok(stripped) = target.strip_prefix(root) {
+            let mut out = Vec::new();
+            for comp in stripped.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(s) => out.push(s.to_os_string()),
+                    _ => {
+                        return Err(WorkspaceOpenError::WorkspaceEscape(
+                            "Invalid path component after workspace prefix".to_string(),
+                        ));
+                    }
                 }
             }
+            return Ok(out);
         }
-        Ok(out)
+
+        // Handle OS-level ancestor symlink/firmlink aliases (e.g. macOS /var -> /private/var,
+        // /tmp -> /private/tmp, /home -> /System/Volumes/Data/home) where the canonical root
+        // may have a different component depth than the non-canonical ancestor prefix.
+        let target_comps: Vec<Component<'_>> = target
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        for split_idx in 1..=target_comps.len() {
+            let target_prefix: PathBuf = target_comps[..split_idx].iter().collect();
+            if std::fs::canonicalize(&target_prefix).ok().as_deref() == Some(root) {
+                let mut out = Vec::new();
+                for comp in &target_comps[split_idx..] {
+                    match comp {
+                        Component::Normal(s) => out.push(s.to_os_string()),
+                        _ => {
+                            return Err(WorkspaceOpenError::WorkspaceEscape(
+                                "Invalid path component after workspace prefix".to_string(),
+                            ));
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
+        Err(WorkspaceOpenError::WorkspaceEscape(format!(
+            "Target path '{}' escapes workspace '{}'",
+            target.display(),
+            root.display()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_relative_components_within_root_rejects_escape_and_traversal() {
+        let base = std::env::temp_dir().join(format!("sg_ws_fs_rel_{}", std::process::id()));
+        let ws = base.join("proj");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let ok_rel = relative_components_within_root(&canon_ws, &ws.join("src").join("app.rs"))
+            .expect("workspace file with alias/canonical root must resolve");
+        assert_eq!(
+            ok_rel,
+            vec![OsString::from("src"), OsString::from("app.rs")]
+        );
+
+        let trav = relative_components_within_root(&canon_ws, &ws.join("..").join("outside"));
+        assert!(matches!(trav, Err(WorkspaceOpenError::WorkspaceEscape(_))));
+
+        let esc = relative_components_within_root(&canon_ws, &outside.join("secret.txt"));
+        assert!(matches!(esc, Err(WorkspaceOpenError::WorkspaceEscape(_))));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
