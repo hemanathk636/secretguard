@@ -285,15 +285,23 @@ fn test_p8_04_ipc_worker_saturation_under_load() {
         .start_background()
         .expect("start IPC server");
 
-    // Occupy all 16 IPC workers + 16 queued slots with partial requests (with margin)
-    let mut stalled = Vec::with_capacity(40);
-    for _ in 0..40 {
+    // First occupy all 16 IPC workers with partial requests, wait briefly so all 16
+    // workers pull them into handle_ipc_stream, then fill all 16 queued slots.
+    let mut stalled = Vec::with_capacity(32);
+    for _ in 0..16 {
         let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
         let _ = s.write_all(b"{\"partial\":");
         let _ = s.flush();
         stalled.push(s);
     }
+    std::thread::sleep(Duration::from_millis(120));
 
+    for _ in 0..16 {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+        let _ = s.write_all(b"{\"partial\":");
+        let _ = s.flush();
+        stalled.push(s);
+    }
     std::thread::sleep(Duration::from_millis(80));
 
     // Next connection must receive immediate -32000 Server busy without blocking

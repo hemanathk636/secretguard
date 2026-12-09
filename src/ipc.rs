@@ -1088,10 +1088,13 @@ fn run_bounded_ipc_pool_with_ready<S, I, F>(
     let handler_ref = &handler;
 
     std::thread::scope(|scope| {
+        let (worker_ready_tx, worker_ready_rx) = mpsc::sync_channel::<()>(IPC_WORKER_POOL_SIZE);
+        let mut spawned_workers = 0usize;
         for worker_id in 0..IPC_WORKER_POOL_SIZE {
             let rx_clone = Arc::clone(&rx);
             let active_clone = Arc::clone(&active_connections);
-            let _ = std::thread::Builder::new()
+            let worker_tx = worker_ready_tx.clone();
+            if std::thread::Builder::new()
                 .name(format!("secretguard-ipc-worker-{}", worker_id))
                 .spawn_scoped(scope, move || {
                     struct ConnGuard(Arc<AtomicUsize>);
@@ -1100,6 +1103,8 @@ fn run_bounded_ipc_pool_with_ready<S, I, F>(
                             self.0.fetch_sub(1, Ordering::AcqRel);
                         }
                     }
+
+                    let _ = worker_tx.send(());
 
                     loop {
                         let stream = {
@@ -1117,7 +1122,15 @@ fn run_bounded_ipc_pool_with_ready<S, I, F>(
                         let _conn_guard = ConnGuard(Arc::clone(&active_clone));
                         handler_ref(server, stream);
                     }
-                });
+                })
+                .is_ok()
+            {
+                spawned_workers += 1;
+            }
+        }
+        drop(worker_ready_tx);
+        for _ in 0..spawned_workers {
+            let _ = worker_ready_rx.recv();
         }
 
         if let Some(tx_ready) = ready {

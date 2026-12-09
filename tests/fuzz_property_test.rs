@@ -344,19 +344,31 @@ fn test_fuzz_audit_ledger_and_checkpoint_deserialization_fail_closed() {
 
     let valid_ledger_bytes = std::fs::read(&ledger_path).unwrap();
     let valid_cp_bytes = std::fs::read(&checkpoint_path).unwrap();
+    let valid_ledger_val: serde_json::Value = serde_json::from_slice(&valid_ledger_bytes).unwrap();
+    let valid_cp_val: serde_json::Value = serde_json::from_slice(&valid_cp_bytes).unwrap();
 
     let mut rng = DetRng::new(0x5EC7_E76A_D008_0005);
     for i in 0..100 {
         if i % 2 == 0 {
             let mutated_ledger = rng.mutate_bytes(&valid_ledger_bytes, 8192);
-            if mutated_ledger == valid_ledger_bytes {
+            if mutated_ledger == valid_ledger_bytes
+                || serde_json::from_slice::<serde_json::Value>(&mutated_ledger)
+                    .ok()
+                    .as_ref()
+                    == Some(&valid_ledger_val)
+            {
                 continue;
             }
             std::fs::write(&ledger_path, &mutated_ledger).unwrap();
             std::fs::write(&checkpoint_path, &valid_cp_bytes).unwrap();
         } else {
             let mutated_cp = rng.mutate_bytes(&valid_cp_bytes, 4096);
-            if mutated_cp == valid_cp_bytes {
+            if mutated_cp == valid_cp_bytes
+                || serde_json::from_slice::<serde_json::Value>(&mutated_cp)
+                    .ok()
+                    .as_ref()
+                    == Some(&valid_cp_val)
+            {
                 continue;
             }
             std::fs::write(&ledger_path, &valid_ledger_bytes).unwrap();
@@ -373,6 +385,27 @@ fn test_fuzz_audit_ledger_and_checkpoint_deserialization_fail_closed() {
             }
         }
     }
+
+    // Explicit semantic mutation checks on non-zero ledger and checkpoint
+    let ledger_str = String::from_utf8(valid_ledger_bytes.clone()).unwrap();
+    let tampered_target = ledger_str.replace("domain=api.github.com", "domain=api.github.con");
+    assert_ne!(ledger_str, tampered_target);
+    std::fs::write(&ledger_path, tampered_target.as_bytes()).unwrap();
+    std::fs::write(&checkpoint_path, &valid_cp_bytes).unwrap();
+    assert!(
+        AuditLedger::load(Some(&ledger_path)).is_err(),
+        "semantic target_resource mutation must fail closed"
+    );
+
+    let cp_str = String::from_utf8(valid_cp_bytes.clone()).unwrap();
+    let tampered_cp = cp_str.replacen("0", "1", 1);
+    assert_ne!(cp_str, tampered_cp);
+    std::fs::write(&ledger_path, &valid_ledger_bytes).unwrap();
+    std::fs::write(&checkpoint_path, tampered_cp.as_bytes()).unwrap();
+    assert!(
+        AuditLedger::load(Some(&ledger_path)).is_err(),
+        "semantic checkpoint mutation must fail closed"
+    );
 
     std::env::remove_var("SECRETGUARD_DIR");
 }
