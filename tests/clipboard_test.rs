@@ -76,7 +76,16 @@ fn test_clipboard_prompt_completion_and_unix_process_group_cleanup() {
     // 1. Prompt completion well below the 2-second timeout
     let start = Instant::now();
     #[cfg(windows)]
-    let ok = run_clipboard_command_bounded("where.exe", &["where"], Duration::from_secs(2), 4096);
+    let ok = {
+        let comspec =
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        run_clipboard_command_bounded(
+            &comspec,
+            &["/C", "echo", "clean-clipboard"],
+            Duration::from_secs(2),
+            4096,
+        )
+    };
     #[cfg(not(windows))]
     let ok =
         run_clipboard_command_bounded("printf", &["clean-clipboard"], Duration::from_secs(2), 4096);

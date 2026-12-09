@@ -25,7 +25,6 @@ use sha2::Digest;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-#[cfg(unix)]
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
@@ -260,8 +259,16 @@ impl IpcServer {
         })
     }
 
-    /// Derives or creates local IPC authentication token stored securely in .secretguard/ipc.token (0o600)
+    /// Derives or creates local IPC authentication token stored securely in .secretguard/ipc.token (0o600).
+    /// Uses an in-process mutex plus atomic staging (`create_secure_file_exclusive` + `sync_all` + `hard_link`)
+    /// so concurrent threads/processes never observe an empty or partially written token and never overwrite
+    /// an existing token.
     pub fn get_or_create_token() -> Result<String, std::io::Error> {
+        static TOKEN_INIT_LOCK: Mutex<()> = Mutex::new(());
+        static TOKEN_STAGE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+        let _init_guard = TOKEN_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let dir = crate::vault::get_vault_dir().map_err(std::io::Error::other)?;
         if !dir.exists() {
             fs::create_dir_all(&dir)?;
@@ -276,10 +283,103 @@ impl IpcServer {
 
         let token_path = dir.join("ipc.token");
 
+        if let Some(existing) = Self::read_verified_token(&token_path)? {
+            return Ok(existing);
+        }
+
+        // Generate 32-byte secure CSPRNG token
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let hex_str: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        let token = format!("sg_ipc_{}", hex_str);
+
+        #[cfg(unix)]
+        {
+            // Stage into a unique private file (0o600, O_CREAT | O_EXCL | O_NOFOLLOW) and sync
+            // before atomically linking to `ipc.token` so peers never see a partial/empty file.
+            let seq = TOKEN_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging_path = dir.join(format!("ipc.token.tmp.{}.{}", std::process::id(), seq));
+            struct StagingCleanup<'a>(&'a Path);
+            impl Drop for StagingCleanup<'_> {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(self.0);
+                }
+            }
+            let _staging_cleanup = StagingCleanup(&staging_path);
+
+            {
+                let mut file = crate::vault::create_secure_file_exclusive(&staging_path, 0o600)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                file.write_all(token.as_bytes())?;
+                file.sync_all()?;
+            }
+
+            match fs::hard_link(&staging_path, &token_path) {
+                Ok(()) => Ok(token),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    Self::retry_read_competing_token(&token_path)
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = &TOKEN_STAGE_SEQ;
+            match crate::vault::create_secure_file_exclusive(&token_path, 0o600) {
+                Ok(mut file) => {
+                    file.write_all(token.as_bytes())?;
+                    file.sync_all()?;
+                    Ok(token)
+                }
+                Err(err_msg) => {
+                    if Self::is_windows_already_exists_error(&err_msg) {
+                        Self::retry_read_competing_token(&token_path)
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            err_msg,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn is_windows_already_exists_error(err_msg: &str) -> bool {
+        let lower = err_msg.to_ascii_lowercase();
+        lower.contains("win32 error: 80")
+            || lower.contains("win32 error: 183")
+            || lower.contains("already exists")
+            || lower.contains("os error 80")
+            || lower.contains("os error 183")
+    }
+
+    fn retry_read_competing_token(token_path: &Path) -> Result<String, std::io::Error> {
+        // Another process created/published `ipc.token` first; retry briefly in case it is
+        // flushing contents, and strictly validate (never overwrite an invalid/insecure token).
+        for attempt in 0..5 {
+            match Self::read_verified_token(token_path) {
+                Ok(Some(existing)) => return Ok(existing),
+                Ok(None) | Err(_) if attempt < 4 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+                Ok(None) => break,
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Security Error: Competing IPC token could not be verified after AlreadyExists.",
+        ))
+    }
+
+    fn read_verified_token(token_path: &Path) -> Result<Option<String>, std::io::Error> {
         // On Unix, reject an existing token file if its permissions were ever overly permissive,
         // because another local user could already have read the token before tightening.
         #[cfg(unix)]
-        if let Ok(meta) = fs::symlink_metadata(&token_path) {
+        if let Ok(meta) = fs::symlink_metadata(token_path) {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             if meta.file_type().is_symlink() {
                 return Err(std::io::Error::new(
@@ -312,14 +412,17 @@ impl IpcServer {
             }
         }
 
-        if let Some(file) = crate::vault::open_secure_file_for_read(&token_path)
+        if let Some(file) = crate::vault::open_secure_file_for_read(token_path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?
         {
             let mut content = String::new();
             file.take(256).read_to_string(&mut content)?;
             let trimmed = content.trim();
-            if trimmed.len() >= 32 {
-                return Ok(trimmed.to_string());
+            if trimmed.len() >= 32
+                && !trimmed.chars().any(char::is_whitespace)
+                && trimmed.is_ascii()
+            {
+                return Ok(Some(trimmed.to_string()));
             }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -327,18 +430,7 @@ impl IpcServer {
             ));
         }
 
-        // Generate 32-byte secure CSPRNG token
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        let hex_str: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-        let token = format!("sg_ipc_{}", hex_str);
-
-        let mut file = crate::vault::create_secure_file_exclusive(&token_path, 0o600)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-        file.write_all(token.as_bytes())?;
-        file.sync_all()?;
-
-        Ok(token)
+        Ok(None)
     }
 
     /// Validates an active session ID against the bounded `AgentSessionManager`.
@@ -2306,6 +2398,109 @@ mod tests {
             let post_drop_err = send_ipc_request_uds(&sock_path, &auth)
                 .expect_err("UDS socket must be unreachable after guard drop");
             assert!(post_drop_err.contains("Failed to stat SecretGuard UDS socket"));
+        }
+    }
+
+    #[test]
+    fn test_concurrent_token_initialization_and_consistency() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = ScopedSecretGuardDir::new("tok_conc");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(std::thread::spawn(|| {
+                IpcServer::get_or_create_token().expect("concurrent token init must succeed")
+            }));
+        }
+
+        let mut tokens = Vec::new();
+        for h in handles {
+            tokens.push(h.join().expect("thread join"));
+        }
+
+        let first = &tokens[0];
+        assert!(first.starts_with("sg_ipc_"));
+        assert_eq!(first.len(), 71);
+        for tok in &tokens {
+            assert_eq!(
+                tok, first,
+                "all concurrent callers must observe the same token"
+            );
+        }
+
+        // Subsequent call must return the exact same existing token without regenerating
+        let again = IpcServer::get_or_create_token().expect("re-read token");
+        assert_eq!(&again, first);
+
+        // No leftover staging files in vault dir
+        let leftovers: Vec<_> = fs::read_dir(&env_guard.temp_dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging temp files must be cleaned up"
+        );
+
+        // Verify Windows Win32 error 80 / 183 strings are recognized as AlreadyExists
+        assert!(IpcServer::is_windows_already_exists_error(
+            "Security Error: Failed to create target file exclusively at 'C:\\tmp\\ipc.token' (Win32 error: 80). Aborting."
+        ));
+        assert!(IpcServer::is_windows_already_exists_error(
+            "Security Error: Failed to create target file exclusively at 'C:\\tmp\\ipc.token' (Win32 error: 183). Aborting."
+        ));
+        assert!(!IpcServer::is_windows_already_exists_error(
+            "Security Error: Failed to create target file exclusively at 'C:\\tmp\\ipc.token' (Win32 error: 5). Aborting."
+        ));
+    }
+
+    #[test]
+    fn test_token_initialization_rejects_empty_malformed_and_insecure_existing_token() {
+        let _lock = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = ScopedSecretGuardDir::new("tok_bad");
+        let token_path = env_guard.temp_dir.join("ipc.token");
+
+        // 1. Empty 0-byte token fails closed and is not overwritten
+        fs::write(&token_path, b"").expect("write empty");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(IpcServer::get_or_create_token().is_err());
+        assert_eq!(fs::read(&token_path).unwrap(), b"");
+
+        // 2. Too-short malformed token fails closed and is not overwritten
+        fs::write(&token_path, b"short_bad").expect("write short");
+        assert!(IpcServer::get_or_create_token().is_err());
+        assert_eq!(fs::read(&token_path).unwrap(), b"short_bad");
+
+        // 3. Whitespace-containing token fails closed and is not overwritten
+        let ws_tok = b"sg_ipc_abc def 123456789012345678901234567890";
+        fs::write(&token_path, ws_tok).expect("write ws");
+        assert!(IpcServer::get_or_create_token().is_err());
+        assert_eq!(fs::read(&token_path).unwrap(), ws_tok);
+
+        // 4. Overly permissive or symlinked token on Unix fails closed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let valid_bytes = format!("sg_ipc_{}", "a".repeat(64));
+            fs::write(&token_path, valid_bytes.as_bytes()).expect("write valid");
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(IpcServer::get_or_create_token().is_err());
+            let _ = fs::remove_file(&token_path);
+
+            let target = env_guard.temp_dir.join("other.token");
+            fs::write(&target, valid_bytes.as_bytes()).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(&target, &token_path).unwrap();
+            assert!(IpcServer::get_or_create_token().is_err());
         }
     }
 }
