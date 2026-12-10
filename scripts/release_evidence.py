@@ -338,6 +338,69 @@ def load_production_minisign_pubkey(trust_config_path: str | None = None) -> str
     return pubkey.strip()
 
 
+def _extract_single_installer_pin(script_path: str, pattern: str, label: str) -> str:
+    if not os.path.isfile(script_path):
+        raise FileNotFoundError(f"Installer script not found ({script_path}); failing closed.")
+    with open(script_path, "r", encoding="utf-8") as f:
+        text = f.read()
+    matches = re.findall(pattern, text, flags=re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly 1 {label} definition in {script_path} (found {len(matches)}); failing closed."
+        )
+    return matches[0].strip()
+
+
+def verify_installer_trust(
+    trust_config_path: str | None = None,
+    install_sh_path: str | None = None,
+    install_ps1_path: str | None = None,
+) -> str | None:
+    """Verify exact Minisign trust-root parity across release_trust.json, install.sh, and install.ps1."""
+    cfg_path = trust_config_path or DEFAULT_TRUST_CONFIG_PATH
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sh_path = install_sh_path or os.path.join(repo_root, "install.sh")
+    ps1_path = install_ps1_path or os.path.join(repo_root, "install.ps1")
+
+    if not os.path.isfile(cfg_path):
+        raise FileNotFoundError(f"Production trust configuration not found ({cfg_path}); failing closed.")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    sh_pin = _extract_single_installer_pin(
+        sh_path, r'^PINNED_MINISIGN_PUBKEY="([^"]*)"$', "PINNED_MINISIGN_PUBKEY"
+    )
+    ps1_pin = _extract_single_installer_pin(
+        ps1_path, r'^\$PinnedMinisignPubkey\s*=\s*"([^"]*)"$', "$PinnedMinisignPubkey"
+    )
+
+    status = cfg.get("status")
+    if status == "UNCONFIGURED_AWAITING_OFFLINE_KEY":
+        if cfg.get("minisign_public_key") is not None or cfg.get("key_id") is not None:
+            raise ValueError(
+                f"Unconfigured trust root {cfg_path} must have null minisign_public_key and key_id; failing closed."
+            )
+        if sh_pin or ps1_pin:
+            raise ValueError(
+                "Installer scripts embed a non-empty Minisign public key while release_trust.json is unconfigured; failing closed."
+            )
+        return None
+
+    if status == "CONFIGURED":
+        pubkey = load_production_minisign_pubkey(cfg_path)
+        if sh_pin != pubkey:
+            raise ValueError(
+                f"install.sh PINNED_MINISIGN_PUBKEY ({sh_pin!r}) does not match {cfg_path} ({pubkey!r}); failing closed."
+            )
+        if ps1_pin != pubkey:
+            raise ValueError(
+                f"install.ps1 $PinnedMinisignPubkey ({ps1_pin!r}) does not match {cfg_path} ({pubkey!r}); failing closed."
+            )
+        return pubkey
+
+    raise ValueError(f"Unsupported trust config status {status!r} in {cfg_path}; failing closed.")
+
+
 def verify_minisign_signature(file_path: str, sig_path: str, pubkey_b64: str) -> None:
     """Verify a detached .minisig file against file_path and pubkey_b64 (fail closed)."""
     key_id, raw_pub = decode_minisign_pubkey(pubkey_b64)
@@ -681,6 +744,11 @@ def main() -> int:
         action="store_true",
         help="Validate production Minisign trust config and print public key",
     )
+    mode.add_argument(
+        "--verify-installer-trust",
+        action="store_true",
+        help="Verify trust-root parity across release_trust.json, install.sh, and install.ps1",
+    )
     parser.add_argument("--assets-dir", required=False)
     parser.add_argument("--cargo-lock", required=False, default=None)
     parser.add_argument("--version", required=False, dest="release_version")
@@ -698,11 +766,20 @@ def main() -> int:
         help="Require valid SHA256SUMS.minisig verified against pinned production Minisign public key",
     )
     parser.add_argument("--trust-config", required=False, default=None)
+    parser.add_argument("--install-sh", required=False, default=None)
+    parser.add_argument("--install-ps1", required=False, default=None)
     args = parser.parse_args()
 
     if args.check_trust_config:
         pubkey = load_production_minisign_pubkey(args.trust_config)
         print(pubkey)
+        return 0
+
+    if args.verify_installer_trust:
+        pubkey = verify_installer_trust(
+            args.trust_config, args.install_sh, args.install_ps1
+        )
+        print(pubkey if pubkey is not None else "UNCONFIGURED_AWAITING_OFFLINE_KEY")
         return 0
 
     for req_flag, val in (

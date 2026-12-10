@@ -73,10 +73,14 @@ jobs:
         with:
           command: check
 
+      - name: Verify installer trust-root parity
+        shell: bash
+        run: python3 scripts/release_evidence.py --verify-installer-trust
+
   verify-macos:
     if: github.event_name == 'push'
     name: Pre-Release macOS Validation Gate
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     permissions:
       contents: read
     steps:
@@ -118,7 +122,7 @@ jobs:
             bin: secretguard
             archive: secretguard-aarch64-apple-darwin.tar.gz
 
-          - os: macos-latest
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             bin: secretguard
             archive: secretguard-x86_64-apple-darwin.tar.gz
@@ -470,6 +474,7 @@ jobs:
             echo "::error::Tag '$TAG' does not match Cargo.toml version 'v${CARGO_VER}'; failing closed."
             exit 1
           fi
+          python3 scripts/release_evidence.py --verify-installer-trust
           PINNED_PUBKEY="$(python3 scripts/release_evidence.py --check-trust-config)"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "commit=${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
@@ -578,6 +583,7 @@ jobs:
           git fetch origin tag "$TAG" --no-tags
           SOURCE_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
           CARGO_VER="$(git show "${SOURCE_COMMIT}:Cargo.toml" | awk -F'"' '/^version = /{print $2; exit}')"
+          python3 scripts/release_evidence.py --verify-installer-trust
           PINNED_PUBKEY="$(python3 scripts/release_evidence.py --check-trust-config)"
 
           IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q '.isDraft')"

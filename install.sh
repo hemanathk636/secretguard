@@ -9,6 +9,7 @@ set -euo pipefail
 #     using a pinned public key) is MANDATORY before extraction.
 
 REPO="hemanathk636/secretguard"
+PINNED_MINISIGN_PUBKEY=""
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 RELEASE_API_URL="${SECRETGUARD_RELEASE_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
 RELEASE_BASE_URL="${SECRETGUARD_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download}"
@@ -94,10 +95,14 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 
 # 2. Mandatory Dual-Layer Authenticity & Provenance Verification (Minisign + GitHub OIDC)
-#    Both layers are required; missing key config or missing tools fail closed (no downgrade).
-if [ -z "${SECRETGUARD_MINISIGN_PUBKEY:-}" ]; then
-  echo "❌ Security Error: Production Minisign public key is not configured (set SECRETGUARD_MINISIGN_PUBKEY)." >&2
-  echo "   Single-layer verification is prohibited; failing closed." >&2
+#    Both layers are required; missing key config, env overrides, or missing tools fail closed (no downgrade).
+if [ -n "${SECRETGUARD_MINISIGN_PUBKEY:-}" ]; then
+  echo "❌ Security Error: SECRETGUARD_MINISIGN_PUBKEY environment override is prohibited; installers enforce the pinned production trust root only." >&2
+  exit 1
+fi
+if [ -z "${PINNED_MINISIGN_PUBKEY:-}" ]; then
+  echo "❌ Security Error: Production Minisign public key is not configured in install.sh (PINNED_MINISIGN_PUBKEY is empty)." >&2
+  echo "   Single-layer verification and env overrides are prohibited; failing closed." >&2
   exit 1
 fi
 
@@ -120,7 +125,7 @@ curl -fsSL "${SUMS_URL}.minisig" -o "${TMP_DIR}/SHA256SUMS.minisig" || {
   echo "❌ Security Error: Failed to download SHA256SUMS.minisig. Unsigned release rejected." >&2
   exit 1
 }
-minisign -Vm "${TMP_DIR}/SHA256SUMS" -x "${TMP_DIR}/SHA256SUMS.minisig" -P "$SECRETGUARD_MINISIGN_PUBKEY" || {
+minisign -Vm "${TMP_DIR}/SHA256SUMS" -x "${TMP_DIR}/SHA256SUMS.minisig" -P "$PINNED_MINISIGN_PUBKEY" || {
   echo "❌ Security Error: Minisign signature verification failed! Untrusted release. Aborting." >&2
   exit 1
 }

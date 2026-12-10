@@ -81,3 +81,6 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
         with:
           command: check
+
+      - name: Verify installer trust-root parity
+        run: python3 scripts/release_evidence.py --verify-installer-trust

@@ -11,6 +11,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $Repo = "hemanathk636/secretguard"
+$PinnedMinisignPubkey = ""
 $InstallDir = if ($env:SECRETGUARD_INSTALL_DIR) { $env:SECRETGUARD_INSTALL_DIR } else { Join-Path $HOME ".secretguard\bin" }
 $ExePath = Join-Path $InstallDir "secretguard.exe"
 $ReleaseApiUrl = if ($env:SECRETGUARD_RELEASE_API_URL) { $env:SECRETGUARD_RELEASE_API_URL } else { "https://api.github.com/repos/$Repo/releases/latest" }
@@ -69,9 +70,12 @@ try {
     Write-Host "✅ Checksum verified: $ActualHash" -ForegroundColor DarkGray
 
     # 3. Mandatory Dual-Layer Authenticity Verification (Minisign + GitHub OIDC SLSA Provenance)
-    #    Both layers are required; missing key config or missing tools fail closed (no downgrade).
-    if ([string]::IsNullOrWhiteSpace($env:SECRETGUARD_MINISIGN_PUBKEY)) {
-        throw "SECURITY ERROR: Production Minisign public key is not configured (set SECRETGUARD_MINISIGN_PUBKEY). Refusing single-layer verification; failing closed."
+    #    Both layers are required; missing key config, env overrides, or missing tools fail closed (no downgrade).
+    if (-not [string]::IsNullOrWhiteSpace($env:SECRETGUARD_MINISIGN_PUBKEY)) {
+        throw "SECURITY ERROR: SECRETGUARD_MINISIGN_PUBKEY environment override is prohibited; installers enforce the pinned production trust root only."
+    }
+    if ([string]::IsNullOrWhiteSpace($PinnedMinisignPubkey)) {
+        throw "SECURITY ERROR: Production Minisign public key is not configured in install.ps1 (`$PinnedMinisignPubkey is empty). Refusing single-layer verification and env overrides; failing closed."
     }
     if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
         throw "SECURITY ERROR: 'minisign' CLI is required for mandatory offline signature verification. Failing closed."
@@ -84,7 +88,7 @@ try {
     Invoke-WebRequest -Uri $SumsUrl -OutFile $TempSums -UseBasicParsing
     Invoke-WebRequest -Uri $MinisigUrl -OutFile $TempMinisig -UseBasicParsing
 
-    & minisign -Vm $TempSums -x $TempMinisig -P $env:SECRETGUARD_MINISIGN_PUBKEY
+    & minisign -Vm $TempSums -x $TempMinisig -P $PinnedMinisignPubkey
     if ($LASTEXITCODE -ne 0) {
         throw "SECURITY ERROR: Minisign signature verification failed! Untrusted release. Aborting."
     }

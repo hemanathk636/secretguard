@@ -82,6 +82,7 @@ class TestInstallPs1Security(unittest.TestCase):
         mock_bin: str,
         install_dir: str,
         extra_env: dict[str, str] | None = None,
+        pinned_pubkey: str | None = None,
     ) -> subprocess.CompletedProcess:
         with _LocalReleaseServer(serve_dir) as base_url:
             env = os.environ.copy()
@@ -96,20 +97,35 @@ class TestInstallPs1Security(unittest.TestCase):
             if extra_env:
                 env.update(extra_env)
 
-            return subprocess.run(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    INSTALL_PS1,
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            with tempfile.TemporaryDirectory() as script_tmp:
+                script_path = INSTALL_PS1
+                if pinned_pubkey is not None:
+                    with open(INSTALL_PS1, "r", encoding="utf-8") as f:
+                        src = f.read()
+                    patched = src.replace(
+                        '$PinnedMinisignPubkey = ""',
+                        f'$PinnedMinisignPubkey = "{pinned_pubkey}"',
+                        1,
+                    )
+                    self.assertNotEqual(patched, src, "Failed to patch $PinnedMinisignPubkey")
+                    script_path = os.path.join(script_tmp, "install_pinned.ps1")
+                    with open(script_path, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(patched)
+
+                return subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        script_path,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
 
     def test_valid_dual_layer_install_succeeds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,7 +144,7 @@ class TestInstallPs1Security(unittest.TestCase):
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard.exe")))
@@ -142,31 +158,51 @@ class TestInstallPs1Security(unittest.TestCase):
             os.makedirs(mock_bin)
             _build_windows_zip_fixture(os.path.join(serve, "v1.2.3"))
 
-            # 1. Missing SECRETGUARD_MINISIGN_PUBKEY must fail even if gh & minisign exist
+            # 1a. Unconfigured real install.ps1 MUST fail closed even if SECRETGUARD_MINISIGN_PUBKEY is set
             _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
             _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
-            proc1 = self._run_ps1(serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"})
-            self.assertNotEqual(proc1.returncode, 0)
-            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
-
-            # 2. Missing minisign CLI must fail even if gh succeeds and pubkey is set
-            os.remove(os.path.join(mock_bin, "minisign.cmd"))
-            proc2 = self._run_ps1(
+            _write_cmd_shim(mock_bin, "cargo", f'echo called > "{tmp}\\cargo_called"\nexit /b 0\n')
+            proc1 = self._run_ps1(
                 serve,
                 mock_bin,
                 inst_dir,
                 extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
             )
+            self.assertNotEqual(proc1.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
+
+            # 1b. Pinned installer MUST reject SECRETGUARD_MINISIGN_PUBKEY env override
+            proc1b = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                pinned_pubkey=DUMMY_PUBKEY,
+            )
+            self.assertNotEqual(proc1b.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+            # 2. Missing minisign CLI must fail even if gh succeeds and pubkey is pinned
+            os.remove(os.path.join(mock_bin, "minisign.cmd"))
+            proc2 = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
+            )
             self.assertNotEqual(proc2.returncode, 0)
 
-            # 3. Missing gh CLI must fail even if minisign succeeds and pubkey is set
+            # 3. Missing gh CLI must fail even if minisign succeeds and pubkey is pinned
             _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
             os.remove(os.path.join(mock_bin, "gh.cmd"))
             proc3 = self._run_ps1(
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertNotEqual(proc3.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
@@ -183,7 +219,7 @@ class TestInstallPs1Security(unittest.TestCase):
 
             # Missing latest.json must not fall back to v1.0.0
             proc1 = self._run_ps1(
-                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY}
+                serve, mock_bin, inst_dir, pinned_pubkey=DUMMY_PUBKEY
             )
             self.assertNotEqual(proc1.returncode, 0)
 
@@ -193,7 +229,8 @@ class TestInstallPs1Security(unittest.TestCase):
                     serve,
                     mock_bin,
                     inst_dir,
-                    extra_env={"SECRETGUARD_VERSION": bad_tag, "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                    extra_env={"SECRETGUARD_VERSION": bad_tag},
+                    pinned_pubkey=DUMMY_PUBKEY,
                 )
                 self.assertNotEqual(proc_tag.returncode, 0, f"Tag {bad_tag!r} should be rejected")
                 self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
@@ -213,7 +250,8 @@ class TestInstallPs1Security(unittest.TestCase):
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
@@ -235,7 +273,8 @@ class TestInstallPs1Security(unittest.TestCase):
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertNotEqual(proc1.returncode, 0)
 
@@ -246,7 +285,8 @@ class TestInstallPs1Security(unittest.TestCase):
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertNotEqual(proc2.returncode, 0)
 
@@ -258,7 +298,8 @@ class TestInstallPs1Security(unittest.TestCase):
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertNotEqual(proc3.returncode, 0)
 
@@ -270,7 +311,8 @@ class TestInstallPs1Security(unittest.TestCase):
                 serve,
                 mock_bin,
                 inst_dir,
-                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
             )
             self.assertNotEqual(proc4.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
@@ -283,6 +325,9 @@ class TestUnixScriptHardeningContracts(unittest.TestCase):
         self.assertNotIn('LATEST_TAG="v1.0.0"', content)
         self.assertNotIn("cargo install", content)
         self.assertNotIn("AUTHENTICITY_VERIFIED", content)
+        self.assertIn('PINNED_MINISIGN_PUBKEY=""', content)
+        self.assertIn("environment override is prohibited", content)
+        self.assertIn('-P "$PINNED_MINISIGN_PUBKEY"', content)
         self.assertIn("SHA256SUMS.minisig", content)
         self.assertIn("MATCHED_SUM_COUNT", content)
         self.assertIn("ARCHIVE_RE=", content)

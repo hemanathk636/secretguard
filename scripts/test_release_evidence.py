@@ -495,6 +495,70 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                     minisign_pubkey=pub_b64,
                 )
 
+    def test_verify_installer_trust_parity_and_drift_rejection(self):
+        # 1. Real repository must pass unconfigured parity check
+        self.assertIsNone(re_mod.verify_installer_trust())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, pub_b64, key_id_hex = self._generate_disposable_minisign_keypair()
+            _, _, other_pub, _ = self._generate_disposable_minisign_keypair()
+            if not hasattr(re_mod, "verify_installer_trust"):
+                self.fail("verify_installer_trust missing")
+
+            trust_path = os.path.join(tmp, "release_trust.json")
+            sh_path = os.path.join(tmp, "install.sh")
+            ps1_path = os.path.join(tmp, "install.ps1")
+
+            # 2. CONFIGURED trust root with matching pins in both installers passes
+            with open(trust_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": "1.0",
+                        "status": "CONFIGURED",
+                        "minisign_public_key": pub_b64,
+                        "key_id": key_id_hex,
+                    },
+                    f,
+                )
+            with open(sh_path, "w", encoding="utf-8") as f:
+                f.write(f'PINNED_MINISIGN_PUBKEY="{pub_b64}"\n')
+            with open(ps1_path, "w", encoding="utf-8") as f:
+                f.write(f'$PinnedMinisignPubkey = "{pub_b64}"\n')
+            self.assertEqual(
+                re_mod.verify_installer_trust(trust_path, sh_path, ps1_path),
+                pub_b64,
+            )
+
+            # 3. Drift in install.sh must fail closed
+            with open(sh_path, "w", encoding="utf-8") as f:
+                f.write(f'PINNED_MINISIGN_PUBKEY="{other_pub}"\n')
+            with self.assertRaises(ValueError):
+                re_mod.verify_installer_trust(trust_path, sh_path, ps1_path)
+
+            # 4. Drift in install.ps1 must fail closed
+            with open(sh_path, "w", encoding="utf-8") as f:
+                f.write(f'PINNED_MINISIGN_PUBKEY="{pub_b64}"\n')
+            with open(ps1_path, "w", encoding="utf-8") as f:
+                f.write(f'$PinnedMinisignPubkey = "{other_pub}"\n')
+            with self.assertRaises(ValueError):
+                re_mod.verify_installer_trust(trust_path, sh_path, ps1_path)
+
+            # 5. Non-empty installer pin while UNCONFIGURED_AWAITING_OFFLINE_KEY must fail closed
+            with open(trust_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": "1.0",
+                        "status": "UNCONFIGURED_AWAITING_OFFLINE_KEY",
+                        "minisign_public_key": None,
+                        "key_id": None,
+                    },
+                    f,
+                )
+            with open(ps1_path, "w", encoding="utf-8") as f:
+                f.write(f'$PinnedMinisignPubkey = "{pub_b64}"\n')
+            with self.assertRaises(ValueError):
+                re_mod.verify_installer_trust(trust_path, sh_path, ps1_path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
