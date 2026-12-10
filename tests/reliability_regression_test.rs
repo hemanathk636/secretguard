@@ -13,7 +13,7 @@ use secretguard::SecretGuardEngine;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 use std::thread;
@@ -250,6 +250,8 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        use std::net::{SocketAddr, TcpStream};
+
         // Note: IpcServer::start_background spawns 1 listener + 16 worker threads that
         // remain alive for the test binary lifetime (no shutdown channel).
         let port = Arc::clone(&server)
