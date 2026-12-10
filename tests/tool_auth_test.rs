@@ -856,7 +856,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     use secretguard::agent_session::fingerprint_session_id;
-    use secretguard::ipc::{send_ipc_request, IpcMessage, IpcServer};
+    use secretguard::ipc::{IpcMessage, IpcServer};
 
     let sb = EnvSandbox::new("ipc_dispatch");
     let safe_file = PathBuf::from("src/lib.rs");
@@ -869,18 +869,35 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
     let (_mgr, engine) = setup_engine(&sb, limits, false);
     let server = Arc::new(IpcServer::new().with_tool_auth(Arc::new(engine)));
     let token = server.expected_token.clone();
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let uds = Arc::clone(&server)
+        .start_uds_background()
+        .expect("start UDS IPC background server");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let port = Arc::clone(&server)
         .start_background()
         .expect("start IPC background server");
 
-    // 1. Authenticate over real IPC loopback socket
+    let send_req = |msg: &IpcMessage| -> Result<IpcMessage, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            secretguard::ipc::send_ipc_request_uds(uds.socket_path(), msg)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            secretguard::ipc::send_ipc_request(port, msg)
+        }
+    };
+
+    // 1. Authenticate over real kernel-verified IPC transport (UDS on Linux/macOS, loopback TCP on Windows)
     let my_pid = std::process::id();
     let auth_msg = IpcMessage::Authenticate {
         token,
         client_name: "test-tool-agent".to_string(),
         pid: my_pid,
     };
-    let auth_resp = send_ipc_request(port, &auth_msg).expect("authenticate");
+    let auth_resp = send_req(&auth_msg).expect("authenticate");
     let session_id = match auth_resp {
         IpcMessage::AuthenticateResponse {
             authenticated,
@@ -929,7 +946,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
             path: safe_file.clone(),
         },
     };
-    let block_resp = send_ipc_request(port, &block_req).expect("send block_req");
+    let block_resp = send_req(&block_req).expect("send block_req");
     match block_resp {
         IpcMessage::ToolAuthorizeResponse {
             allowed,
@@ -976,7 +993,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
             path: safe_file.clone(),
         },
     };
-    let resp1 = send_ipc_request(port, &req1).expect("send req1");
+    let resp1 = send_req(&req1).expect("send req1");
     match resp1 {
         IpcMessage::ToolAuthorizeResponse {
             allowed,
@@ -1003,7 +1020,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
             path: safe_file.clone(),
         },
     };
-    let replay_resp = send_ipc_request(port, &replay_req).expect("send replay");
+    let replay_resp = send_req(&replay_req).expect("send replay");
     match replay_resp {
         IpcMessage::Error { code, message } => {
             assert_eq!(code, -32002);
@@ -1026,7 +1043,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
         sequence: 2,
         action: ToolAction::FileRead { path: env_file },
     };
-    let resp2 = send_ipc_request(port, &req2).expect("send req2");
+    let resp2 = send_req(&req2).expect("send req2");
     match resp2 {
         IpcMessage::ToolAuthorizeResponse {
             allowed,
@@ -1051,7 +1068,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
         sequence: 3,
         action: ToolAction::FileRead { path: safe_file },
     };
-    let resp3 = send_ipc_request(port, &req3).expect("send req3 after revocation");
+    let resp3 = send_req(&req3).expect("send req3 after revocation");
     match resp3 {
         IpcMessage::Error { code, message } => {
             assert_eq!(code, -32002);
@@ -1075,7 +1092,7 @@ fn test_ipc_tool_authorize_dispatch_and_security() {
         target_resource: "https://api.github.com".to_string(),
         sequence: Some(4),
     };
-    let empty_cred_resp = send_ipc_request(port, &empty_cred_req).expect("send empty cred");
+    let empty_cred_resp = send_req(&empty_cred_req).expect("send empty cred");
     match empty_cred_resp {
         IpcMessage::Error { code, message } => {
             assert_eq!(code, -32602);
