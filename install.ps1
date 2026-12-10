@@ -33,7 +33,7 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($Tag) -or ($Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?\z')) {
+if ([string]::IsNullOrWhiteSpace($Tag) -or ($Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z')) {
     Write-Error "SECURITY ERROR: Missing or invalid release tag format '$Tag'. Aborting."
     exit 1
 }

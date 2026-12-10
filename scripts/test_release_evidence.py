@@ -295,6 +295,14 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                 re_mod.verify_release_evidence(tmp, TEST_VERSION, TEST_TAG, TEST_COMMIT)
             self.assertIn("sbom.filename mismatch", str(ctx2.exception))
 
+            # Strict end-of-string SemVer tag matching must reject trailing/embedded newlines
+            self.assertIsNotNone(re_mod.SEMVER_TAG_RE.match("v1.0.0"))
+            self.assertIsNotNone(re_mod.SEMVER_TAG_RE.match("v1.0.0-rc-1"))
+            for nl_tag in ("v1.0.0\n", "v1.0.0-rc-1\n", "v1.0.0\nevil"):
+                self.assertIsNone(re_mod.SEMVER_TAG_RE.match(nl_tag))
+                with self.assertRaises(ValueError):
+                    re_mod.verify_release_evidence(tmp, "1.0.0", nl_tag, TEST_COMMIT)
+
     def test_rejects_provenance_repository_and_workflow_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             sbom_name = _generate_all(tmp)

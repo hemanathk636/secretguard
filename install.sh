@@ -51,8 +51,14 @@ else
   fi
 fi
 
+case "$LATEST_TAG" in
+  *$'\n'*|*$'\r'*)
+    echo "❌ Security Error: Release tag must not contain newline characters. Aborting." >&2
+    exit 1
+    ;;
+esac
 TAG_LINES="$(printf '%s\n' "$LATEST_TAG" | grep -c . || true)"
-if [ "$TAG_LINES" -ne 1 ] || ! printf '%s\n' "$LATEST_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$'; then
+if [ "$TAG_LINES" -ne 1 ] || ! printf '%s\n' "$LATEST_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
   echo "❌ Security Error: Invalid release tag format '${LATEST_TAG}'. Aborting." >&2
   exit 1
 fi

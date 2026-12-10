@@ -224,7 +224,7 @@ class TestInstallPs1Security(unittest.TestCase):
             self.assertNotEqual(proc1.returncode, 0)
 
             # Case-sensitive / multi-line / invalid tag formats must fail closed
-            for bad_tag in ("V1.0.0", "v1.0.0\nevil", "main", "v1.0.0;calc"):
+            for bad_tag in ("V1.0.0", "v1.0.0\n", "v1.0.0\nevil", "main", "v1.0.0;calc", "v1.0.0.1", "v1.0.0+meta", "v1.0.0 rc1"):
                 proc_tag = self._run_ps1(
                     serve,
                     mock_bin,
@@ -234,6 +234,18 @@ class TestInstallPs1Security(unittest.TestCase):
                 )
                 self.assertNotEqual(proc_tag.returncode, 0, f"Tag {bad_tag!r} should be rejected")
                 self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+            # Multi-hyphen prerelease tag matching release.yml grammar (e.g. v1.0.0-rc-1) must succeed
+            _build_windows_zip_fixture(os.path.join(serve, "v1.0.0-rc-1"))
+            proc_rc = self._run_ps1(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.0.0-rc-1"},
+                pinned_pubkey=DUMMY_PUBKEY,
+            )
+            self.assertEqual(proc_rc.returncode, 0, proc_rc.stderr + proc_rc.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard.exe")))
 
     def test_fails_closed_on_404_without_cargo_install_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -328,6 +340,8 @@ class TestUnixScriptHardeningContracts(unittest.TestCase):
         self.assertIn('PINNED_MINISIGN_PUBKEY=""', content)
         self.assertIn("environment override is prohibited", content)
         self.assertIn('-P "$PINNED_MINISIGN_PUBKEY"', content)
+        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", content)
+        self.assertIn("*$'\\n'*|*$'", content)
         self.assertIn("SHA256SUMS.minisig", content)
         self.assertIn("MATCHED_SUM_COUNT", content)
         self.assertIn("ARCHIVE_RE=", content)

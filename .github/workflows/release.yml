@@ -42,7 +42,7 @@ jobs:
             echo "::error::Release tag '$TAG' does not match Cargo.toml version 'v${CARGO_VER}'"
             exit 1
           fi
-          git fetch origin main --depth=50
+          git fetch origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::Tagged commit $GITHUB_SHA is not an ancestor of origin/main"
             exit 1
@@ -469,7 +469,7 @@ jobs:
             echo "::error::Tagged commit $SOURCE_COMMIT is not an ancestor of origin/main; failing closed."
             exit 1
           fi
-          CARGO_VER="$(awk -F'"' '/^version = /{print $2; exit}' "$SOURCE_COMMIT:Cargo.toml" 2>/dev/null || git show "${SOURCE_COMMIT}:Cargo.toml" | awk -F'"' '/^version = /{print $2; exit}')"
+          CARGO_VER="$(git show "${SOURCE_COMMIT}:Cargo.toml" | awk -F'"' '/^version = /{print $2; exit}')"
           if [[ "$TAG" != "v${CARGO_VER}" && "$TAG" != "v${CARGO_VER}-"* ]]; then
             echo "::error::Tag '$TAG' does not match Cargo.toml version 'v${CARGO_VER}'; failing closed."
             exit 1
