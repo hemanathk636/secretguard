@@ -1159,7 +1159,7 @@ fn test_auth_session_rotation_prevents_fixation() {
 fn test_auth_idle_and_absolute_session_expiration() {
     // Idle expiration test
     let idle_cfg = DashboardAuthConfig {
-        session_idle_timeout: Duration::from_millis(80),
+        session_idle_timeout: Duration::from_millis(150),
         session_abs_lifetime: Duration::from_secs(60),
         ..DashboardAuthConfig::default()
     };
@@ -1167,7 +1167,7 @@ fn test_auth_idle_and_absolute_session_expiration() {
     let port = server.port();
     let (sid, _) = bootstrap_session(&server);
 
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(250));
 
     let (code, _, _) = send_raw_http(
         port,
@@ -1180,17 +1180,18 @@ fn test_auth_idle_and_absolute_session_expiration() {
     assert_eq!(code, 401);
     server.shutdown();
 
-    // Absolute expiration test (even with active traffic refreshing idle timer)
+    // Absolute expiration test: activity refreshes idle deadline (600ms) past initial idle
+    // window (~700ms total), but cannot extend the 1000ms absolute session lifetime.
     let abs_cfg = DashboardAuthConfig {
-        session_idle_timeout: Duration::from_secs(10),
-        session_abs_lifetime: Duration::from_millis(120),
+        session_idle_timeout: Duration::from_millis(600),
+        session_abs_lifetime: Duration::from_millis(1000),
         ..DashboardAuthConfig::default()
     };
     let server2 = DashboardServer::start_with_config(0, abs_cfg).expect("start server");
     let port2 = server2.port();
     let (sid2, _) = bootstrap_session(&server2);
 
-    std::thread::sleep(Duration::from_millis(70));
+    std::thread::sleep(Duration::from_millis(350));
     let (code_ok, _, _) = send_raw_http(
         port2,
         format!(
@@ -1201,7 +1202,18 @@ fn test_auth_idle_and_absolute_session_expiration() {
     );
     assert_eq!(code_ok, 200);
 
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(350));
+    let (code_refreshed_ok, _, _) = send_raw_http(
+        port2,
+        format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port2, sid2
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_refreshed_ok, 200);
+
+    std::thread::sleep(Duration::from_millis(400));
     let (code_exp, _, _) = send_raw_http(
         port2,
         format!(
@@ -1438,7 +1450,7 @@ fn test_auth_malformed_and_prefix_confused_cookies_rejected() {
 fn test_auth_expired_session_reclaimed_with_min_capacity() {
     let cfg = DashboardAuthConfig {
         max_sessions: 1,
-        session_idle_timeout: Duration::from_millis(50),
+        session_idle_timeout: Duration::from_millis(250),
         session_abs_lifetime: Duration::from_secs(60),
         ..DashboardAuthConfig::default()
     };
@@ -1456,7 +1468,7 @@ fn test_auth_expired_session_reclaimed_with_min_capacity() {
     );
     assert_eq!(code, 200);
 
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(350));
 
     // Expired session is pruned and rejected with 401
     let (code, _, _) = send_raw_http(
