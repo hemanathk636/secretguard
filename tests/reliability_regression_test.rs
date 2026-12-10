@@ -170,80 +170,159 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
     let _dir_guard = TempDirGuard(dir.clone());
     let _env = ScopedEnvGuard::acquire(&dir, Some("1"));
 
-    // Note: IpcServer::start_background spawns 1 listener + 16 worker threads that
-    // remain alive for the test binary lifetime (no shutdown channel).
     let server = Arc::new(IpcServer::new());
     let token = server.expected_token.clone();
-    let port = Arc::clone(&server)
-        .start_background()
-        .expect("start ipc server");
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    // Saturate 16 worker threads + 16 queued slots with 34 silent stalled connections.
-    let mut stalled = Vec::with_capacity(34);
-    for _ in 0..34 {
-        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .expect("connect stalled IPC client");
-        stalled.push(s);
-    }
-    assert_eq!(
-        stalled.len(),
-        34,
-        "all 34 silent connections must be established"
-    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use secretguard::ipc::send_ipc_request_uds;
+        use std::os::unix::net::UnixStream;
 
-    // While all 34 stalled connections remain open, verify an additional probe receives
-    // the overload rejection (-32000 / Server busy) within a bounded polling deadline.
-    let mut saw_overload = false;
-    let mut last_probe_resp = String::new();
-    for _ in 0..40 {
-        if let Ok(mut probe) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
-            let _ = probe.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = probe.set_write_timeout(Some(Duration::from_millis(500)));
-            let _ = probe.write_all(b"{\"type\":\"Authenticate\"}\n");
-            let _ = probe.flush();
-            let mut resp = String::new();
-            let _ = probe.read_to_string(&mut resp);
-            if resp.contains("-32000") && resp.contains("Server busy") {
-                saw_overload = true;
-                break;
-            }
-            if !resp.is_empty() {
-                last_probe_resp = resp;
-            }
+        let uds = Arc::clone(&server)
+            .start_uds_background()
+            .expect("start UDS ipc server");
+
+        // Saturate 16 worker threads + 16 queued slots with 34 silent stalled connections.
+        let mut stalled = Vec::with_capacity(34);
+        for _ in 0..34 {
+            let s = UnixStream::connect(uds.socket_path()).expect("connect stalled UDS IPC client");
+            stalled.push(s);
         }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_overload,
-        "expected -32000 / Server busy overload rejection while saturated, last: {}",
-        last_probe_resp
-    );
+        assert_eq!(
+            stalled.len(),
+            34,
+            "all 34 silent UDS connections must be established"
+        );
 
-    // Drop stalled connections so workers time out/drain and the pool recovers.
-    drop(stalled);
-
-    let auth_msg = IpcMessage::Authenticate {
-        token,
-        client_name: "secretguard-recovery".to_string(),
-        pid: std::process::id(),
-    };
-    let mut recovered = false;
-    for _ in 0..30 {
-        if let Ok(IpcMessage::AuthenticateResponse { authenticated, .. }) =
-            send_ipc_request(port, &auth_msg)
-        {
-            if authenticated {
-                recovered = true;
-                break;
+        // While all 34 stalled connections remain open, verify an additional probe receives
+        // the overload rejection (-32000 / Server busy) within a bounded polling deadline.
+        let mut saw_overload = false;
+        let mut last_probe_resp = String::new();
+        for _ in 0..40 {
+            if let Ok(mut probe) = UnixStream::connect(uds.socket_path()) {
+                let _ = probe.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = probe.set_write_timeout(Some(Duration::from_millis(500)));
+                let _ = probe.write_all(b"{\"type\":\"Authenticate\"}\n");
+                let _ = probe.flush();
+                let mut resp = String::new();
+                let _ = probe.read_to_string(&mut resp);
+                if resp.contains("-32000") && resp.contains("Server busy") {
+                    saw_overload = true;
+                    break;
+                }
+                if !resp.is_empty() {
+                    last_probe_resp = resp;
+                }
             }
+            thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(250));
+        assert!(
+            saw_overload,
+            "expected -32000 / Server busy overload rejection while saturated, last: {}",
+            last_probe_resp
+        );
+
+        // Drop stalled connections so workers drain EOF and the pool recovers.
+        drop(stalled);
+
+        let auth_msg = IpcMessage::Authenticate {
+            token,
+            client_name: "secretguard-recovery".to_string(),
+            pid: std::process::id(),
+        };
+        let mut recovered = false;
+        for _ in 0..30 {
+            if let Ok(IpcMessage::AuthenticateResponse { authenticated, .. }) =
+                send_ipc_request_uds(uds.socket_path(), &auth_msg)
+            {
+                if authenticated {
+                    recovered = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        assert!(
+            recovered,
+            "IpcServer UDS must recover and authenticate valid requests after saturation clears"
+        );
     }
-    assert!(
-        recovered,
-        "IpcServer must recover and authenticate valid requests after saturation clears"
-    );
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // Note: IpcServer::start_background spawns 1 listener + 16 worker threads that
+        // remain alive for the test binary lifetime (no shutdown channel).
+        let port = Arc::clone(&server)
+            .start_background()
+            .expect("start ipc server");
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        // Saturate 16 worker threads + 16 queued slots with 34 silent stalled connections.
+        let mut stalled = Vec::with_capacity(34);
+        for _ in 0..34 {
+            let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                .expect("connect stalled IPC client");
+            stalled.push(s);
+        }
+        assert_eq!(
+            stalled.len(),
+            34,
+            "all 34 silent connections must be established"
+        );
+
+        // While all 34 stalled connections remain open, verify an additional probe receives
+        // the overload rejection (-32000 / Server busy) within a bounded polling deadline.
+        let mut saw_overload = false;
+        let mut last_probe_resp = String::new();
+        for _ in 0..40 {
+            if let Ok(mut probe) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                let _ = probe.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = probe.set_write_timeout(Some(Duration::from_millis(500)));
+                let _ = probe.write_all(b"{\"type\":\"Authenticate\"}\n");
+                let _ = probe.flush();
+                let mut resp = String::new();
+                let _ = probe.read_to_string(&mut resp);
+                if resp.contains("-32000") && resp.contains("Server busy") {
+                    saw_overload = true;
+                    break;
+                }
+                if !resp.is_empty() {
+                    last_probe_resp = resp;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            saw_overload,
+            "expected -32000 / Server busy overload rejection while saturated, last: {}",
+            last_probe_resp
+        );
+
+        // Drop stalled connections so workers time out/drain and the pool recovers.
+        drop(stalled);
+
+        let auth_msg = IpcMessage::Authenticate {
+            token,
+            client_name: "secretguard-recovery".to_string(),
+            pid: std::process::id(),
+        };
+        let mut recovered = false;
+        for _ in 0..30 {
+            if let Ok(IpcMessage::AuthenticateResponse { authenticated, .. }) =
+                send_ipc_request(port, &auth_msg)
+            {
+                if authenticated {
+                    recovered = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        assert!(
+            recovered,
+            "IpcServer must recover and authenticate valid requests after saturation clears"
+        );
+    }
 }
 
 #[test]

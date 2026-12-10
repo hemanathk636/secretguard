@@ -1142,17 +1142,35 @@ pub fn validate_secure_path(path: &Path, is_file: bool) -> Result<(), String> {
 
         // 2. Validate target path on Windows (if existing) using handle-based inspection while ancestor handles are held
         let wide_target = win32::to_wide_null(&resolved_path);
-        let h_target = unsafe {
-            win32::CreateFileW(
-                wide_target.as_ptr(),
-                win32::GENERIC_READ | win32::READ_CONTROL,
-                win32::FILE_SHARE_READ,
-                std::ptr::null_mut(),
-                win32::OPEN_EXISTING,
-                win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
+        let share_mode = if is_file {
+            win32::FILE_SHARE_READ
+        } else {
+            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE
         };
+        let mut h_target = -1isize as *mut c_void;
+        let mut last_open_err = 0u32;
+        for attempt in 0..10 {
+            h_target = unsafe {
+                win32::CreateFileW(
+                    wide_target.as_ptr(),
+                    win32::GENERIC_READ | win32::READ_CONTROL,
+                    share_mode,
+                    std::ptr::null_mut(),
+                    win32::OPEN_EXISTING,
+                    win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h_target != (-1isize as *mut c_void) && !h_target.is_null() {
+                break;
+            }
+            last_open_err = unsafe { win32::GetLastError() };
+            if last_open_err == 32 && attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            break;
+        }
 
         if h_target != (-1isize as *mut c_void) && !h_target.is_null() {
             let mut file_info = win32::BY_HANDLE_FILE_INFORMATION::default();
@@ -1198,12 +1216,11 @@ pub fn validate_secure_path(path: &Path, is_file: bool) -> Result<(), String> {
             }
             val_res?;
         } else {
-            let err = unsafe { win32::GetLastError() };
-            if err != 2 && err != 3 {
+            if last_open_err != 2 && last_open_err != 3 {
                 return Err(format!(
                     "Security Error: Cannot inspect target '{}' (Win32 error: {}). Aborting to fail closed.",
                     resolved_path.display(),
-                    err
+                    last_open_err
                 ));
             }
         }
@@ -1612,29 +1629,41 @@ pub fn open_secure_file_for_read(path: &Path) -> Result<Option<fs::File>, String
 
         // WHILE ancestor handles are actively held (locking path against TOCTOU rename/delete), open target file handle
         let wide_target = win32::to_wide_null(&resolved_path);
-        let h_target = unsafe {
-            win32::CreateFileW(
-                wide_target.as_ptr(),
-                win32::GENERIC_READ | win32::READ_CONTROL,
-                win32::FILE_SHARE_READ,
-                std::ptr::null_mut(),
-                win32::OPEN_EXISTING,
-                win32::FILE_ATTRIBUTE_NORMAL
-                    | win32::FILE_FLAG_BACKUP_SEMANTICS
-                    | win32::FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
+        let mut h_target = -1isize as *mut c_void;
+        let mut last_open_err = 0u32;
+        for attempt in 0..10 {
+            h_target = unsafe {
+                win32::CreateFileW(
+                    wide_target.as_ptr(),
+                    win32::GENERIC_READ | win32::READ_CONTROL,
+                    win32::FILE_SHARE_READ,
+                    std::ptr::null_mut(),
+                    win32::OPEN_EXISTING,
+                    win32::FILE_ATTRIBUTE_NORMAL
+                        | win32::FILE_FLAG_BACKUP_SEMANTICS
+                        | win32::FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h_target != (-1isize as *mut c_void) && !h_target.is_null() {
+                break;
+            }
+            last_open_err = unsafe { win32::GetLastError() };
+            if last_open_err == 32 && attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            break;
+        }
 
         if h_target == (-1isize as *mut c_void) || h_target.is_null() {
-            let err = unsafe { win32::GetLastError() };
-            if err == 2 || err == 3 {
+            if last_open_err == 2 || last_open_err == 3 {
                 return Ok(None);
             }
             return Err(format!(
                 "Security Error: Failed to open target handle for '{}' (Win32 error: {}). Aborting.",
                 resolved_path.display(),
-                err
+                last_open_err
             ));
         }
 
@@ -3761,5 +3790,91 @@ SUBCOMMANDS:
             eprintln!("Unknown vault subcommand: '{}'", args[0]);
             process::exit(2);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{create_secure_file_exclusive, open_secure_file_for_read, validate_secure_path};
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn test_windows_transient_sharing_violation_recovery_and_persistent_fail_closed() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sg_vault_share_test_{}_{:x}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("test_secret.key");
+
+        {
+            let mut f = create_secure_file_exclusive(&target, 0o600).unwrap();
+            f.write_all(&[0x42; 32]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // 1. Transient exclusive holder released within the bounded retry window (~20ms) recovers.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(holder);
+        });
+        validate_secure_path(&target, true)
+            .expect("validate_secure_path should recover from transient sharing violation");
+        let _ = releaser.join();
+
+        let holder2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let releaser2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(holder2);
+        });
+        let opened = open_secure_file_for_read(&target)
+            .expect("open_secure_file_for_read should recover from transient sharing violation");
+        assert!(opened.is_some());
+        drop(opened);
+        let _ = releaser2.join();
+
+        // 2. Persistent exclusive holder exceeding the bounded retry window still fails closed with Win32 error 32.
+        let _persistent_holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let val_err = validate_secure_path(&target, true)
+            .expect_err("persistent sharing violation must fail closed in validate_secure_path");
+        assert!(
+            val_err.contains("Win32 error: 32"),
+            "expected Win32 error: 32, got: {}",
+            val_err
+        );
+        let open_err = open_secure_file_for_read(&target).expect_err(
+            "persistent sharing violation must fail closed in open_secure_file_for_read",
+        );
+        assert!(
+            open_err.contains("Win32 error: 32"),
+            "expected Win32 error: 32, got: {}",
+            open_err
+        );
+        drop(_persistent_holder);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
