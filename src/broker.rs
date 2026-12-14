@@ -292,7 +292,7 @@ pub fn validate_url_and_destination(url_str: &str) -> Result<ValidatedDestinatio
 }
 
 /// Internal destination validator with offline mock tolerance for network-isolated unit testing
-pub fn validate_destination_internal(
+fn validate_destination_internal(
     url_str: &str,
     is_offline_mock: bool,
 ) -> Result<ValidatedDestination, String> {
@@ -376,6 +376,17 @@ pub fn validate_destination_internal(
         ));
     }
 
+    if is_offline_mock {
+        // In offline mock simulations without real network I/O, lexical/IP/domain SSRF checks
+        // above still apply without depending on runner DNS or sinkhole resolvers.
+        return Ok(ValidatedDestination {
+            host: host.to_string(),
+            port,
+            pinned_ip: None,
+            is_mock: true,
+        });
+    }
+
     let socket_addr_str = format!("{}:{}", host, port);
     match socket_addr_str.to_socket_addrs() {
         Ok(addrs) => {
@@ -405,22 +416,10 @@ pub fn validate_destination_internal(
                 is_mock: false,
             })
         }
-        Err(e) => {
-            if is_offline_mock {
-                // In offline unit test simulations without internet, permit public domain mock execution
-                Ok(ValidatedDestination {
-                    host: host.to_string(),
-                    port,
-                    pinned_ip: None,
-                    is_mock: true,
-                })
-            } else {
-                Err(format!(
-                    "Security Violation: DNS resolution failed for destination '{}': {} (Fail-Closed SSRF Protection).",
-                    host, e
-                ))
-            }
-        }
+        Err(e) => Err(format!(
+            "Security Violation: DNS resolution failed for destination '{}': {} (Fail-Closed SSRF Protection).",
+            host, e
+        )),
     }
 }
 
@@ -1884,5 +1883,56 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_ssrf_production_and_offline_mock_boundaries() {
+        let ssrf_vectors = [
+            "https://127.0.0.1/secret",
+            "https://10.0.0.1/secret",
+            "https://192.168.1.1/secret",
+            "https://[::1]/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://service.internal/api",
+            "https://printer.local/api",
+            "https://localhost/api",
+            "https://user@api.github.com/user",
+            "https://user%40api.github.com/user",
+            "https://api.github.com\\evil/user",
+            "https://0x7f000001/secret",
+        ];
+
+        for bad in ssrf_vectors {
+            assert!(
+                validate_url_and_destination(bad).is_err(),
+                "production SSRF validator must reject {}",
+                bad
+            );
+            assert!(
+                validate_destination_internal(bad, true).is_err(),
+                "offline mock validator must still reject SSRF vector {}",
+                bad
+            );
+        }
+
+        // Production mode fails closed on unresolvable DNS
+        assert!(
+            validate_url_and_destination("https://nonexistent.invalid/api").is_err(),
+            "production mode must fail closed on DNS failure"
+        );
+
+        // Offline mock mode permits public/mock destinations without DNS resolution or network I/O
+        for mock_ok in [
+            "https://api.github.com/repos/org/repo/pulls",
+            "https://nonexistent.invalid/offline-mock",
+            "mock://api.github.com/test",
+            "test://api.github.com/test",
+        ] {
+            let dest = validate_destination_internal(mock_ok, true)
+                .unwrap_or_else(|e| panic!("offline mock should allow {}: {}", mock_ok, e));
+            assert!(dest.is_mock);
+            assert!(dest.pinned_ip.is_none());
+        }
     }
 }

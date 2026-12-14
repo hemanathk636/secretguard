@@ -128,6 +128,8 @@ class TestInstallPs1Security(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=30,
                 )
 
@@ -150,7 +152,7 @@ class TestInstallPs1Security(unittest.TestCase):
                 inst_dir,
                 pinned_pubkey=DUMMY_PUBKEY,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(proc.returncode, 0, (proc.stderr or "") + (proc.stdout or ""))
             self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard.exe")))
             self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
 
@@ -248,7 +250,7 @@ class TestInstallPs1Security(unittest.TestCase):
                 extra_env={"SECRETGUARD_VERSION": "v1.0.0-rc-1"},
                 pinned_pubkey=DUMMY_PUBKEY,
             )
-            self.assertEqual(proc_rc.returncode, 0, proc_rc.stderr + proc_rc.stdout)
+            self.assertEqual(proc_rc.returncode, 0, (proc_rc.stderr or "") + (proc_rc.stdout or ""))
             self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard.exe")))
 
     def test_fails_closed_on_404_without_cargo_install_fallback(self):
@@ -433,6 +435,8 @@ class TestInstallShSecurity(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
 
@@ -543,7 +547,7 @@ class TestInstallShSecurity(unittest.TestCase):
                 extra_env={"SECRETGUARD_VERSION": "v1.0.0-rc-1"},
                 pinned_pubkey=DUMMY_PUBKEY,
             )
-            self.assertEqual(proc_rc.returncode, 0, proc_rc.stderr + proc_rc.stdout)
+            self.assertEqual(proc_rc.returncode, 0, (proc_rc.stderr or "") + (proc_rc.stdout or ""))
             self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard")))
 
     def test_fails_closed_on_404_checksum_gh_or_minisign_failures(self):

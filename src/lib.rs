@@ -597,7 +597,9 @@ impl SecretGuardEngine {
                     .filter(|(val, _, _)| !self.is_token_whitelisted(val))
                     .collect();
                 let lower = decoded_norm.to_lowercase();
-                let is_basic_auth = if let Some((user, pass)) = decoded_str.split_once(':') {
+                let is_basic_auth = if let Some((user, pass)) =
+                    extract_basic_auth_pair(&encoded_str, &decoded_norm)
+                {
                     !user.is_empty()
                         && !pass.is_empty()
                         && !user.contains(char::is_whitespace)
@@ -605,7 +607,7 @@ impl SecretGuardEngine {
                         && !user.contains('/')
                         && !user.contains('<')
                         && (pass.len() >= 6
-                            || scan_contextual_entropy(pass)
+                            || scan_contextual_entropy(&pass)
                                 .into_iter()
                                 .any(|(val, _, _)| !self.is_token_whitelisted(&val)))
                         && (lower.contains("pass") || lower.contains("secret") || {
@@ -682,5 +684,156 @@ impl SecretGuardEngine {
 impl Default for SecretGuardEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme.chars().enumerate().all(|(i, c)| {
+            if i == 0 {
+                c.is_ascii_alphabetic()
+            } else {
+                c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+            }
+        })
+}
+
+/// Extracts a `(user, pass)` pair for Basic Auth inspection while distinguishing
+/// URL scheme delimiters (`scheme://`) and host:port authorities from `user:pass`.
+/// Evaluates unencoded delimiters on `encoded` when it has a `scheme://` prefix so
+/// percent-encoded `/`, `?`, `#`, and `@` in userinfo are preserved.
+fn extract_basic_auth_pair(encoded: &str, decoded_norm: &str) -> Option<(String, String)> {
+    if let Some((scheme, raw_rest)) = encoded.split_once("://") {
+        if is_valid_url_scheme(scheme) {
+            let raw_authority = raw_rest.split(['/', '?', '#']).next().unwrap_or("");
+            let decoded_auth = encoding::decode_url_percent(raw_authority)
+                .unwrap_or_else(|| raw_authority.to_string());
+            let clean_auth = if contains_evasion_seq(&decoded_auth) {
+                strip_evasion_seqs_with_map(&decoded_auth).0
+            } else {
+                decoded_auth
+            };
+            let userinfo = clean_auth.rsplit_once('@').map(|(u, _)| u)?;
+            return userinfo
+                .split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string()));
+        }
+    }
+    if let Some((scheme, rest)) = decoded_norm.split_once("://") {
+        if is_valid_url_scheme(scheme) {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let userinfo = authority.rsplit_once('@').map(|(u, _)| u)?;
+            return userinfo
+                .split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string()));
+        }
+    }
+    decoded_norm
+        .split_once(':')
+        .map(|(u, p)| (u.to_string(), p.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+            let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+            out.push(TABLE[b0 >> 2] as char);
+            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[b2 & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn test_encoded_basic_auth_distinguishes_url_schemes_from_credentials() {
+        let engine = SecretGuardEngine::new();
+
+        // Percent-encoded URL fixtures with auth/basic context must not trigger Basic Auth
+        let benign_urls = [
+            "auth test: https://user%40api.github.com/user",
+            "basic ssrf check: http://user%40example.com:8080/path?q=1",
+            "auth port check: https://example.com%3A8443/path",
+        ];
+        for sample in benign_urls {
+            let res = engine.scan_and_sanitize(sample);
+            assert!(
+                !res.has_secret,
+                "percent-encoded URL without user:pass must not trigger secret detection: {} -> {:?}",
+                sample, res.matched_rules
+            );
+        }
+
+        // Genuine encoded user:pass credentials constructed dynamically at runtime
+        // to avoid committing literal encoded secrets in source code
+        let user = "alice";
+        let pw = ["super", "secret_pass1"].concat();
+        let colon = "%3A";
+        let at = "%40";
+        let pct_slash = "%2F";
+        let pct_q = "%3F";
+        let pct_h = "%23";
+        let b64 = test_encode_b64(format!("{}:{}", user, pw).as_bytes());
+        let encoded_creds = [
+            format!("Authorization: Basic {}", b64),
+            format!("auth={}{}{}", user, colon, pw),
+            format!(
+                "auth_url=https://{}{}{}{}api.github.com/user",
+                user, colon, pw, at
+            ),
+            format!(
+                "auth_email_user=https://{}{}example.com{}{}{}api.github.com/user",
+                user, at, colon, pw, at
+            ),
+            format!(
+                "auth_at_pass=https://{}{}p{}ssword123{}api.github.com/user",
+                user, colon, at, at
+            ),
+            format!(
+                "auth_slash_pass=https://{}{}super{}secret_pass1{}api.github.com/user",
+                user, colon, pct_slash, at
+            ),
+            format!(
+                "auth_query_pass=https://{}{}super{}secret_pass1{}api.github.com/user",
+                user, colon, pct_q, at
+            ),
+            format!(
+                "auth_hash_pass=https://{}{}super{}secret_pass1{}api.github.com/user",
+                user, colon, pct_h, at
+            ),
+            format!(
+                "auth={}{}http{}{}{}supersecret1",
+                user, colon, colon, pct_slash, pct_slash
+            ),
+        ];
+        for sample in &encoded_creds {
+            let res = engine.scan_and_sanitize(sample);
+            assert!(
+                res.has_secret,
+                "encoded Basic Auth credential must be detected: {}",
+                sample
+            );
+            assert!(
+                res.sanitized_text.contains("[REDACTED_ENCODED_SECRET]"),
+                "encoded Basic Auth credential must be redacted: {}",
+                res.sanitized_text
+            );
+        }
     }
 }
