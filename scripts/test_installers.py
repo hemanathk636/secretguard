@@ -91,7 +91,9 @@ class TestInstallPs1Security(unittest.TestCase):
         with _LocalReleaseServer(serve_dir) as base_url:
             env = os.environ.copy()
             sys_root = os.environ.get("SystemRoot", r"C:\Windows")
-            env["PATH"] = f"{mock_bin};{sys_root}\\System32;{sys_root}\\System32\\WindowsPowerShell\\v1.0"
+            ps_dir = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0")
+            env["PATH"] = f"{mock_bin};{sys_root}\\System32;{ps_dir}"
+            env["PSModulePath"] = os.path.join(ps_dir, "Modules")
             env["SECRETGUARD_INSTALL_DIR"] = install_dir
             env["SECRETGUARD_RELEASE_BASE_URL"] = base_url
             env["SECRETGUARD_RELEASE_API_URL"] = f"{base_url}/latest.json"
@@ -118,7 +120,7 @@ class TestInstallPs1Security(unittest.TestCase):
 
                 return subprocess.run(
                     [
-                        "powershell.exe",
+                        os.path.join(ps_dir, "powershell.exe"),
                         "-NoProfile",
                         "-ExecutionPolicy",
                         "Bypass",
@@ -396,8 +398,8 @@ class TestInstallShSecurity(unittest.TestCase):
 
             # Isolate PATH to mock_bin + required POSIX tools so host gh/minisign never leak into missing-tool tests.
             for tool in (
-                "bash", "curl", "tar", "sha256sum", "shasum", "grep", "awk",
-                "sed", "tr", "mktemp", "chmod", "mv", "uname", "rm", "mkdir", "cat", "head",
+                "bash", "curl", "tar", "gzip", "gunzip", "sha256sum", "shasum", "grep",
+                "awk", "sed", "tr", "mktemp", "chmod", "mv", "uname", "rm", "mkdir", "cat", "head",
             ):
                 found = shutil.which(tool)
                 if found:
