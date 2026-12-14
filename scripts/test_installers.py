@@ -12,12 +12,16 @@ over SHA256SUMS are mandatory with zero single-layer downgrade paths), and verif
 import functools
 import hashlib
 import http.server
+import io
 import json
 import os
+import platform
 import shutil
 import socketserver
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -328,6 +332,276 @@ class TestInstallPs1Security(unittest.TestCase):
             )
             self.assertNotEqual(proc4.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
+
+
+def _unix_tarball_name() -> str:
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    if sys_name == "linux":
+        target = "aarch64-unknown-linux-gnu" if mach in ("aarch64", "arm64") else "x86_64-unknown-linux-gnu"
+    elif sys_name == "darwin":
+        target = "aarch64-apple-darwin" if mach in ("aarch64", "arm64") else "x86_64-apple-darwin"
+    else:
+        target = f"{mach}-{sys_name}"
+    return f"secretguard-{target}.tar.gz"
+
+
+def _build_unix_tar_fixture(tag_dir: str, archive_name: str) -> str:
+    os.makedirs(tag_dir, exist_ok=True)
+    tar_path = os.path.join(tag_dir, archive_name)
+    payload = b"#!/usr/bin/env bash\necho synthetic-secretguard\n"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        info = tarfile.TarInfo(name="secretguard")
+        info.size = len(payload)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(payload))
+    with open(tar_path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    with open(tar_path + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{digest}  {archive_name}\n")
+    with open(os.path.join(tag_dir, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{digest}  {archive_name}\n")
+    with open(os.path.join(tag_dir, "SHA256SUMS.minisig"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("untrusted comment: mock\nAAAA\ntrusted comment: mock\nBBBB\n")
+    return digest
+
+
+def _write_sh_shim(bin_dir: str, name: str, body: str) -> None:
+    path = os.path.join(bin_dir, name)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("#!/usr/bin/env bash\n" + body)
+    os.chmod(path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash required")
+class TestInstallShSecurity(unittest.TestCase):
+    """Control-flow and fail-closed E2E tests for install.sh using disposable test pubkey & mocked shims."""
+
+    def _run_sh(
+        self,
+        serve_dir: str,
+        mock_bin: str,
+        install_dir: str,
+        extra_env: dict[str, str] | None = None,
+        pinned_pubkey: str | None = None,
+    ) -> subprocess.CompletedProcess:
+        with _LocalReleaseServer(serve_dir) as base_url, tempfile.TemporaryDirectory() as run_tmp:
+            clean_bin = os.path.join(run_tmp, "clean_bin")
+            fake_home = os.path.join(run_tmp, "home")
+            os.makedirs(clean_bin, exist_ok=True)
+            os.makedirs(fake_home, exist_ok=True)
+            os.makedirs(install_dir, exist_ok=True)
+
+            # Isolate PATH to mock_bin + required POSIX tools so host gh/minisign never leak into missing-tool tests.
+            for tool in (
+                "bash", "curl", "tar", "sha256sum", "shasum", "grep", "awk",
+                "sed", "tr", "mktemp", "chmod", "mv", "uname", "rm", "mkdir", "cat", "head",
+            ):
+                found = shutil.which(tool)
+                if found:
+                    dst = os.path.join(clean_bin, tool)
+                    if not os.path.exists(dst):
+                        os.symlink(found, dst)
+
+            env = {
+                "PATH": f"{mock_bin}:{clean_bin}",
+                "HOME": fake_home,
+                "TMPDIR": run_tmp,
+                "INSTALL_DIR": install_dir,
+                "SECRETGUARD_RELEASE_BASE_URL": base_url,
+                "SECRETGUARD_RELEASE_API_URL": f"{base_url}/latest.json",
+            }
+            if extra_env:
+                env.update(extra_env)
+
+            script_path = INSTALL_SH
+            if pinned_pubkey is not None:
+                with open(INSTALL_SH, "r", encoding="utf-8") as f:
+                    src = f.read()
+                patched = src.replace(
+                    'PINNED_MINISIGN_PUBKEY=""',
+                    f'PINNED_MINISIGN_PUBKEY="{pinned_pubkey}"',
+                    1,
+                )
+                self.assertNotEqual(patched, src, "Failed to patch PINNED_MINISIGN_PUBKEY")
+                script_path = os.path.join(run_tmp, "install_pinned.sh")
+                with open(script_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(patched)
+
+            return subprocess.run(
+                ["bash", script_path],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    def test_valid_dual_layer_install_succeeds(self):
+        archive = _unix_tarball_name()
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            _build_unix_tar_fixture(os.path.join(serve, "v1.2.3"), archive)
+            with open(os.path.join(serve, "latest.json"), "w", encoding="utf-8") as f:
+                json.dump({"tag_name": "v1.2.3"}, f)
+            _write_sh_shim(mock_bin, "gh", "exit 0\n")
+            _write_sh_shim(mock_bin, "minisign", "exit 0\n")
+            _write_sh_shim(mock_bin, "cargo", f'touch "{tmp}/cargo_called"\nexit 0\n')
+
+            proc = self._run_sh(serve, mock_bin, inst_dir, pinned_pubkey=DUMMY_PUBKEY)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            installed = os.path.join(inst_dir, "secretguard")
+            self.assertTrue(os.path.isfile(installed))
+            self.assertTrue(os.access(installed, os.X_OK))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
+
+    def test_unconfigured_env_override_and_missing_tools_fail_closed(self):
+        archive = _unix_tarball_name()
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            _build_unix_tar_fixture(os.path.join(serve, "v1.2.3"), archive)
+            _write_sh_shim(mock_bin, "gh", "exit 0\n")
+            _write_sh_shim(mock_bin, "minisign", "exit 0\n")
+            _write_sh_shim(mock_bin, "cargo", f'touch "{tmp}/cargo_called"\nexit 0\n')
+
+            # Unconfigured real install.sh fails closed even when SECRETGUARD_MINISIGN_PUBKEY is set
+            proc1 = self._run_sh(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+            )
+            self.assertNotEqual(proc1.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+
+            # Pinned install.sh rejects SECRETGUARD_MINISIGN_PUBKEY override
+            proc1b = self._run_sh(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                pinned_pubkey=DUMMY_PUBKEY,
+            )
+            self.assertNotEqual(proc1b.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+
+            # Missing minisign fails closed
+            os.remove(os.path.join(mock_bin, "minisign"))
+            proc2 = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc2.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+
+            # Missing gh fails closed
+            _write_sh_shim(mock_bin, "minisign", "exit 0\n")
+            os.remove(os.path.join(mock_bin, "gh"))
+            proc3 = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc3.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
+
+    def test_fails_closed_on_api_invalid_tags_and_supports_prerelease(self):
+        archive = _unix_tarball_name()
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            _build_unix_tar_fixture(os.path.join(serve, "v1.0.0"), archive)
+            _write_sh_shim(mock_bin, "gh", "exit 0\n")
+            _write_sh_shim(mock_bin, "minisign", "exit 0\n")
+
+            # Missing latest.json must not fall back to v1.0.0
+            proc1 = self._run_sh(serve, mock_bin, inst_dir, pinned_pubkey=DUMMY_PUBKEY)
+            self.assertNotEqual(proc1.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+
+            for bad_tag in ("V1.0.0", "v1.0.0\n", "v1.0.0\nevil", "v1.0.0\r", "main", "v1.0.0;calc", "v1.0.0.1", "v1.0.0+meta", "v1.0.0 rc1"):
+                proc_tag = self._run_sh(
+                    serve,
+                    mock_bin,
+                    inst_dir,
+                    extra_env={"SECRETGUARD_VERSION": bad_tag},
+                    pinned_pubkey=DUMMY_PUBKEY,
+                )
+                self.assertNotEqual(proc_tag.returncode, 0, f"Tag {bad_tag!r} should be rejected")
+                self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+
+            _build_unix_tar_fixture(os.path.join(serve, "v1.0.0-rc-1"), archive)
+            proc_rc = self._run_sh(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.0.0-rc-1"},
+                pinned_pubkey=DUMMY_PUBKEY,
+            )
+            self.assertEqual(proc_rc.returncode, 0, proc_rc.stderr + proc_rc.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard")))
+
+    def test_fails_closed_on_404_checksum_gh_or_minisign_failures(self):
+        archive = _unix_tarball_name()
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            tag_dir = os.path.join(serve, "v1.2.3")
+            digest = _build_unix_tar_fixture(tag_dir, archive)
+            _write_sh_shim(mock_bin, "cargo", f'touch "{tmp}/cargo_called"\nexit 0\n')
+
+            # 1. 404 -> fail closed, no cargo fallback
+            _write_sh_shim(mock_bin, "gh", "exit 0\n")
+            _write_sh_shim(mock_bin, "minisign", "exit 0\n")
+            proc_404 = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v9.9.9"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc_404.returncode, 0)
+
+            # 2. Checksum mismatch -> fail closed
+            sha_path = os.path.join(tag_dir, f"{archive}.sha256")
+            with open(sha_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(f"{'0' * 64}  {archive}\n")
+            proc_cs = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc_cs.returncode, 0)
+            with open(sha_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(f"{digest}  {archive}\n")
+
+            # 3. gh fails while minisign succeeds -> fail closed
+            _write_sh_shim(mock_bin, "gh", "exit 1\n")
+            proc_gh = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc_gh.returncode, 0)
+
+            # 4. minisign fails while gh succeeds -> fail closed
+            _write_sh_shim(mock_bin, "gh", "exit 0\n")
+            _write_sh_shim(mock_bin, "minisign", "exit 1\n")
+            proc_ms = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc_ms.returncode, 0)
+
+            # 5. Duplicate SHA256SUMS entry -> fail closed
+            _write_sh_shim(mock_bin, "minisign", "exit 0\n")
+            with open(os.path.join(tag_dir, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(f"{digest}  {archive}\n{digest}  {archive}\n")
+            proc_dup = self._run_sh(
+                serve, mock_bin, inst_dir, extra_env={"SECRETGUARD_VERSION": "v1.2.3"}, pinned_pubkey=DUMMY_PUBKEY
+            )
+            self.assertNotEqual(proc_dup.returncode, 0)
+
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
 
 
 class TestUnixScriptHardeningContracts(unittest.TestCase):

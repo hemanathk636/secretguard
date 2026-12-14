@@ -5,7 +5,24 @@ SCRIPT_UNDER_TEST="$(cd "$(dirname "$0")" && pwd)/setup_action_binary.sh"
 TEST_ROOT="$(mktemp -d "/tmp/sg-action-test-XXXXXX")"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
-TARBALL="secretguard-x86_64-unknown-linux-gnu.tar.gz"
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS" in
+  Linux)
+    TARBALL="secretguard-x86_64-unknown-linux-gnu.tar.gz"
+    ;;
+  Darwin)
+    if [ "$ARCH" = "arm64" ]; then
+      TARBALL="secretguard-aarch64-apple-darwin.tar.gz"
+    else
+      TARBALL="secretguard-x86_64-apple-darwin.tar.gz"
+    fi
+    ;;
+  *)
+    echo "Unsupported OS for test_setup_action_binary.sh: $OS" >&2
+    exit 1
+    ;;
+esac
 FIXTURE_DIR="${TEST_ROOT}/fixtures"
 mkdir -p "$FIXTURE_DIR/src"
 
@@ -20,7 +37,14 @@ exit 0
 EOF
 chmod +x "$FIXTURE_DIR/src/secretguard"
 tar -czf "${FIXTURE_DIR}/${TARBALL}" -C "$FIXTURE_DIR/src" secretguard
-VALID_SHA="$(sha256sum "${FIXTURE_DIR}/${TARBALL}" | awk '{print $1}')"
+if command -v sha256sum >/dev/null 2>&1; then
+  VALID_SHA="$(sha256sum "${FIXTURE_DIR}/${TARBALL}" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  VALID_SHA="$(shasum -a 256 "${FIXTURE_DIR}/${TARBALL}" | awk '{print $1}')"
+else
+  echo "Neither sha256sum nor shasum found" >&2
+  exit 1
+fi
 printf '%s  %s\n' "$VALID_SHA" "$TARBALL" > "${FIXTURE_DIR}/${TARBALL}.sha256"
 
 run_case() {
@@ -231,8 +255,13 @@ case_missing_gh() {
 case_dir="${TEST_ROOT}/case_missing_gh_isolated"
 mkdir -p "${case_dir}/mock_bin" "${case_dir}/runner_tmp" "${case_dir}/cwd"
 TEST_CASE_DIR="$case_dir" TEST_MOCK_BIN="${case_dir}/mock_bin" write_mock_curl 200 "${FIXTURE_DIR}/${TARBALL}" 200 "${FIXTURE_DIR}/${TARBALL}.sha256"
-for tool in awk tr grep sha256sum mktemp rm mkdir uname bash cat cp chmod; do
+for tool in awk tr grep mktemp rm mkdir uname bash cat cp chmod; do
   ln -sf "$(command -v "$tool")" "${case_dir}/mock_bin/${tool}"
+done
+for hash_tool in sha256sum shasum; do
+  if command -v "$hash_tool" >/dev/null 2>&1; then
+    ln -sf "$(command -v "$hash_tool")" "${case_dir}/mock_bin/${hash_tool}"
+  fi
 done
 set +e
 (

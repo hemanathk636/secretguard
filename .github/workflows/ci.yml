@@ -54,6 +54,25 @@ jobs:
       - name: Run Codebase Scanner (secretguard scan Cargo.toml)
         run: cargo run --locked -- scan Cargo.toml
 
+      - name: Run Release Packaging, Evidence & Installer Tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -B scripts/test_package_release.py
+          python -B scripts/test_release_evidence.py
+          python -B scripts/test_installers.py
+
+      - name: Run Release Packaging, Evidence, Installer & Action Tests (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install.sh
+          python3 -B scripts/test_package_release.py
+          python3 -B scripts/test_release_evidence.py
+          python3 -B scripts/test_installers.py
+          bash scripts/test_setup_action_binary.sh
+
   supply-chain:
     name: Dependency & License Audit (cargo-audit + cargo-deny)
     runs-on: ubuntu-latest
