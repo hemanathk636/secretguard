@@ -1,0 +1,175 @@
+name: Apple Silicon Native Validation (Optional)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-arm64:
+    name: Native Apple Silicon Validation (arm64)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Assert native Apple Silicon (arm64) runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          OS_NAME="$(uname -s)"
+          ARCH_NAME="$(uname -m)"
+          echo "Runner OS: ${OS_NAME}"
+          echo "Runner Arch: ${ARCH_NAME}"
+          if [ "${OS_NAME}" != "Darwin" ] || [ "${ARCH_NAME}" != "arm64" ]; then
+            echo "::error::Expected native Darwin arm64 runner, got ${OS_NAME}/${ARCH_NAME}; failing closed."
+            exit 1
+          fi
+          sw_vers
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (1.100.0 + aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-apple-darwin
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy linter (-D warnings)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run Full Workspace Test Suite (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/arm64-logs"
+          cargo test --all --locked -- --test-threads=1 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/cargo-test.log"
+
+      - name: Run Release Packaging, Evidence, Installer & Setup-Action Tests (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/arm64-logs"
+          if ! python3 -c "import cryptography" 2>/dev/null; then
+            python3 -m pip install --quiet "cryptography>=42.0.0"
+          fi
+          bash -n install.sh
+          python3 -B scripts/test_package_release.py 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/test_package_release.log"
+          python3 -B scripts/test_release_evidence.py 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/test_release_evidence.log"
+          python3 -B scripts/test_installers.py 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/test_installers.log"
+          bash scripts/test_setup_action_binary.sh 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/test_setup_action_binary.log"
+
+      - name: Verify install.sh selects aarch64-apple-darwin on native arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/arm64-logs"
+          DISPATCH_DIR="${RUNNER_TEMP}/arm64-inst-dispatch"
+          rm -rf "${DISPATCH_DIR}"
+          mkdir -p "${DISPATCH_DIR}"
+          set +e
+          DISPATCH_OUT="$(
+            INSTALL_DIR="${DISPATCH_DIR}" \
+            SECRETGUARD_VERSION="v0.0.0-arm64" \
+            SECRETGUARD_RELEASE_BASE_URL="http://127.0.0.1:9/unused" \
+            SECRETGUARD_RELEASE_API_URL="http://127.0.0.1:9/latest.json" \
+            bash install.sh 2>&1
+          )"
+          INSTALL_RC=$?
+          set -e
+          printf '%s\n' "${DISPATCH_OUT}" | tee "${RUNNER_TEMP}/arm64-logs/install-dispatch.log"
+          if [ "${INSTALL_RC}" -eq 0 ]; then
+            echo "::error::install.sh unexpectedly succeeded against closed local endpoint."
+            exit 1
+          fi
+          if ! printf '%s\n' "${DISPATCH_OUT}" | grep -q "Downloading SecretGuard (aarch64-apple-darwin) v0.0.0-arm64\.\.\."; then
+            echo "::error::install.sh did not dispatch aarch64-apple-darwin on native arm64."
+            exit 1
+          fi
+          if [ -e "${DISPATCH_DIR}/secretguard" ]; then
+            echo "::error::install.sh left binary behind after failed download."
+            exit 1
+          fi
+          rm -rf "${DISPATCH_DIR}"
+
+      - name: Build native ARM64 release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/arm64-logs"
+          cargo build --locked --release --target aarch64-apple-darwin
+          BIN_PATH="target/aarch64-apple-darwin/release/secretguard"
+          file "${BIN_PATH}" 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/binary-arch.log"
+          if ! file "${BIN_PATH}" | grep -q "Mach-O 64-bit executable arm64"; then
+            echo "::error::Release binary is not a Mach-O 64-bit arm64 executable."
+            exit 1
+          fi
+
+      - name: Execute native ARM64 binary smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/arm64-logs"
+          BIN_PATH="./target/aarch64-apple-darwin/release/secretguard"
+          "${BIN_PATH}" doctor 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/smoke-doctor.log"
+
+          SMOKE_DIR="${RUNNER_TEMP}/arm64-smoke"
+          mkdir -p "${SMOKE_DIR}"
+          printf 'service_name = "secretguard-arm64-smoke"\n' > "${SMOKE_DIR}/clean.toml"
+          "${BIN_PATH}" scan "${SMOKE_DIR}/clean.toml" 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/smoke-scan-clean.log"
+
+          # Disposable synthetic secret constructed at runtime (never committed)
+          SYNTH_PREFIX="ghp_"
+          SYNTH_BODY="abcdefghijklmnopqrstuvwxyz0123456789"
+          printf 'TOKEN=%s%s\n' "${SYNTH_PREFIX}" "${SYNTH_BODY}" > "${SMOKE_DIR}/fixture.env"
+          set +e
+          "${BIN_PATH}" scan "${SMOKE_DIR}/fixture.env" 2>&1 | tee "${RUNNER_TEMP}/arm64-logs/smoke-scan-fixture.log"
+          SCAN_RC=$?
+          set -e
+          rm -rf "${SMOKE_DIR}"
+          if [ "${SCAN_RC}" -eq 0 ]; then
+            echo "::error::Native arm64 binary failed to detect disposable synthetic secret fixture."
+            exit 1
+          fi
+          if ! grep -qiE "secret|credential|detected|found" "${RUNNER_TEMP}/arm64-logs/smoke-scan-fixture.log"; then
+            echo "::error::Native arm64 scanner exited non-zero without reporting secret detection."
+            exit 1
+          fi
+
+      - name: Record environment & validation summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/arm64-logs"
+          OS_VER="$(sw_vers -productName 2>/dev/null || uname -s) $(sw_vers -productVersion 2>/dev/null || uname -r) ($(sw_vers -buildVersion 2>/dev/null || echo 'unknown'))"
+          RUST_VER="$(rustc --version 2>/dev/null || echo 'unavailable')"
+          {
+            echo "### Apple Silicon Native Validation Summary"
+            echo ""
+            echo "- **Commit SHA:** \`${GITHUB_SHA}\`"
+            echo "- **Architecture:** \`$(uname -m)\`"
+            echo "- **OS Version:** \`${OS_VER}\`"
+            echo "- **Rust Version:** \`${RUST_VER}\`"
+          } | tee "${RUNNER_TEMP}/arm64-logs/environment.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload native ARM64 validation logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arm64-validation-logs-${{ github.run_id }}
+          path: ${{ runner.temp }}/arm64-logs/
+          retention-days: 7
