@@ -405,6 +405,17 @@ struct ScanState {
     skipped_details: Vec<String>,
 }
 
+/// Validates a PEM header/footer label (`-----BEGIN <label>-----`), rejecting empty labels,
+/// leading/trailing spaces, regex metacharacters, control characters, and non-ASCII bytes.
+fn is_valid_pem_label(pem_type: &[u8]) -> bool {
+    !pem_type.is_empty()
+        && !pem_type.starts_with(b" ")
+        && !pem_type.ends_with(b" ")
+        && pem_type
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+}
+
 /// Finds byte ranges `(start, end)` of complete private-key PEM blocks in `text`.
 pub fn find_multiline_pem_blocks(text: &str) -> Vec<(usize, usize)> {
     if !text.contains("-----BEGIN ") {
@@ -436,6 +447,11 @@ pub fn find_multiline_pem_blocks(text: &str) -> Vec<(usize, usize)> {
         };
         let pem_type = &header_rest[..rel_header_end];
         let content_start = start + 11 + rel_header_end + 5;
+
+        if !is_valid_pem_label(pem_type) {
+            search_pos = start + 11;
+            continue;
+        }
 
         let mut end_marker = Vec::with_capacity(9 + pem_type.len() + 5);
         end_marker.extend_from_slice(b"-----END ");
@@ -1917,5 +1933,116 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_pem_label_validation_rejects_regex_and_malformed_while_preserving_genuine_pems() {
+        let engine = SecretGuardEngine::new();
+        let pem_begin = ["-----", "BEGIN "].concat();
+        let pem_end = ["-----", "END "].concat();
+        let dashes = "-----";
+
+        // A. Exact false-positive regression from scripts/package_release.py:50-55
+        let regex_sample = format!(
+            "PRIVATE_KEY_HEADER_RE = re.compile(\n    r\"{}(?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY{}\"\n)\n\
+             PRIVATE_KEY_END_RE = re.compile(\n    r\"{}(?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY{}\"\n)\n",
+            pem_begin, dashes, pem_end, dashes
+        );
+        assert!(find_multiline_pem_blocks(&regex_sample).is_empty());
+
+        // B. Genuine private-key detection across all standard PEM labels
+        for label in [
+            "PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ] {
+            let pem = format!(
+                "{}{}{}\nMIIEowIBAAKCAQEAtest\n{}{}{}\n",
+                pem_begin, label, dashes, pem_end, label, dashes
+            );
+            assert_eq!(
+                find_multiline_pem_blocks(&pem).len(),
+                1,
+                "genuine PEM label '{}' must be detected",
+                label
+            );
+        }
+
+        // C. Commented, indented, quoted, multiple, and mixed regex + genuine PEM blocks
+        let mixed = format!(
+            "{}\n# {}{}{}\n# MIIE\n# {}{}{}\n    {}{}{}\n    MIIE\n    {}{}{}\n\"{}EC PRIVATE KEY{}\\nMIIE\\n{}EC PRIVATE KEY{}\"\n",
+            regex_sample,
+            pem_begin, "RSA PRIVATE KEY", dashes, pem_end, "RSA PRIVATE KEY", dashes,
+            pem_begin, "DSA PRIVATE KEY", dashes, pem_end, "DSA PRIVATE KEY", dashes,
+            pem_begin, dashes, pem_end, dashes
+        );
+        assert_eq!(find_multiline_pem_blocks(&mixed).len(), 3);
+
+        // D. Malformed inputs and parser boundaries (never skip a subsequent genuine block)
+        let bad_labels = [
+            "",
+            " PRIVATE KEY",
+            "PRIVATE KEY ",
+            "(?:RSA )?PRIVATE KEY",
+            "PRIVATE[KEY]",
+            "PRIVATE.*KEY",
+            "PRIVATE\u{00e9}KEY",
+            "PRIVATE\x07KEY",
+        ];
+        for bad in bad_labels {
+            let malformed = format!(
+                "{}{}{}\nMIIE\n{}{}{}\n",
+                pem_begin, bad, dashes, pem_end, bad, dashes
+            );
+            assert!(
+                find_multiline_pem_blocks(&malformed).is_empty(),
+                "malformed PEM label {:?} must be rejected",
+                bad
+            );
+            let followed_by_valid = format!(
+                "{}\n{}PRIVATE KEY{}\nMIIE\n{}PRIVATE KEY{}\n",
+                malformed, pem_begin, dashes, pem_end, dashes
+            );
+            assert_eq!(
+                find_multiline_pem_blocks(&followed_by_valid).len(),
+                1,
+                "malformed label {:?} must not skip subsequent genuine PEM block",
+                bad
+            );
+        }
+
+        // Unclosed BEGIN and mismatched BEGIN/END followed by valid block
+        let unclosed_and_mismatched = format!(
+            "{}RSA PRIVATE KEY{}\nMIIE\n{}EC PRIVATE KEY{}\n{}OPENSSH PRIVATE KEY{}\nMIIE\n{}OPENSSH PRIVATE KEY{}\n",
+            pem_begin, dashes, pem_end, dashes, pem_begin, dashes, pem_end, dashes
+        );
+        assert_eq!(find_multiline_pem_blocks(&unclosed_and_mismatched).len(), 1);
+
+        // Same-line unclosed invalid BEGIN followed immediately by a valid BEGIN must still detect the valid block
+        let same_line_recovery = format!(
+            "{}bad?{}PGP PRIVATE KEY BLOCK{}\nMIIE\n{}PGP PRIVATE KEY BLOCK{}\n",
+            pem_begin, pem_begin, dashes, pem_end, dashes
+        );
+        assert_eq!(find_multiline_pem_blocks(&same_line_recovery).len(), 1);
+
+        // E. Scanner integration on actual scripts/package_release.py must emit zero SG011
+        let pkg_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts")
+            .join("package_release.py");
+        let opts = ScanOptions {
+            quiet: true,
+            target: pkg_script,
+            ..Default::default()
+        };
+        let report = execute_scan(&engine, &opts).expect("scan scripts/package_release.py");
+        assert!(
+            !report.findings.iter().any(|f| f.rule_id == "SG011"),
+            "scripts/package_release.py must not trigger SG011: {:?}",
+            report.findings
+        );
     }
 }
