@@ -2,12 +2,6 @@ name: Apple Silicon Native Validation (Optional)
 
 on:
   workflow_dispatch:
-  # Temporary branch-restricted trigger until this workflow exists on main for workflow_dispatch.
-  push:
-    branches:
-      - security/phases-1-4-hardening
-    paths:
-      - .github/workflows/arm64-validation.yml
 
 permissions:
   contents: read
