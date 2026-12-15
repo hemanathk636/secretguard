@@ -207,11 +207,13 @@ pub fn parse_canonical_url(url_str: &str) -> Result<CanonicalUrlAuthority, Strin
     }
 
     // 3. STRICT USERINFO REJECTION:
-    // URLs containing '@' or percent-encoded userinfo '%40' are strictly forbidden to prevent credential exfiltration.
+    // URLs containing '@', percent-encoded userinfo '%40', or backslashes ('\' / '%5c')
+    // are strictly forbidden to prevent credential exfiltration and authority confusion.
     if authority.contains('@')
         || authority.contains("%40")
-        || authority.contains("%40")
         || authority.contains('\\')
+        || authority.contains("%5c")
+        || authority.contains("%5C")
     {
         return Err(
             "Security Violation: URLs containing user information ('@') or backslashes are strictly forbidden to prevent credential exfiltration (SSRF Protection)."
@@ -1900,6 +1902,8 @@ mod tests {
             "https://user@api.github.com/user",
             "https://user%40api.github.com/user",
             "https://api.github.com\\evil/user",
+            "https://api.github.com%5cevil/user",
+            "https://api.github.com%5Cevil/user",
             "https://0x7f000001/secret",
         ];
 

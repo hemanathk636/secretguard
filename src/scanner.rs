@@ -503,13 +503,134 @@ pub fn mask_line_pem_overlaps<'a>(
     std::borrow::Cow::Owned(masked)
 }
 
+/// Opens a file without following symlinks/reparse points and verifies on the open
+/// descriptor/handle that it is a regular disk file (rejecting FIFOs, devices, and directories).
+#[cfg(unix)]
+fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Security Violation: Refusing non-regular file '{}'.",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
+    use crate::vault::win32;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    let wide = win32::to_wide_null(path);
+    let handle = unsafe {
+        win32::CreateFileW(
+            wide.as_ptr(),
+            win32::GENERIC_READ,
+            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            win32::OPEN_EXISTING,
+            win32::FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == (-1isize as *mut std::ffi::c_void) || handle.is_null() {
+        let err = unsafe { win32::GetLastError() };
+        return Err(match err {
+            2 | 3 => std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Path '{}' not found.", path.display()),
+            ),
+            5 => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Access denied opening '{}'.", path.display()),
+            ),
+            _ => std::io::Error::from_raw_os_error(err as i32),
+        });
+    }
+
+    let file = unsafe { File::from_raw_handle(handle) };
+    let raw = file.as_raw_handle();
+    if unsafe { win32::GetFileType(raw) } != win32::FILE_TYPE_DISK {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Security Violation: Non-disk Windows handle '{}' is prohibited.",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut info = win32::BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { win32::GetFileInformationByHandle(raw, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Security Violation: Symlink/reparse target '{}' cannot be followed.",
+                path.display()
+            ),
+        ));
+    }
+    if (info.dwFileAttributes & (win32::FILE_ATTRIBUTE_DEVICE | win32::FILE_ATTRIBUTE_DIRECTORY))
+        != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Security Violation: Non-regular target '{}' is prohibited.",
+                path.display()
+            ),
+        ));
+    }
+
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Security Violation: Refusing symlink or non-regular file '{}'.",
+                path.display()
+            ),
+        ));
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Security Violation: Refusing non-regular file '{}'.",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
 fn scan_single_file(
     path: &Path,
     engine: &SecretGuardEngine,
     opts: &ScanOptions,
     state: &mut ScanState,
 ) {
-    let mut file = match File::open(path) {
+    let mut file = match open_regular_file_no_follow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             state.stats.vanished_files_skipped += 1;
@@ -823,13 +944,32 @@ pub fn execute_scan(engine: &SecretGuardEngine, opts: &ScanOptions) -> Result<Sc
     let ignores = load_ignore_patterns(&opts.excludes);
     let mut state = ScanState::default();
 
-    if opts.target.is_file() {
-        scan_single_file(&opts.target, engine, opts, &mut state);
-    } else if opts.target.is_dir() {
+    let target_meta = std::fs::symlink_metadata(&opts.target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("Target path '{}' does not exist.", opts.target.display())
+        } else {
+            format!(
+                "Failed to inspect target path '{}': {}",
+                opts.target.display(),
+                e
+            )
+        }
+    })?;
+
+    if target_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Security Violation: Direct scan target '{}' is a symlink and cannot be followed.",
+            opts.target.display()
+        ));
+    }
+
+    if target_meta.is_dir() {
         scan_dir_recursive(&opts.target, engine, opts, &ignores, &mut state);
+    } else if target_meta.is_file() {
+        scan_single_file(&opts.target, engine, opts, &mut state);
     } else {
         return Err(format!(
-            "Target path '{}' does not exist.",
+            "Security Violation: Target '{}' is not a regular file or directory.",
             opts.target.display()
         ));
     }
@@ -1699,6 +1839,82 @@ mod tests {
         assert!(normalize_staged_repo_path("../tests/scanner_perf_parity_test.rs").is_err());
         assert!(normalize_staged_repo_path("/tests/scanner_perf_parity_test.rs").is_err());
         assert!(normalize_staged_repo_path("tests\\scanner_perf_parity_test.rs").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_execute_scan_rejects_symlinks_and_special_files_and_allows_regular_files() {
+        use std::fs;
+
+        let engine = SecretGuardEngine::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "sg_scanner_symlink_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = tmp.join("workspace");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let clean_file = ws.join("clean.txt");
+        fs::write(&clean_file, "service = \"ok\"\n").unwrap();
+        let mut opts = ScanOptions {
+            quiet: true,
+            target: clean_file.clone(),
+            ..Default::default()
+        };
+        let clean_report = execute_scan(&engine, &opts).expect("clean regular file scan");
+        assert!(clean_report.clean);
+
+        let secret_file = ws.join("secret.env");
+        let synth_gh = ["ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"].concat();
+        fs::write(&secret_file, format!("TOKEN={}\n", synth_gh)).unwrap();
+        opts.target = secret_file.clone();
+        let secret_report = execute_scan(&engine, &opts).expect("regular file secret scan");
+        assert_eq!(secret_report.stats.leaks_found, 1);
+
+        let outside_secret = outside.join("outside_secret.env");
+        fs::write(&outside_secret, format!("OUTSIDE={}\n", synth_gh)).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = ws.join("escape.env");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+            opts.target = link_path.clone();
+            let sym_err = execute_scan(&engine, &opts).unwrap_err();
+            assert!(sym_err.contains("symlink"));
+            assert!(open_regular_file_no_follow(&link_path).is_err());
+
+            // FIFO special file must be rejected without blocking
+            let fifo_path = ws.join("pipe.fifo");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            opts.target = fifo_path.clone();
+            assert!(execute_scan(&engine, &opts).is_err());
+            assert!(open_regular_file_no_follow(&fifo_path).is_err());
+        }
+
+        #[cfg(windows)]
+        {
+            // Non-disk Windows device handle must be rejected by both execute_scan and open_regular_file_no_follow
+            let nul_dev = PathBuf::from(r"\\.\NUL");
+            assert!(open_regular_file_no_follow(&nul_dev).is_err());
+            opts.target = nul_dev;
+            assert!(execute_scan(&engine, &opts).is_err());
+
+            // If symlink creation is permitted on this Windows host, verify both direct scan and open reject it
+            let link_path = ws.join("escape.env");
+            if std::os::windows::fs::symlink_file(&outside_secret, &link_path).is_ok() {
+                opts.target = link_path.clone();
+                let sym_err = execute_scan(&engine, &opts).unwrap_err();
+                assert!(sym_err.contains("symlink"));
+                assert!(open_regular_file_no_follow(&link_path).is_err());
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
