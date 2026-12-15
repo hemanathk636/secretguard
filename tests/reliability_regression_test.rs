@@ -183,9 +183,10 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
             .expect("start UDS ipc server");
 
         // Saturate 16 worker threads + 16 queued slots with 34 silent stalled connections.
-        let mut stalled = Vec::with_capacity(34);
+        let mut stalled = Vec::with_capacity(48);
         for _ in 0..34 {
             let s = UnixStream::connect(uds.socket_path()).expect("connect stalled UDS IPC client");
+            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
             stalled.push(s);
         }
         assert_eq!(
@@ -194,16 +195,29 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
             "all 34 silent UDS connections must be established"
         );
 
-        // While all 34 stalled connections remain open, verify an additional probe receives
-        // the overload rejection (-32000 / Server busy) within a bounded polling deadline.
+        // Deterministically wait for the accept loop to saturate all 32 slots and reject an
+        // excess silent connection with -32000 / Server busy (without sending invalid JSON).
         let mut saw_overload = false;
         let mut last_probe_resp = String::new();
-        for _ in 0..40 {
+        for _ in 0..25 {
+            for s in &mut stalled {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf) {
+                    if n > 0 {
+                        let msg = String::from_utf8_lossy(&buf[..n]);
+                        if msg.contains("-32000") && msg.contains("Server busy") {
+                            saw_overload = true;
+                            break;
+                        }
+                        last_probe_resp = msg.into_owned();
+                    }
+                }
+            }
+            if saw_overload {
+                break;
+            }
             if let Ok(mut probe) = UnixStream::connect(uds.socket_path()) {
-                let _ = probe.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = probe.set_write_timeout(Some(Duration::from_millis(500)));
-                let _ = probe.write_all(b"{\"type\":\"Authenticate\"}\n");
-                let _ = probe.flush();
+                let _ = probe.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut resp = String::new();
                 let _ = probe.read_to_string(&mut resp);
                 if resp.contains("-32000") && resp.contains("Server busy") {
@@ -212,6 +226,10 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
                 }
                 if !resp.is_empty() {
                     last_probe_resp = resp;
+                }
+                if stalled.len() < 48 {
+                    let _ = probe.set_read_timeout(Some(Duration::from_millis(50)));
+                    stalled.push(probe);
                 }
             }
             thread::sleep(Duration::from_millis(25));
@@ -260,10 +278,11 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
         // Saturate 16 worker threads + 16 queued slots with 34 silent stalled connections.
-        let mut stalled = Vec::with_capacity(34);
+        let mut stalled = Vec::with_capacity(48);
         for _ in 0..34 {
             let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
                 .expect("connect stalled IPC client");
+            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
             stalled.push(s);
         }
         assert_eq!(
@@ -272,16 +291,29 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
             "all 34 silent connections must be established"
         );
 
-        // While all 34 stalled connections remain open, verify an additional probe receives
-        // the overload rejection (-32000 / Server busy) within a bounded polling deadline.
+        // Deterministically wait for the accept loop to saturate all 32 slots and reject an
+        // excess silent connection with -32000 / Server busy (without sending invalid JSON).
         let mut saw_overload = false;
         let mut last_probe_resp = String::new();
-        for _ in 0..40 {
+        for _ in 0..25 {
+            for s in &mut stalled {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf) {
+                    if n > 0 {
+                        let msg = String::from_utf8_lossy(&buf[..n]);
+                        if msg.contains("-32000") && msg.contains("Server busy") {
+                            saw_overload = true;
+                            break;
+                        }
+                        last_probe_resp = msg.into_owned();
+                    }
+                }
+            }
+            if saw_overload {
+                break;
+            }
             if let Ok(mut probe) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
-                let _ = probe.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = probe.set_write_timeout(Some(Duration::from_millis(500)));
-                let _ = probe.write_all(b"{\"type\":\"Authenticate\"}\n");
-                let _ = probe.flush();
+                let _ = probe.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut resp = String::new();
                 let _ = probe.read_to_string(&mut resp);
                 if resp.contains("-32000") && resp.contains("Server busy") {
@@ -290,6 +322,10 @@ fn test_phase18_6_ipc_server_saturation_and_recovery() {
                 }
                 if !resp.is_empty() {
                     last_probe_resp = resp;
+                }
+                if stalled.len() < 48 {
+                    let _ = probe.set_read_timeout(Some(Duration::from_millis(50)));
+                    stalled.push(probe);
                 }
             }
             thread::sleep(Duration::from_millis(25));
