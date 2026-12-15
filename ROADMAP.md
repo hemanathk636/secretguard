@@ -1,61 +1,90 @@
-# SecretGuard Engineering Roadmap (90-Day Execution Plan)
+# SecretGuard Master Development Roadmap (v2.0 — 41 Phases)
 
-> **Vision:** The developer-first, local security firewall for secrets.  
-> Protect API keys, credentials, and sensitive data across your terminal, Git workflow, and AI coding tools in under two minutes.
+> **Vision — Provider-Independent Developer Security Fabric:** Protect developer credentials, source code, AI agents, MCP tools, and sensitive-data workflows across multiple AI providers and runtime environments—complementing NVIDIA OpenShell and other security runtimes rather than attempting to duplicate their kernel-level isolation capabilities.
 
 ---
 
-## 🧭 Strategic Positioning: What SecretGuard Is (and Is Not)
+## Stage 1 — Core Security Foundation (Completed)
 
-| Tool | Primary Focus | SecretGuard Differentiator |
+| Phase | Development Area | Status |
 | :--- | :--- | :--- |
-| **Gitleaks** | Static Git history scanning | **Runtime & Execution Firewall:** SecretGuard prevents secrets from leaking into shell history, terminal output, and running processes before commits ever occur. |
-| **TruffleHog** | Secret discovery & provider verification | **Local Developer Workflow Protection:** Integrates into active terminal sessions (`extdebug`/pre-exec), clipboard self-destruct, and local encrypted keystore. |
-| **Infisical** | Centralized secrets management & cloud vault | **Zero-Cloud, Local-First:** Core scanning, vault encryption, and shell hooks run 100% offline with zero telemetry or SaaS account; optional `immune`/`panic` upstream revocation checks call provider APIs only when explicitly invoked. |
-| **Kingfisher** | Scanner & access mapping | **AI Agent & MCP Tool-Call Defense:** Polymorphic "Ghost Tokens" air-gap real credentials from LLM contexts (Cursor, Claude Code, Copilot, MCP servers). |
-
-**Our Core Philosophy:**  
-*Don't build another cloud secrets manager. Don't write another standalone git scanner.*  
-**Build the indispensable local security layer that sits between the developer, their terminal, their code, and their AI agents.**
-
----
-
-## 🏁 Current Status: `v1.0.0` Released
-
-SecretGuard `v1.0.0` is published with cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`), Sigstore/SLSA build provenance, AES-256-GCM + Argon2id local vault, shell hooks, authenticated IPC/MCP broker, and immutable Git-object release packaging.
+| 1 | Core Rust Architecture | Completed |
+| 2 | Secret Detection Engine | Completed |
+| 3 | Encrypted Secret Vault | Completed |
+| 4 | Security Control Plane | Completed |
+| 5 | Core Security Hardening | Completed |
+| 6 | Integration & Reliability | Completed |
+| 7 | Dashboard Backend Security | Completed |
+| 8 | Adversarial Security Testing | Completed |
 
 ---
 
-## 🎯 Next Milestone: `v1.0.1` — First 10 Real Users & Independent Review (30-Day Plan)
+## Stage 2 — AI Agent Security (Completed)
 
-**Focus:** Real-world reliability, external security review, compatibility fixes, and documentation clarity. No speculative feature bloat.
+| Phase | Development Area | Status |
+| :--- | :--- | :--- |
+| 9 | AI Agent Identity & Session Security | Completed |
+| 10 | MCP Security Platform | Completed |
+| 11 | Production Security Remediation | Accepted |
 
-| Period | Goal |
-| :--- | :--- |
-| **Days 1–3** | Documentation and public claims cleanup (`README.md`, `ROADMAP.md`, `LAUNCH_KIT.md`). |
-| **Days 4–10** | Recruit 10 developers using terminals and AI coding agents to test `secretguard init`, scanning, vault, and agent protection on real machines. |
-| **Days 11–20** | Collect feedback, installation issues, false positives, and reproduce reported defects. |
-| **Days 21–25** | Fix confirmed bugs, compatibility issues, and external security review findings. |
-| **Days 26–30** | Prepare `v1.0.1` release only if confirmed fixes warrant it. |
+> **Boundary Note:** MCP security is protocol-level mediation, not an OS-level kernel sandbox. Native agent tools and direct OS syscalls can bypass MCP restrictions unless separately disabled or restricted.
 
 ---
 
-## 📜 Completed Pre-1.0 Milestones
+## Stage 3 — Production Readiness
 
-### Phase 1: Stabilize & Build Trust — *Completed (`v0.3.6` → `v1.0.0`)*
-- [x] Complete cryptographic hardening: genuine CSPRNG (`OsRng`) + RFC 5869 HKDF-SHA256 key derivation.
-- [x] Fail-closed terminal echo suppression with Unix RAII `SttyEchoGuard` and Windows secure string input.
-- [x] True atomic file replacement on Windows and Unix with parent directory `fsync` error propagation.
-- [x] Eliminate shared `/tmp` fallback; enforce private `0o700` per-user directory with fail-closed semantics.
-- [x] Preserve raw binary byte-for-byte in child output streaming (`vault run`).
-- [x] Self-contained tests: dynamically initialized temporary Git repositories for source tarball & CI resilience.
-- [x] Hard failure on GitHub Action checksum verification (`action.yml`).
-- [x] Formally advertise MSRV in `Cargo.toml` (`rust-version = "1.78"`).
-- [x] Automated cross-platform release builds + Sigstore/SLSA provenance (`release.yml`).
-- [x] Local Security Broker, authenticated IPC/MCP, and fail-closed `install.sh` provenance verification.
+| Phase | Development Area | Status |
+| :--- | :--- | :--- |
+| 12 | Git Commit & Integration Verification | Completed |
+| 13 | Remaining Security Hardening | Completed |
+| 14 | Documentation & Threat Model | In Progress |
+| 15 | Independent Security Audit | Pending |
+| 16 | Cross-Platform Compatibility | Pending |
+| 17 | Real-World AI Agent Compatibility | Pending |
+| 18 | Performance & Reliability Engineering | Accepted (18.1–18.7 + Cleanup) |
+| 19 | Secure Build, Signing & Release Engineering | Pending |
+| 20 | Release Candidate & Acceptance Testing | Pending |
+| 21 | SecretGuard Production Release | Pending |
 
-### Future / Post-v1.0.1 Backlog (Deferred Until Real-User Validation)
-- Formal `THREAT_MODEL.md` and `ARCHITECTURE.md`
-- Standalone `brew` tap / `install.ps1` parity and `.pre-commit-hooks.yaml`
-- VS Code / Cursor extension and SARIF output refinements
-- Independent third-party security audit review
+> **Phase 17 Strategic Scope (Non-Reopening):** Preserve existing agent compatibility coverage, treat NVIDIA OpenShell as a first-class compatibility target, and explicitly document supported integration boundaries and limitations without reopening accepted work unless specific missing requirements are identified.
+>
+> **Phase 18 Completion & Open Gate Status:**
+> - **Phases 18.1–18.7 & Final Cleanup:** Accepted and complete (`18.1` Baseline Audit, `18.2` Scanner & Pre-commit Optimization, `18.3` Identity & IPC Efficiency, `18.4` Concurrency & Flake Elimination, `18.5` Bounded Resources & Degradation, `18.6` Reliability & Regression, `18.7` Independent Adversarial Review — `ACCEPT` with 0 Critical/High/Medium findings, plus `tests/identity_perf_test.rs` `ScopedEnvGuard` cleanup).
+> - **Retained Informational Observations (Non-Blocking):** (1) `MockProxyServer` 503 overload path (`src/proxy.rs`) closes without draining buffered request bytes; (2) `IpcServer::start_background` (`src/ipc.rs`) spawns listener/worker threads without a shutdown channel.
+> - **Open Gate (Separate from Phase 18):** Phase 16 `macos-latest` CI runtime verification remains **OPEN**. Phase 19 (`Secure Build, Signing & Release Engineering`) remains `Pending` (not started).
+
+---
+
+## Stage 4 — Futuristic Security Command Center (Planned UI)
+
+*The Phase 7 authenticated backend is implemented; Stage 4 builds the Unified Developer Security Command Center UI connected to real authenticated SecretGuard APIs (no fabricated telemetry), covering live security overview using authenticated real data, secret and credential intelligence, AI agent identity and session monitoring, MCP and tool monitoring, firewall and runtime security visibility, OpenShell integration visibility, audit and incident investigation, policy management, diagnostics/visualization/alerts, and security & UX acceptance.*
+
+| Phase | Development Area | Status | Deliverable Focus |
+| :--- | :--- | :--- | :--- |
+| 22 | Dashboard Architecture & Design System | Planned | Unified Developer Security Command Center layout, auth/CSRF-bound API client |
+| 23 | Live Security Overview | Planned | Live security overview using authenticated real data (no fabricated telemetry) |
+| 24 | Secret Intelligence Center | Planned | Secret and credential intelligence across vaults, scans, and exposures |
+| 25 | AI Agent Command Center | Planned | AI agent identity, trust-tier, and session monitoring |
+| 26 | MCP & Tool Monitoring | Planned | MCP server, tool authorization, and capability-profile monitoring |
+| 27 | Firewall Control Center | Planned | Firewall, runtime security, and OpenShell integration visibility |
+| 28 | Audit & Investigation Center | Planned | Tamper-evident audit ledger inspection and incident investigation |
+| 29 | Policy & Configuration Center | Planned | Policy management, rules, and `secretguard.toml` configuration |
+| 30 | Performance & Diagnostics Center | Planned | System diagnostics, scanner/IPC latency, and health telemetry |
+| 31 | Advanced Visualization & Alerts | Planned | Cross-component risk visualization and real-time security alerts |
+| 32 | Dashboard Security & UX Acceptance | Planned | End-to-end security, auth/CSRF, and UX acceptance verification |
+
+---
+
+## Stage 5 — Advanced Platform Capabilities (Planned)
+
+| Phase | Development Area | Status | Strategic Deliverables |
+| :--- | :--- | :--- | :--- |
+| 33 | Advanced AI Threat Detection | Planned | Detect suspicious prompts, tool requests, credential exposure, and known threat patterns using deterministic enforcement for security decisions |
+| 34 | Behavioral Analysis & Anomaly Detection | Planned | Establish agent behavior baselines, detect unusual cross-agent and tool activity, and provide explainable findings |
+| 35 | Multi-Agent Security Orchestration | Planned | Cross-runtime identity and trust, coordinated authorization and permissions, OpenShell and other runtime interoperability, and policy coordination without replacing existing runtime enforcement |
+| 36 | Advanced Secret Intelligence | Planned | Credential origin and lifecycle intelligence |
+| 37 | Enterprise Security & Administration | Planned | Enterprise policy governance and administration |
+| 38 | Compliance & Security Reporting | Planned | Compliance reporting and audit evidence export |
+| 39 | Developer Ecosystem & Integrations | Planned | Ecosystem SDKs and developer tool integrations |
+| 40 | Open-Source Community & Governance | Planned | Community governance, contribution standards, and ecosystem stewardship |
+| 41 | Commercial Platform & Optional Premium Features | Planned | Optional commercial and enterprise platform capabilities |

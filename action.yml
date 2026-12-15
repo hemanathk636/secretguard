@@ -15,91 +15,19 @@ inputs:
     description: "Scan for Trojan Source (CVE-2021-42574) & invisible prompt injection characters"
     required: false
     default: "true"
+  build-from-source:
+    description: "Explicitly build SecretGuard from source instead of downloading a release archive"
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
   steps:
     - name: Set up SecretGuard Binary
       shell: bash
-      run: |
-        OS="$(uname -s)"
-        ARCH="$(uname -m)"
-        VERSION="v1.0.0"
-        INSTALL_DIR="$RUNNER_TEMP/secretguard-bin"
-        mkdir -p "$INSTALL_DIR"
-        
-        case "$OS" in
-          Linux)
-            TARBALL="secretguard-x86_64-unknown-linux-gnu.tar.gz"
-            ;;
-          Darwin)
-            if [ "$ARCH" = "arm64" ]; then
-              TARBALL="secretguard-aarch64-apple-darwin.tar.gz"
-            else
-              TARBALL="secretguard-x86_64-apple-darwin.tar.gz"
-            fi
-            ;;
-          MINGW*|MSYS*|CYGWIN*)
-            TARBALL="secretguard-x86_64-pc-windows-msvc.zip"
-            ;;
-          *)
-            echo "::error::Unsupported runner OS: $OS"
-            exit 1
-            ;;
-        esac
-
-        RELEASE_URL="https://github.com/hemanathk636/secretguard/releases/download/${VERSION}"
-        DOWNLOAD_FILE="$RUNNER_TEMP/$TARBALL"
-        CHECKSUM_FILE="$RUNNER_TEMP/${TARBALL}.sha256"
-
-        echo "📥 Attempting to download SecretGuard pre-built release archive: ${TARBALL}..."
-        DOWNLOAD_SUCCESS=false
-        if curl -fsSL "${RELEASE_URL}/${TARBALL}" -o "$DOWNLOAD_FILE" 2>/dev/null && \
-           curl -fsSL "${RELEASE_URL}/${TARBALL}.sha256" -o "$CHECKSUM_FILE" 2>/dev/null; then
-          echo "🔒 Cryptographically verifying SHA-256 checksum..."
-          cd "$RUNNER_TEMP"
-          if command -v sha256sum >/dev/null 2>&1; then
-            if sha256sum -c "$CHECKSUM_FILE"; then
-              DOWNLOAD_SUCCESS=true
-            fi
-          elif command -v shasum >/dev/null 2>&1; then
-            if shasum -a 256 -c "$CHECKSUM_FILE"; then
-              DOWNLOAD_SUCCESS=true
-            fi
-          fi
-          cd - >/dev/null
-        fi
-
-        if [ "$DOWNLOAD_SUCCESS" = true ]; then
-          echo "✅ Release archive SHA-256 checksum verified successfully."
-          if [[ "$TARBALL" == *.zip ]]; then
-            unzip -q "$DOWNLOAD_FILE" -d "$INSTALL_DIR"
-          else
-            tar -xzf "$DOWNLOAD_FILE" -C "$INSTALL_DIR"
-          fi
-        else
-          echo "ℹ️ Pre-built release archive not yet published on GitHub Releases. Building native binary from source..."
-          if ! command -v cargo >/dev/null 2>&1; then
-            echo "::error::Cargo is required to build SecretGuard from source when pre-built releases are not published."
-            exit 1
-          fi
-          cargo build --release
-          if [ -f "target/release/secretguard.exe" ]; then
-            cp "target/release/secretguard.exe" "$INSTALL_DIR/"
-          elif [ -f "target/release/secretguard" ]; then
-            cp "target/release/secretguard" "$INSTALL_DIR/"
-            chmod +x "$INSTALL_DIR/secretguard"
-          else
-            echo "::error::Built binary not found in target/release/"
-            exit 1
-          fi
-        fi
-
-        # Safely register to GITHUB_PATH without requiring sudo elevation
-        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
-        export PATH="$INSTALL_DIR:$PATH"
-        secretguard --help > /dev/null
-        echo "✅ SecretGuard ${VERSION} ready and verified."
+      env:
+        INPUT_BUILD_FROM_SOURCE: ${{ inputs.build-from-source }}
+      run: bash "${{ github.action_path }}/scripts/setup_action_binary.sh"
 
     - name: Run SecretGuard Codebase Scan
       shell: bash

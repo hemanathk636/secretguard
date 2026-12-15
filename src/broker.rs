@@ -5,9 +5,14 @@
 use crate::audit::AuditLedger;
 use crate::identity::{IdentityContext, RequesterType};
 use crate::policy::{AuthorizationDecision, OperationRequest, OperationType, PolicyEngine};
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Checks if an IP address belongs to loopback, link-local, private RFC1918, CGNAT, multicast, or broadcast ranges
 pub fn is_private_or_restricted_ip(ip: &IpAddr) -> bool {
@@ -202,11 +207,13 @@ pub fn parse_canonical_url(url_str: &str) -> Result<CanonicalUrlAuthority, Strin
     }
 
     // 3. STRICT USERINFO REJECTION:
-    // URLs containing '@' or percent-encoded userinfo '%40' are strictly forbidden to prevent credential exfiltration.
+    // URLs containing '@', percent-encoded userinfo '%40', or backslashes ('\' / '%5c')
+    // are strictly forbidden to prevent credential exfiltration and authority confusion.
     if authority.contains('@')
         || authority.contains("%40")
-        || authority.contains("%40")
         || authority.contains('\\')
+        || authority.contains("%5c")
+        || authority.contains("%5C")
     {
         return Err(
             "Security Violation: URLs containing user information ('@') or backslashes are strictly forbidden to prevent credential exfiltration (SSRF Protection)."
@@ -287,7 +294,7 @@ pub fn validate_url_and_destination(url_str: &str) -> Result<ValidatedDestinatio
 }
 
 /// Internal destination validator with offline mock tolerance for network-isolated unit testing
-pub fn validate_destination_internal(
+fn validate_destination_internal(
     url_str: &str,
     is_offline_mock: bool,
 ) -> Result<ValidatedDestination, String> {
@@ -371,6 +378,17 @@ pub fn validate_destination_internal(
         ));
     }
 
+    if is_offline_mock {
+        // In offline mock simulations without real network I/O, lexical/IP/domain SSRF checks
+        // above still apply without depending on runner DNS or sinkhole resolvers.
+        return Ok(ValidatedDestination {
+            host: host.to_string(),
+            port,
+            pinned_ip: None,
+            is_mock: true,
+        });
+    }
+
     let socket_addr_str = format!("{}:{}", host, port);
     match socket_addr_str.to_socket_addrs() {
         Ok(addrs) => {
@@ -400,22 +418,10 @@ pub fn validate_destination_internal(
                 is_mock: false,
             })
         }
-        Err(e) => {
-            if is_offline_mock {
-                // In offline unit test simulations without internet, permit public domain mock execution
-                Ok(ValidatedDestination {
-                    host: host.to_string(),
-                    port,
-                    pinned_ip: None,
-                    is_mock: true,
-                })
-            } else {
-                Err(format!(
-                    "Security Violation: DNS resolution failed for destination '{}': {} (Fail-Closed SSRF Protection).",
-                    host, e
-                ))
-            }
-        }
+        Err(e) => Err(format!(
+            "Security Violation: DNS resolution failed for destination '{}': {} (Fail-Closed SSRF Protection).",
+            host, e
+        )),
     }
 }
 
@@ -428,10 +434,807 @@ pub struct DelegatedResponse {
     pub audit_sequence: u64,
 }
 
+pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalChallenge {
+    pub nonce: String,
+    pub request_fingerprint: String,
+    pub expires_at_epoch_secs: u64,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalToken {
+    pub nonce: String,
+    pub request_fingerprint: String,
+    pub expires_at_epoch_secs: u64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+struct NonceLockGuard {
+    file: Option<std::fs::File>,
+    lock_path: std::path::PathBuf,
+    owner_tag: String,
+    released: bool,
+}
+
+impl NonceLockGuard {
+    const STALE_LOCK_AGE_SECS: u64 = 30;
+
+    fn parse_pid(content: &str) -> Option<u32> {
+        content.lines().find_map(|l| {
+            l.strip_prefix("pid=")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+    }
+
+    #[cfg(windows)]
+    fn mark_handle_delete_on_close(
+        file: &std::fs::File,
+        lock_path: &std::path::Path,
+    ) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_DISPOSITION_INFO: u32 = 4;
+
+        #[repr(C)]
+        struct FileDispositionInfo {
+            delete_file: u8,
+        }
+
+        extern "system" {
+            fn SetFileInformationByHandle(
+                hFile: *mut std::ffi::c_void,
+                FileInformationClass: u32,
+                lpFileInformation: *const std::ffi::c_void,
+                dwBufferSize: u32,
+            ) -> i32;
+        }
+
+        let info = FileDispositionInfo { delete_file: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO,
+                &info as *const FileDispositionInfo as *const std::ffi::c_void,
+                std::mem::size_of::<FileDispositionInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "Failed to mark approval nonce lockfile '{}' for deletion: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_reclaim_stale_lock(lock_path: &std::path::Path) -> Result<(), String> {
+        let path_meta = match std::fs::symlink_metadata(lock_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // On Windows NTFS, a concurrent delete-pending file (FileDispositionInfo)
+            // surfaces STATUS_DELETE_PENDING as ERROR_ACCESS_DENIED (os error 5).
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(5) => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect approval nonce lockfile '{}': {}",
+                    lock_path.display(),
+                    e
+                ))
+            }
+        };
+        if path_meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security Error: Approval nonce lockfile '{}' is a symlink/reparse point.",
+                lock_path.display()
+            ));
+        }
+        let Some(path_elapsed) = path_meta.modified().ok().and_then(|m| m.elapsed().ok()) else {
+            return Ok(());
+        };
+        if path_elapsed.as_secs() < Self::STALE_LOCK_AGE_SECS {
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        {
+            use std::io::Read;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const DELETE: u32 = 0x0001_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+            // Exclusive open with DELETE access; fails with ERROR_SHARING_VIOLATION if any
+            // live holder or racing reclaimer currently holds the file.
+            let mut f = match std::fs::OpenOptions::new()
+                .access_mode(GENERIC_READ | DELETE)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(lock_path)
+            {
+                Ok(f) => f,
+                Err(_) => return Ok(()),
+            };
+
+            let meta = match f.metadata() {
+                Ok(m) => m,
+                Err(_) => return Ok(()),
+            };
+            let Some(elapsed) = meta.modified().ok().and_then(|m| m.elapsed().ok()) else {
+                return Ok(());
+            };
+            if elapsed.as_secs() < Self::STALE_LOCK_AGE_SECS {
+                return Ok(());
+            }
+
+            let mut content = String::new();
+            let _ = f.read_to_string(&mut content);
+            let pid_alive = Self::parse_pid(&content)
+                .map(crate::ghost::is_pid_alive)
+                .unwrap_or(false);
+            if pid_alive {
+                return Ok(());
+            }
+
+            Self::mark_handle_delete_on_close(&f, lock_path)?;
+            drop(f);
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            use std::os::unix::io::AsRawFd;
+
+            let mut f = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(lock_path)
+            {
+                Ok(f) => f,
+                Err(_) => return Ok(()),
+            };
+
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Ok(());
+            }
+
+            let f_meta = match f.metadata() {
+                Ok(m) => m,
+                Err(_) => return Ok(()),
+            };
+            let curr_path_meta = match std::fs::symlink_metadata(lock_path) {
+                Ok(m) => m,
+                Err(_) => return Ok(()),
+            };
+            if curr_path_meta.file_type().is_symlink() || curr_path_meta.ino() != f_meta.ino() {
+                return Ok(());
+            }
+
+            let Some(elapsed) = f_meta.modified().ok().and_then(|m| m.elapsed().ok()) else {
+                return Ok(());
+            };
+            if elapsed.as_secs() < Self::STALE_LOCK_AGE_SECS {
+                return Ok(());
+            }
+
+            let mut content = String::new();
+            let _ = f.read_to_string(&mut content);
+            let pid_alive = Self::parse_pid(&content)
+                .map(crate::ghost::is_pid_alive)
+                .unwrap_or(false);
+            if pid_alive {
+                return Ok(());
+            }
+
+            // Still holding LOCK_EX on `f` whose inode matches `lock_path`.
+            let _ = std::fs::remove_file(lock_path);
+            drop(f);
+            Ok(())
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            let Some(elapsed) = path_meta.modified().ok().and_then(|m| m.elapsed().ok()) else {
+                return Ok(());
+            };
+            if elapsed.as_secs() >= Self::STALE_LOCK_AGE_SECS {
+                let pid_alive = std::fs::read_to_string(lock_path)
+                    .ok()
+                    .and_then(|s| Self::parse_pid(&s))
+                    .map(crate::ghost::is_pid_alive)
+                    .unwrap_or(false);
+                if !pid_alive {
+                    let _ = std::fs::remove_file(lock_path);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn acquire(lock_path: &std::path::Path) -> Result<Self, String> {
+        let mut nonce_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce_hex: String = nonce_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        let owner_tag = format!("pid={}\nnonce={}\n", std::process::id(), nonce_hex);
+
+        let max_attempts = 50;
+        for attempt in 0..max_attempts {
+            match crate::vault::create_secure_file_exclusive(lock_path, 0o600) {
+                Ok(mut f) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+                        {
+                            drop(f);
+                            if attempt < max_attempts - 1 {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            continue;
+                        }
+                    }
+
+                    use std::io::Write;
+                    let write_res = f.write_all(owner_tag.as_bytes()).and_then(|_| f.sync_all());
+                    if let Err(e) = write_res {
+                        drop(f);
+                        let _ = std::fs::remove_file(lock_path);
+                        return Err(format!(
+                            "Failed to write approval nonce lock ownership metadata: {}",
+                            e
+                        ));
+                    }
+
+                    return Ok(Self {
+                        file: Some(f),
+                        lock_path: lock_path.to_path_buf(),
+                        owner_tag,
+                        released: false,
+                    });
+                }
+                Err(err) => {
+                    if err.contains("symlink")
+                        || err.contains("reparse")
+                        || err.contains("Insecure permissions")
+                    {
+                        return Err(err);
+                    }
+                    Self::try_reclaim_stale_lock(lock_path)?;
+                }
+            }
+
+            if attempt < max_attempts - 1 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+
+        Err("Failed to acquire approval nonce store lock (concurrent contention).".to_string())
+    }
+
+    fn cleanup(&mut self) -> Result<(), String> {
+        if self.released {
+            return Ok(());
+        }
+        self.released = true;
+
+        #[cfg(windows)]
+        {
+            use std::io::Read;
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const DELETE: u32 = 0x0001_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+            // Close our original exclusive Windows handle BEFORE re-opening with DELETE access.
+            drop(self.file.take());
+
+            let meta = match std::fs::symlink_metadata(&self.lock_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to inspect approval nonce lockfile '{}' during cleanup: {}",
+                        self.lock_path.display(),
+                        e
+                    ))
+                }
+            };
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Security Error: Approval nonce lockfile '{}' became a symlink/reparse point.",
+                    self.lock_path.display()
+                ));
+            }
+
+            let mut f_opt = None;
+            for attempt in 0..10 {
+                match std::fs::OpenOptions::new()
+                    .access_mode(GENERIC_READ | DELETE)
+                    .share_mode(0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&self.lock_path)
+                {
+                    Ok(f) => {
+                        f_opt = Some(f);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) if attempt < 9 && e.raw_os_error() == Some(32) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed to verify approval nonce lockfile '{}' ownership during cleanup: {}",
+                            self.lock_path.display(),
+                            e
+                        ))
+                    }
+                }
+            }
+            let mut f = f_opt.ok_or_else(|| {
+                format!(
+                    "Failed to verify approval nonce lockfile '{}' ownership during cleanup (sharing violation).",
+                    self.lock_path.display()
+                )
+            })?;
+
+            let handle_meta = f.metadata().map_err(|e| {
+                format!(
+                    "Failed to inspect open approval nonce lockfile '{}' handle during cleanup: {}",
+                    self.lock_path.display(),
+                    e
+                )
+            })?;
+            if (handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(format!(
+                    "Security Error: Approval nonce lockfile '{}' handle is a reparse point.",
+                    self.lock_path.display()
+                ));
+            }
+
+            let mut content = String::new();
+            f.read_to_string(&mut content).map_err(|e| {
+                format!(
+                    "Failed to read approval nonce lockfile '{}' during cleanup: {}",
+                    self.lock_path.display(),
+                    e
+                )
+            })?;
+
+            if content != self.owner_tag {
+                return Err(format!(
+                    "Security Error: Approval nonce lockfile '{}' ownership mismatch during cleanup.",
+                    self.lock_path.display()
+                ));
+            }
+
+            // Delete through the exact verified exclusive handle while it is still open.
+            Self::mark_handle_delete_on_close(&f, &self.lock_path)?;
+            drop(f);
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let file_ino = self
+                .file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.ino());
+            let path_meta = match std::fs::symlink_metadata(&self.lock_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    drop(self.file.take());
+                    return Ok(());
+                }
+                Err(e) => {
+                    drop(self.file.take());
+                    return Err(format!(
+                        "Failed to inspect approval nonce lockfile '{}' during cleanup: {}",
+                        self.lock_path.display(),
+                        e
+                    ));
+                }
+            };
+            if path_meta.file_type().is_symlink() {
+                drop(self.file.take());
+                return Err(format!(
+                    "Security Error: Approval nonce lockfile '{}' became a symlink.",
+                    self.lock_path.display()
+                ));
+            }
+            if let Some(expected_ino) = file_ino {
+                if path_meta.ino() != expected_ino {
+                    drop(self.file.take());
+                    return Err(format!(
+                        "Security Error: Approval nonce lockfile '{}' inode mismatch during cleanup.",
+                        self.lock_path.display()
+                    ));
+                }
+            }
+            match std::fs::read_to_string(&self.lock_path) {
+                Ok(content) if content == self.owner_tag => {}
+                Ok(_) => {
+                    drop(self.file.take());
+                    return Err(format!(
+                        "Security Error: Approval nonce lockfile '{}' ownership mismatch during cleanup.",
+                        self.lock_path.display()
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    drop(self.file.take());
+                    return Ok(());
+                }
+                Err(e) => {
+                    drop(self.file.take());
+                    return Err(format!(
+                        "Failed to read approval nonce lockfile '{}' during cleanup: {}",
+                        self.lock_path.display(),
+                        e
+                    ));
+                }
+            }
+            let remove_res = std::fs::remove_file(&self.lock_path);
+            drop(self.file.take());
+            match remove_res {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "Failed to remove approval nonce lockfile '{}': {}",
+                    self.lock_path.display(),
+                    e
+                )),
+            }
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            drop(self.file.take());
+            match std::fs::read_to_string(&self.lock_path) {
+                Ok(content) if content == self.owner_tag => {
+                    std::fs::remove_file(&self.lock_path).map_err(|e| {
+                        format!(
+                            "Failed to remove approval nonce lockfile '{}': {}",
+                            self.lock_path.display(),
+                            e
+                        )
+                    })
+                }
+                Ok(_) => Err(format!(
+                    "Security Error: Approval nonce lockfile '{}' ownership mismatch during cleanup.",
+                    self.lock_path.display()
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "Failed to verify approval nonce lockfile '{}' during cleanup: {}",
+                    self.lock_path.display(),
+                    e
+                )),
+            }
+        }
+    }
+
+    fn release(mut self) -> Result<(), String> {
+        self.cleanup()
+    }
+}
+
+impl Drop for NonceLockGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            if let Err(e) = self.cleanup() {
+                eprintln!("SecretGuard warning: {}", e);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ApprovalManager {
+    consumed_nonces: Mutex<HashSet<String>>,
+}
+
+impl ApprovalManager {
+    fn write_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+
+    fn write_opt_len_prefixed(hasher: &mut Sha256, opt: Option<&[u8]>) {
+        match opt {
+            None => hasher.update([0u8]),
+            Some(bytes) => {
+                hasher.update([1u8]);
+                Self::write_len_prefixed(hasher, bytes);
+            }
+        }
+    }
+
+    /// Computes a domain-separated, canonical length-prefixed SHA-256 fingerprint
+    /// over every request identity field, distinguishing `None` from `Some("")`.
+    pub fn compute_request_fingerprint(req: &OperationRequest) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"secretguard-req-fp-v2");
+        hasher.update(req.requester.pid.to_le_bytes());
+        Self::write_len_prefixed(&mut hasher, req.requester.executable_name.as_bytes());
+
+        let exe_path_owned = req
+            .requester
+            .executable_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        Self::write_opt_len_prefixed(&mut hasher, exe_path_owned.as_deref().map(str::as_bytes));
+        Self::write_opt_len_prefixed(
+            &mut hasher,
+            req.requester.binary_hash.as_deref().map(str::as_bytes),
+        );
+
+        let req_type = format!("{:?}", req.requester.requester_type);
+        Self::write_len_prefixed(&mut hasher, req_type.as_bytes());
+        Self::write_len_prefixed(&mut hasher, req.operation.as_str().as_bytes());
+        Self::write_len_prefixed(&mut hasher, req.credential_name.as_bytes());
+        Self::write_len_prefixed(&mut hasher, req.target_resource.as_bytes());
+
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
+    fn get_approval_hmac_key() -> Result<[u8; 32], String> {
+        crate::vault::derive_vault_key(Some("secretguard_approval_hmac_v1")).map_err(|e| {
+            format!(
+                "Security Fail-Closed: Persistent approval signing key unavailable ({}).",
+                e
+            )
+        })
+    }
+
+    fn compute_token_signature(
+        nonce: &str,
+        request_fingerprint: &str,
+        expires_at_epoch_secs: u64,
+    ) -> Result<String, String> {
+        let mut key = Self::get_approval_hmac_key()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+            .map_err(|e| format!("Failed to initialize approval HMAC: {}", e))?;
+        crate::vault::volatile_zeroize(&mut key);
+
+        mac.update(b"secretguard-approval-token-v1|");
+        mac.update(nonce.as_bytes());
+        mac.update(b"|");
+        mac.update(request_fingerprint.as_bytes());
+        mac.update(b"|");
+        mac.update(expires_at_epoch_secs.to_string().as_bytes());
+
+        let result = mac.finalize().into_bytes();
+        Ok(result.iter().map(|b| format!("{:02x}", b)).collect())
+    }
+
+    fn verify_token_signature(token: &ApprovalToken) -> Result<(), String> {
+        if token.signature.is_empty() || token.signature.len() != 64 {
+            return Err("Approval token is missing a valid cryptographic signature.".to_string());
+        }
+        let sig_bytes: Vec<u8> = (0..token.signature.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&token.signature[i..i + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|_| "Approval token signature is malformed hex.".to_string())?;
+
+        let mut key = Self::get_approval_hmac_key()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+            .map_err(|e| format!("Failed to initialize approval HMAC: {}", e))?;
+        crate::vault::volatile_zeroize(&mut key);
+
+        mac.update(b"secretguard-approval-token-v1|");
+        mac.update(token.nonce.as_bytes());
+        mac.update(b"|");
+        mac.update(token.request_fingerprint.as_bytes());
+        mac.update(b"|");
+        mac.update(token.expires_at_epoch_secs.to_string().as_bytes());
+
+        mac.verify_slice(&sig_bytes).map_err(|_| {
+            "Approval token signature verification failed (possible forgery).".to_string()
+        })
+    }
+
+    /// Resolves the persistent approval nonce store path.
+    ///
+    /// Trust-boundary note: `SECRETGUARD_DIR` is a same-UID configuration override (shared with
+    /// `vault.rs` and `audit.rs` for custom directories and isolated tests); callers operating under
+    /// the same OS user already share OS-level access to SecretGuard's state directory.
+    fn get_nonces_store_path() -> std::path::PathBuf {
+        let base = std::env::var("SECRETGUARD_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                crate::vault::get_vault_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(".secretguard"))
+            });
+        let base = crate::vault::resolve_canonical_security_path(&base).unwrap_or(base);
+        base.join("approval_nonces.json")
+    }
+
+    fn record_consumed_nonce_persistent(
+        nonce: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<(), String> {
+        let store_path = Self::get_nonces_store_path();
+        if let Some(parent) = store_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let lock_path = store_path.with_extension("lock");
+        let guard = NonceLockGuard::acquire(&lock_path)?;
+
+        let update_res = (|| -> Result<(), String> {
+            let mut store: HashMap<String, u64> = if store_path.exists() {
+                crate::vault::validate_secure_path(&store_path, true)
+                    .map_err(|e| format!("Approval nonce store path unsafe: {}", e))?;
+                let raw = std::fs::read_to_string(&store_path)
+                    .map_err(|e| format!("Failed to read approval nonce store: {}", e))?;
+                if raw.trim().is_empty() {
+                    HashMap::new()
+                } else {
+                    serde_json::from_str(&raw)
+                        .map_err(|e| format!("Corrupted approval nonce store: {}", e))?
+                }
+            } else {
+                HashMap::new()
+            };
+
+            // Prune expired nonces so the store stays bounded
+            store.retain(|_, &mut exp| exp >= now);
+
+            if store.contains_key(nonce) {
+                return Err("Approval token replay detected (already consumed).".to_string());
+            }
+            store.insert(nonce.to_string(), expires_at);
+
+            let json = serde_json::to_string(&store)
+                .map_err(|e| format!("Failed to serialize approval nonce store: {}", e))?;
+            let tmp_name = format!(
+                ".approval_nonces.{}.{:x}.tmp",
+                std::process::id(),
+                OsRng.next_u64()
+            );
+            let tmp_path = store_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(tmp_name);
+            {
+                use std::io::Write;
+                let mut f = crate::vault::create_secure_file_exclusive(&tmp_path, 0o600)
+                    .map_err(|e| format!("Failed to create temp approval nonce store: {}", e))?;
+                f.write_all(json.as_bytes())
+                    .map_err(|e| format!("Failed to write temp approval nonce store: {}", e))?;
+                f.sync_all()
+                    .map_err(|e| format!("Failed to sync temp approval nonce store: {}", e))?;
+            }
+            crate::vault::atomic_replace_file(&tmp_path, &store_path)
+                .map_err(|e| format!("Failed to persist approval nonce store: {}", e))?;
+            Ok(())
+        })();
+
+        let release_res = guard.release();
+        update_res?;
+        release_res?;
+        Ok(())
+    }
+
+    pub fn configured_ttl_secs() -> u64 {
+        std::env::var("SECRETGUARD_APPROVAL_TTL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0 && n <= 3600)
+            .unwrap_or(DEFAULT_APPROVAL_TTL_SECS)
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn issue_challenge(
+        &self,
+        req: &OperationRequest,
+        ttl_secs: Option<u64>,
+    ) -> ApprovalChallenge {
+        let mut raw = [0u8; 16];
+        OsRng.fill_bytes(&mut raw);
+        let nonce: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+        let ttl = ttl_secs.unwrap_or_else(Self::configured_ttl_secs);
+        let expires = Self::now_secs().saturating_add(ttl);
+        let fp = Self::compute_request_fingerprint(req);
+        // Never expose secret values in approval prompts — only caller, operation, credential name, and target
+        let prompt = format!(
+            "Approve '{}' (PID {}) to perform '{}' on '{}' using credential '{}'? (expires in {}s)",
+            req.requester.executable_name,
+            req.requester.pid,
+            req.operation.as_str(),
+            crate::audit::sanitize_audit_target(&req.target_resource),
+            req.credential_name,
+            ttl
+        );
+        ApprovalChallenge {
+            nonce,
+            request_fingerprint: fp,
+            expires_at_epoch_secs: expires,
+            prompt,
+        }
+    }
+
+    pub fn approve_challenge(
+        &self,
+        challenge: &ApprovalChallenge,
+    ) -> Result<ApprovalToken, String> {
+        if Self::now_secs() > challenge.expires_at_epoch_secs {
+            return Err("Approval challenge expired before confirmation.".to_string());
+        }
+        let signature = Self::compute_token_signature(
+            &challenge.nonce,
+            &challenge.request_fingerprint,
+            challenge.expires_at_epoch_secs,
+        )?;
+        Ok(ApprovalToken {
+            nonce: challenge.nonce.clone(),
+            request_fingerprint: challenge.request_fingerprint.clone(),
+            expires_at_epoch_secs: challenge.expires_at_epoch_secs,
+            signature,
+        })
+    }
+
+    pub fn consume_approval(
+        &self,
+        req: &OperationRequest,
+        token: &ApprovalToken,
+    ) -> Result<(), String> {
+        let now = Self::now_secs();
+        if now > token.expires_at_epoch_secs {
+            return Err("Approval token has expired.".to_string());
+        }
+        Self::verify_token_signature(token)?;
+        let expected_fp = Self::compute_request_fingerprint(req);
+        if token.request_fingerprint != expected_fp {
+            return Err("Approval token does not match this exact request.".to_string());
+        }
+        {
+            let consumed = self
+                .consumed_nonces
+                .lock()
+                .map_err(|_| "Approval nonce store mutex poisoned".to_string())?;
+            if consumed.contains(&token.nonce) {
+                return Err("Approval token replay detected (already consumed).".to_string());
+            }
+        }
+        Self::record_consumed_nonce_persistent(&token.nonce, token.expires_at_epoch_secs, now)?;
+        let mut consumed = self
+            .consumed_nonces
+            .lock()
+            .map_err(|_| "Approval nonce store mutex poisoned".to_string())?;
+        consumed.insert(token.nonce.clone());
+        Ok(())
+    }
+}
+
 /// The Local Security Broker
 pub struct SecurityBroker {
     pub policy_engine: Arc<RwLock<PolicyEngine>>,
     pub audit_ledger: Arc<Mutex<AuditLedger>>,
+    pub approval_manager: Arc<ApprovalManager>,
 }
 
 impl Default for SecurityBroker {
@@ -460,6 +1263,7 @@ impl SecurityBroker {
         Ok(Self {
             policy_engine,
             audit_ledger: Arc::new(Mutex::new(ledger)),
+            approval_manager: Arc::new(ApprovalManager::default()),
         })
     }
 
@@ -471,24 +1275,30 @@ impl SecurityBroker {
         })
     }
 
+    fn record_and_persist(
+        &self,
+        req: &OperationRequest,
+        decision: &AuthorizationDecision,
+    ) -> Result<(), String> {
+        let rec = AuditLedger::append_decision_atomic(req, decision, None)?;
+        if let Ok(mut ledger) = self.audit_ledger.lock() {
+            ledger.records.push(rec);
+        }
+        Ok(())
+    }
+
     /// Evaluates an OperationRequest, records it to the tamper-evident audit ledger, and returns the decision
     pub fn authorize(&self, req: &OperationRequest) -> AuthorizationDecision {
-        let decision = {
-            let engine = self.policy_engine.read().unwrap();
-            engine.evaluate(req)
-        };
-
-        // Record decision in tamper-evident audit log with fail-closed guarantee
-        let record_res = if let Ok(mut ledger) = self.audit_ledger.lock() {
-            match ledger.record_decision(req, &decision) {
-                Ok(_) => ledger.save(None).map_err(|e| e.to_string()),
-                Err(e) => Err(format!("HMAC audit signing failed: {}", e)),
+        let decision = match self.policy_engine.read() {
+            Ok(engine) => engine.evaluate(req),
+            Err(_) => {
+                return AuthorizationDecision::Deny {
+                    reason: "Security Fail-Closed: Policy engine lock poisoned.".to_string(),
+                };
             }
-        } else {
-            Err("Audit ledger mutex poisoned".to_string())
         };
 
-        if let Err(e) = record_res {
+        if let Err(e) = self.record_and_persist(req, &decision) {
             return AuthorizationDecision::Deny {
                 reason: format!(
                     "Security Fail-Closed: Failed to record audit log ({}). Access denied.",
@@ -498,6 +1308,79 @@ impl SecurityBroker {
         }
 
         decision
+    }
+
+    /// Evaluates an OperationRequest with an optional single-use, request-bound ApprovalToken.
+    pub fn authorize_with_approval(
+        &self,
+        req: &OperationRequest,
+        approval: Option<&ApprovalToken>,
+    ) -> AuthorizationDecision {
+        let raw_decision = match self.policy_engine.read() {
+            Ok(engine) => engine.evaluate(req),
+            Err(_) => {
+                return AuthorizationDecision::Deny {
+                    reason: "Security Fail-Closed: Policy engine lock poisoned.".to_string(),
+                };
+            }
+        };
+
+        let final_decision = match raw_decision {
+            AuthorizationDecision::RequireHumanApproval { .. } => match approval {
+                Some(tok) => match self.approval_manager.consume_approval(req, tok) {
+                    Ok(()) => {
+                        if req.requester.requester_type == RequesterType::HumanInteractive {
+                            AuthorizationDecision::AllowRaw
+                        } else {
+                            AuthorizationDecision::AllowDelegated
+                        }
+                    }
+                    Err(err) => AuthorizationDecision::Deny {
+                        reason: format!("Approval rejected: {}", err),
+                    },
+                },
+                None => raw_decision,
+            },
+            other => other,
+        };
+
+        if let Err(e) = self.record_and_persist(req, &final_decision) {
+            return AuthorizationDecision::Deny {
+                reason: format!(
+                    "Security Fail-Closed: Failed to record audit log ({}). Access denied.",
+                    e
+                ),
+            };
+        }
+
+        final_decision
+    }
+
+    /// Centralized control-plane authorization for local CLI secret-access entry points
+    /// (`vault get`, `vault run`, `ghost virtualize`).
+    pub fn authorize_local_secret_access(
+        op: OperationType,
+        credential_name: &str,
+        target_resource: &str,
+        is_interactive_tty: bool,
+    ) -> Result<AuthorizationDecision, String> {
+        let my_pid = std::process::id();
+        let parent_pid = crate::identity::get_parent_pid(my_pid).unwrap_or(my_pid);
+        let caller = IdentityContext::from_pid_with_tty(parent_pid, is_interactive_tty)
+            .or_else(|_| IdentityContext::from_pid_with_tty(my_pid, is_interactive_tty))?;
+
+        let broker = Self::try_new()?;
+        let req = OperationRequest::new(caller, credential_name, op, target_resource);
+        let decision = broker.authorize(&req);
+        if decision.is_allowed() {
+            Ok(decision)
+        } else {
+            match decision {
+                AuthorizationDecision::Deny { reason } => Err(reason),
+                AuthorizationDecision::RequireHumanApproval { prompt, .. } => Err(prompt),
+                _ => unreachable!(),
+            }
+        }
     }
 
     /// Safely executes an HTTP operation on behalf of the caller without returning raw tokens
@@ -806,8 +1689,12 @@ SUBCOMMANDS:
         let broker = Self::new();
         match args[0].as_str() {
             "status" => {
-                let policies = broker.policy_engine.read().unwrap();
-                let ledger = broker.audit_ledger.lock().unwrap();
+                let (Ok(policies), Ok(ledger)) =
+                    (broker.policy_engine.read(), broker.audit_ledger.lock())
+                else {
+                    eprintln!("❌ Security Fail-Closed: Broker status lock poisoned.");
+                    return;
+                };
                 println!("🛡️  SecretGuard Local Security Broker Status");
                 println!("────────────────────────────────────────────");
                 println!("Active Policy Rules:  {}", policies.rules.len());
@@ -905,5 +1792,151 @@ mod tests {
 
         std::env::remove_var("SECRETGUARD_DIR");
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_nonce_lock_guard_normal_cleanup_mismatch_and_reparse_rejection() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "sg_nonce_guard_unit_{}_{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let lock_path = base_dir.join("approval_nonces.lock");
+
+        // 1. Normal acquire + release cleans up lock file
+        let guard = NonceLockGuard::acquire(&lock_path).unwrap();
+        assert!(lock_path.exists());
+        guard.release().unwrap();
+        assert!(!lock_path.exists());
+
+        // 2. Owner-tag mismatch fails closed and MUST NOT delete another owner's lock file
+        let mut mismatch_guard = NonceLockGuard::acquire(&lock_path).unwrap();
+        mismatch_guard.owner_tag = "pid=999999\nnonce=wrong\n".to_string();
+        let err = mismatch_guard.cleanup().unwrap_err();
+        assert!(
+            err.contains("ownership mismatch"),
+            "expected ownership mismatch error, got: {}",
+            err
+        );
+        assert!(
+            lock_path.exists(),
+            "lock file belonging to another owner must NOT be deleted"
+        );
+        let _ = std::fs::remove_file(&lock_path);
+
+        // 3. Reparse-point / symlink at lock_path is rejected fail-closed
+        #[cfg(windows)]
+        {
+            let target_dir = base_dir.join("junction_target");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let mklink = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &lock_path.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            if mklink.status.success() {
+                let mut rep_guard = NonceLockGuard {
+                    file: None,
+                    lock_path: lock_path.clone(),
+                    owner_tag: "pid=1\nnonce=00\n".to_string(),
+                    released: false,
+                };
+                let err = rep_guard.cleanup().unwrap_err();
+                assert!(
+                    err.contains("symlink") || err.contains("reparse"),
+                    "expected reparse-point rejection, got: {}",
+                    err
+                );
+                let _ = std::fs::remove_dir(&lock_path);
+            }
+        }
+
+        // 4. Cleanup failure when lock file is exclusively held (Windows) fails closed
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&lock_path, "pid=1\nnonce=00\n").unwrap();
+            let _holder = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .unwrap();
+            let mut held_guard = NonceLockGuard {
+                file: None,
+                lock_path: lock_path.clone(),
+                owner_tag: "pid=1\nnonce=00\n".to_string(),
+                released: false,
+            };
+            let err = held_guard.cleanup().unwrap_err();
+            assert!(
+                err.contains("Failed to verify") || err.contains("sharing violation"),
+                "expected fail-closed cleanup error, got: {}",
+                err
+            );
+            drop(_holder);
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_ssrf_production_and_offline_mock_boundaries() {
+        let ssrf_vectors = [
+            "https://127.0.0.1/secret",
+            "https://10.0.0.1/secret",
+            "https://192.168.1.1/secret",
+            "https://[::1]/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://service.internal/api",
+            "https://printer.local/api",
+            "https://localhost/api",
+            "https://user@api.github.com/user",
+            "https://user%40api.github.com/user",
+            "https://api.github.com\\evil/user",
+            "https://api.github.com%5cevil/user",
+            "https://api.github.com%5Cevil/user",
+            "https://0x7f000001/secret",
+        ];
+
+        for bad in ssrf_vectors {
+            assert!(
+                validate_url_and_destination(bad).is_err(),
+                "production SSRF validator must reject {}",
+                bad
+            );
+            assert!(
+                validate_destination_internal(bad, true).is_err(),
+                "offline mock validator must still reject SSRF vector {}",
+                bad
+            );
+        }
+
+        // Production mode fails closed on unresolvable DNS
+        assert!(
+            validate_url_and_destination("https://nonexistent.invalid/api").is_err(),
+            "production mode must fail closed on DNS failure"
+        );
+
+        // Offline mock mode permits public/mock destinations without DNS resolution or network I/O
+        for mock_ok in [
+            "https://api.github.com/repos/org/repo/pulls",
+            "https://nonexistent.invalid/offline-mock",
+            "mock://api.github.com/test",
+            "test://api.github.com/test",
+        ] {
+            let dest = validate_destination_internal(mock_ok, true)
+                .unwrap_or_else(|e| panic!("offline mock should allow {}: {}", mock_ok, e));
+            assert!(dest.is_mock);
+            assert!(dest.pinned_ip.is_none());
+        }
     }
 }

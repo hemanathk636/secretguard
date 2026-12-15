@@ -1,6 +1,20 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
+
+const MAX_MOCK_PROXY_CONCURRENT_CLIENTS: usize = 32;
+const MOCK_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct MockProxyServer;
 
@@ -15,10 +29,43 @@ impl MockProxyServer {
             .map_err(|e| format!("Failed to get local address: {}", e))?;
 
         let addr_str = local_addr.to_string();
+        let active_clients = Arc::new(AtomicUsize::new(0));
 
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for mut stream in listener.incoming().flatten() {
+                let acquired = {
+                    let mut cur = active_clients.load(Ordering::Acquire);
+                    loop {
+                        if cur >= MAX_MOCK_PROXY_CONCURRENT_CLIENTS {
+                            break false;
+                        }
+                        match active_clients.compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                };
+                if !acquired {
+                    let _ = stream.set_write_timeout(Some(MOCK_PROXY_IO_TIMEOUT));
+                    let body = r#"{"error":"mock proxy busy"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+                let guard = ActiveClientGuard(Arc::clone(&active_clients));
                 thread::spawn(move || {
+                    let _guard = guard;
+                    let _ = stream.set_read_timeout(Some(MOCK_PROXY_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(MOCK_PROXY_IO_TIMEOUT));
                     let _ = Self::handle_client(stream);
                 });
             }
@@ -45,7 +92,7 @@ impl MockProxyServer {
             // Stripe Mock Response
             (
                 "200 OK",
-                r#"{"id":"pi_mock123","object":"payment_intent","amount":2000,"currency":"usd","status":"succeeded","client_secret":"pi_mock123_secret_mock"}"#,
+                r#"{"id":"pi_mock123","object":"payment_intent","amount":2000,"currency":"usd","status":"succeeded"}"#,
             )
         } else {
             // Generic 200 OK

@@ -19,7 +19,9 @@ Security Guarantees:
    narrowly scoped synthetic fixture allowlisting.
 """
 
+import gzip
 import hashlib
+import io
 import math
 import os
 import re
@@ -28,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unicodedata
 import zipfile
 
@@ -373,6 +376,81 @@ def scan_archive_contents(archive_path: str, kind: str) -> list[str]:
     return sorted(members)
 
 
+def _zip_datetime_from_epoch(mtime: int) -> tuple[int, int, int, int, int, int]:
+    """Return a deterministic DOS-compatible UTC tuple clamped to >= 1980-01-01."""
+    if mtime <= 0:
+        return (1980, 1, 1, 0, 0, 0)
+    tm = time.gmtime(mtime)
+    if tm.tm_year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+
+
+def _write_deterministic_targz(
+    tar_path: str, entries: list[tuple[str, bytes, int]], mtime: int = 0
+) -> None:
+    """Write a reproducible .tar.gz archive with sorted entries and normalized metadata."""
+    with open(tar_path, "wb") as raw_f:
+        with gzip.GzipFile(filename="", fileobj=raw_f, mode="wb", mtime=mtime) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tf:
+                for arcname, data, mode in sorted(entries, key=lambda item: item[0]):
+                    ti = tarfile.TarInfo(name=arcname)
+                    ti.size = len(data)
+                    ti.mode = mode
+                    ti.mtime = mtime
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = "root"
+                    ti.gname = "root"
+                    tf.addfile(ti, io.BytesIO(data))
+
+
+def _write_deterministic_zip(
+    zip_path: str, entries: list[tuple[str, bytes, int]], mtime: int = 0
+) -> None:
+    """Write a reproducible .zip archive with sorted entries and normalized timestamps."""
+    dt = _zip_datetime_from_epoch(mtime)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for arcname, data, mode in sorted(entries, key=lambda item: item[0]):
+            zi = zipfile.ZipInfo(arcname, date_time=dt)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = (stat.S_IFREG | mode) << 16
+            zf.writestr(zi, data)
+
+
+def package_binary_archive(binary_path: str, archive_path: str, mtime: int = 0) -> str:
+    """Package a compiled release binary into a deterministic .tar.gz or .zip with .sha256."""
+    if not os.path.exists(binary_path):
+        raise FileNotFoundError(f"Release binary not found: {binary_path}")
+    if os.path.islink(binary_path) or not os.path.isfile(binary_path):
+        raise ValueError(f"Release binary must be a regular file (not symlink/directory): {binary_path}")
+
+    with open(binary_path, "rb") as f:
+        data = f.read()
+
+    if len(data) == 0:
+        raise ValueError(f"Release binary is empty (0 bytes): {binary_path}")
+
+    out_dir = os.path.dirname(os.path.abspath(archive_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    arcname = os.path.basename(binary_path)
+    entries = [(arcname, data, 0o755)]
+
+    if archive_path.endswith(".tar.gz"):
+        _write_deterministic_targz(archive_path, entries, mtime=mtime)
+    elif archive_path.endswith(".zip"):
+        _write_deterministic_zip(archive_path, entries, mtime=mtime)
+    else:
+        raise ValueError(f"Unsupported binary archive extension: {archive_path}")
+
+    digest = sha256_file(archive_path)
+    with open(archive_path + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{digest}  {os.path.basename(archive_path)}\n")
+    return digest
+
+
 def package_clean_release(
     repo_dir: str,
     out_dir: str,
@@ -394,51 +472,25 @@ def package_clean_release(
     zip_path = os.path.join(out_dir, f"secretguard-{version_label}.zip")
 
     expected_members: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="sg_release_stage_") as stage_root:
-        stage_dir = os.path.join(stage_root, prefix)
-        os.makedirs(stage_dir, exist_ok=True)
+    archive_entries: list[tuple[str, bytes, int]] = []
+    # Stage strictly from immutable Git blob objects in sorted order
+    for mode, blob_oid, rel_path in sorted(manifest, key=lambda item: item[2]):
+        blob_bytes = read_git_blob(repo_dir, blob_oid)
+        text = blob_bytes.decode("utf-8", errors="ignore")
+        scan_errors = scan_text_for_secrets(rel_path, text)
+        if scan_errors:
+            raise RuntimeError(
+                "Staged commit secret scan FAILED:\n  - " + "\n  - ".join(scan_errors)
+            )
 
-        # Stage strictly from immutable Git blob objects
-        for mode, blob_oid, rel_path in manifest:
-            blob_bytes = read_git_blob(repo_dir, blob_oid)
-            text = blob_bytes.decode("utf-8", errors="ignore")
-            scan_errors = scan_text_for_secrets(rel_path, text)
-            if scan_errors:
-                raise RuntimeError(
-                    "Staged commit secret scan FAILED:\n  - " + "\n  - ".join(scan_errors)
-                )
+        arcname = f"{prefix}/{rel_path}"
+        perm = 0o755 if (mode == "100755" or rel_path.endswith(".sh")) else 0o644
+        archive_entries.append((arcname, blob_bytes, perm))
+        expected_members.append(arcname)
 
-            dst = os.path.join(stage_dir, rel_path)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as f:
-                f.write(blob_bytes)
-            expected_members.append(f"{prefix}/{rel_path}")
-
-        expected_members.sort()
-
-        with tarfile.open(tar_path, "w:gz") as tf:
-            for mode, _, rel_path in manifest:
-                full = os.path.join(stage_dir, rel_path)
-                arcname = f"{prefix}/{rel_path}"
-                ti = tf.gettarinfo(full, arcname=arcname)
-                ti.mode = 0o755 if (mode == "100755" or rel_path.endswith(".sh")) else 0o644
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = "root"
-                ti.gname = "root"
-                with open(full, "rb") as f:
-                    tf.addfile(ti, f)
-
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for mode, _, rel_path in manifest:
-                full = os.path.join(stage_dir, rel_path)
-                arcname = f"{prefix}/{rel_path}"
-                zi = zipfile.ZipInfo(arcname)
-                zi.compress_type = zipfile.ZIP_DEFLATED
-                perm = 0o755 if (mode == "100755" or rel_path.endswith(".sh")) else 0o644
-                zi.external_attr = (stat.S_IFREG | perm) << 16
-                with open(full, "rb") as f:
-                    zf.writestr(zi, f.read())
+    expected_members.sort()
+    _write_deterministic_targz(tar_path, archive_entries, mtime=0)
+    _write_deterministic_zip(zip_path, archive_entries, mtime=0)
 
     # Scan both archives & verify 100% parity with Git commit manifest
     tar_members = scan_archive_contents(tar_path, "tar")
@@ -451,18 +503,29 @@ def package_clean_release(
 
     tar_sha = sha256_file(tar_path)
     zip_sha = sha256_file(zip_path)
-    with open(tar_path + ".sha256", "w", encoding="utf-8") as f:
+    with open(tar_path + ".sha256", "w", encoding="utf-8", newline="\n") as f:
         f.write(f"{tar_sha}  {os.path.basename(tar_path)}\n")
-    with open(zip_path + ".sha256", "w", encoding="utf-8") as f:
+    with open(zip_path + ".sha256", "w", encoding="utf-8", newline="\n") as f:
         f.write(f"{zip_sha}  {os.path.basename(zip_path)}\n")
 
     return tar_path, zip_path, tar_sha, zip_sha, len(tar_members), commit_sha
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--binary":
+        bin_p = sys.argv[2]
+        arch_p = sys.argv[3]
+        epoch = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+        digest = package_binary_archive(bin_p, arch_p, mtime=epoch)
+        print(f"BINARY ARCHIVE: {arch_p}")
+        print(f"SHA256:         {digest}")
+        sys.exit(0)
+
     if len(sys.argv) < 4:
         print(
-            "Usage: package_release.py <repo_dir> <out_dir> <version_label> [git_ref]",
+            "Usage:\n"
+            "  package_release.py <repo_dir> <out_dir> <version_label> [git_ref]\n"
+            "  package_release.py --binary <binary_path> <archive_path> [mtime_epoch]",
             file=sys.stderr,
         )
         sys.exit(2)

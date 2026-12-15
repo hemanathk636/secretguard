@@ -33,16 +33,18 @@ pub fn decode_base64(input: &str) -> Option<String> {
         }
     }
 
-    // Must be valid printable UTF-8 to be a secret token
-    if buf.len() >= 10
-        && buf
-            .iter()
-            .all(|&c| (32..=126).contains(&c) || c == b'\n' || c == b'\r' || c == b'\t')
-    {
-        String::from_utf8(buf).ok()
-    } else {
-        None
+    // Must be valid printable UTF-8 (allowing non-control Unicode such as zero-width format chars)
+    if buf.len() >= 10 {
+        if let Ok(decoded) = String::from_utf8(buf) {
+            if decoded
+                .chars()
+                .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
+            {
+                return Some(decoded);
+            }
+        }
     }
+    None
 }
 
 /// Decodes URL percent-encoded characters (e.g., %2F -> /, %3A -> :)

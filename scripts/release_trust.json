@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0",
+  "status": "UNCONFIGURED_AWAITING_OFFLINE_KEY",
+  "minisign_public_key": null,
+  "key_id": null,
+  "notes": "Production release promotion and verification FAIL CLOSED until the maintainer generates an air-gapped Minisign keypair, sets minisign_public_key (RW...) and key_id, and sets status to CONFIGURED."
+}

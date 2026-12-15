@@ -30,7 +30,7 @@ We actively maintain and provide security patches for the following versions:
 ### What SecretGuard Defends Against
 - **Accidental Terminal & Shell History Leaks:** Intercepts credentials in shell buffers (`zsh`, `bash`, `powershell`) and `vault run` output streams before they hit history files or terminal logs.
 - **Git & Codebase Leaks:** Pre-commit and repository scanning (`scan`, `audit git`) catch secrets before commits reach remotes.
-- **AI Agent & MCP Context Exposure:** Isolates raw secrets behind Ghost Tokens, policy-enforced broker operations, repository allowlists, and kernel-verified IPC peer identity (`SO_PEERCRED` / `GetExtendedTcpTable`).
+- **AI Agent & MCP Context Exposure:** Isolates raw secrets behind Ghost Tokens, policy-enforced broker operations, repository allowlists, and kernel-verified IPC peer identity (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID` on macOS UDS, `GetExtendedTcpTable` on Windows).
 - **SSRF & URL Userinfo Spoofing:** Parses URLs once, rejects `@` userinfo, blocks private/loopback/metadata IPs, and pins resolved DNS destinations.
 - **Filesystem Symlink / TOCTOU Races:** Uses descriptor-relative `openat(..., O_NOFOLLOW)` traversal on Unix and ancestor directory handle anchoring (`FILE_SHARE_DELETE` omitted) on Windows.
 
@@ -43,40 +43,56 @@ We actively maintain and provide security patches for the following versions:
 
 ## Known Limitations
 
-- **Installer Authenticity Verification (`install.sh`):** `install.sh` **fails closed** if `gh` CLI is unavailable (unless `SECRETGUARD_MINISIGN_PUBKEY` is explicitly pinned). SHA-256 checksums verify download integrity only, not release authenticity.
-- **Continuous Agent Containment:** The agent firewall (`firewall`) inspects the wrapped command and output streams, but cannot intercept every subsequent child syscall or network packet outside the broker without OS sandboxing.
+- **Installer Dual-Layer Verification (`install.sh` & `install.ps1`):** Both installers **fail closed** unless **both** cryptographic verification layers succeed before extraction: (1) offline Minisign verification over `SHA256SUMS` (`minisign` CLI + pinned `SECRETGUARD_MINISIGN_PUBKEY` + exact `SHA256SUMS` digest binding) **and** (2) GitHub OIDC SLSA build provenance (`gh attestation verify`). Missing `gh`, missing `minisign`, or missing `SECRETGUARD_MINISIGN_PUBKEY` never triggers a single-layer downgrade, stale tag fallback, or `cargo install` fallback. SHA-256 checksums verify download integrity only, not release authenticity.
+- **Production Minisign Trust Status (`UNCONFIGURED_AWAITING_OFFLINE_KEY`):** `scripts/release_trust.json` currently has `minisign_public_key: null`. Until the maintainer supplies the air-gapped Minisign public key (`RW...`) and `key_id`, production release promotion (`promote-release`) and default online installs fail closed by design.
+- **Audit Key & Ledger Same Trust Boundary:** The tamper-evident audit HMAC key and audit ledger reside in the same `SECRETGUARD_DIR` / OS-user state directory. The local audit ledger detects accidental corruption or unauthenticated tampering, but does **not** independently protect audit evidence against a same-UID or privileged local attacker with write access to that directory; external anchoring (e.g., remote append-only log or offline checkpoint export) is required for that threat model.
+- **`SECRETGUARD_DIR` Configuration Override:** `SECRETGUARD_DIR` is a same-UID configuration override used to relocate SecretGuard's vault, audit, and approval-nonce state directory; processes running under the same OS user already share OS-level access to that state.
+- **Continuous Agent Containment (Cooperative MCP Boundary):** SecretGuard's MCP gateway, IPC broker, and `firewall` provide **protocol-level mediation**, not an OS-level kernel sandbox. Native agent tools or direct child syscalls outside SecretGuard's MCP/wrapper path can bypass mediation unless separately restricted by the host OS or provider sandbox.
+- **macOS Peer-PID Limitation (TCP vs UDS):** On macOS, Unix-domain socket (UDS) IPC verifies kernel peer PIDs via `LOCAL_PEEREPID`, whereas loopback TCP peer-PID verification remains unsupported (`None`) and post-auth IPC calls requiring verified peer identity over TCP fail closed.
+- **Constant-Time Comparison Scope:** `constant_time_eq` avoids data-dependent early exit for equal-length byte slices, but does not provide length-independent timing for variable-length inputs; IPC bearer tokens, dashboard bootstrap tokens, and CSRF tokens are hashed to fixed 32-byte SHA-256 digests before comparison.
+- **Workspace Safe-Open Residual Risks:** Same-filesystem/volume hardlinks and pre-existing Unix mount points inside a workspace are not blocked by `O_NOFOLLOW` or `FILE_ATTRIBUTE_REPARSE_POINT`. Windows `list_child_names_bounded` uses `fs::read_dir` while ancestor handles are locked without `FILE_SHARE_DELETE`.
 - **Upstream Revocation (`immune` / `panic`):** Local vault/lifecycle quarantine is immediate and offline, whereas upstream provider revocation/status checks require outbound HTTPS connectivity and provider API support.
 
 ---
 
 ## Release Verification Guide
 
-Verify both **integrity** (SHA-256) and **authenticity/provenance** (Sigstore SLSA via GitHub CLI) before running any downloaded release binary:
+> **Release Environment & Dual-Layer Trust Model:** Official releases use a two-stage fail-closed pipeline in `.github/workflows/release.yml` gated by a protected GitHub `release` deployment environment (requiring maintainer approval, `refs/heads/main`, and `v*` tag policy matching `main` ancestry and `Cargo.toml` version). Tag pushes (`prepare-draft-release`) stage an 11-file **draft** release with CycloneDX 1.5 SBOM, `release-manifest.json`, `SHA256SUMS`, and OIDC SLSA provenance. Promotion (`promote-release`) is blocked until `scripts/release_trust.json` is configured with the maintainer's air-gapped Minisign public key (`RW...`), `SHA256SUMS.minisig` is verified, all 7 OIDC attestations pass, and the exact 12-file asset set is validated.
+
+> **Current Trust State:** `scripts/release_trust.json` is **`UNCONFIGURED_AWAITING_OFFLINE_KEY`** (`minisign_public_key: null`). Production release promotion remains blocked until the real offline public key is pinned here and in `scripts/release_trust.json`.
+
+Verify **all three layers** — (1) Minisign signature over `SHA256SUMS`, (2) SHA-256 digest integrity, and (3) GitHub OIDC SLSA provenance — before running any downloaded release binary:
 
 ### Linux / macOS
 ```bash
-# 1. Integrity check
-sha256sum -c secretguard-<TARGET>.tar.gz.sha256   # or: shasum -a 256 -c ...
+# 1. Offline Minisign signature over SHA256SUMS (requires pinned public key)
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "<PINNED_MINISIGN_PUBKEY>"
 
-# 2. Authenticity & SLSA provenance check
+# 2. Integrity check against authenticated SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing   # or: shasum -a 256 -c SHA256SUMS --ignore-missing
+
+# 3. Online GitHub OIDC / SLSA provenance check
 gh attestation verify secretguard-<TARGET>.tar.gz \
   --repo hemanathk636/secretguard \
   --signer-workflow hemanathk636/secretguard/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0 \
+  --source-ref refs/tags/<TAG> \
   --deny-self-hosted-runners
 ```
 
 ### Windows (PowerShell)
 ```powershell
-# 1. Integrity check
-Get-FileHash .\secretguard-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Get-Content .\secretguard-x86_64-pc-windows-msvc.zip.sha256
+# 1. Offline Minisign signature over SHA256SUMS (requires pinned public key)
+minisign -Vm .\SHA256SUMS -x .\SHA256SUMS.minisig -P "<PINNED_MINISIGN_PUBKEY>"
 
-# 2. Authenticity & SLSA provenance check
+# 2. Integrity check against authenticated SHA256SUMS
+Get-FileHash .\secretguard-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Select-String -Path .\SHA256SUMS -Pattern "secretguard-x86_64-pc-windows-msvc\.zip"
+
+# 3. Online GitHub OIDC / SLSA provenance check
 gh attestation verify .\secretguard-x86_64-pc-windows-msvc.zip `
   --repo hemanathk636/secretguard `
   --signer-workflow hemanathk636/secretguard/.github/workflows/release.yml `
-  --source-ref refs/tags/v1.0.0 `
+  --source-ref refs/tags/<TAG> `
   --deny-self-hosted-runners
 ```
 

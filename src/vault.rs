@@ -1,8 +1,9 @@
 use crate::SecretGuardEngine;
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Key, Nonce,
 };
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -217,8 +218,11 @@ pub mod win32 {
     pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
     pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+    pub const FILE_ATTRIBUTE_DEVICE: u32 = 0x00000040;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+    pub const FILE_TYPE_DISK: u32 = 0x0001;
     pub const SE_FILE_OBJECT: i32 = 1;
+    pub const ACL_REVISION: u32 = 2;
 
     #[repr(C)]
     #[derive(Default, Debug)]
@@ -323,6 +327,7 @@ pub mod win32 {
             hFile: *mut c_void,
             lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
         ) -> i32;
+        pub fn GetFileType(hFile: *mut c_void) -> u32;
         pub fn CloseHandle(hObject: *mut c_void) -> i32;
         pub fn GetSecurityInfo(
             handle: *mut c_void,
@@ -356,6 +361,162 @@ pub mod win32 {
             pOwner: *mut *mut c_void,
             lpbOwnerDefaulted: *mut i32,
         ) -> i32;
+
+        pub fn GetLengthSid(pSid: *const c_void) -> u32;
+        pub fn InitializeAcl(pAcl: *mut c_void, nAclLength: u32, dwAclRevision: u32) -> i32;
+        pub fn AddAccessAllowedAce(
+            pAcl: *mut c_void,
+            dwAceRevision: u32,
+            AccessMask: u32,
+            pSid: *const c_void,
+        ) -> i32;
+        pub fn SetSecurityInfo(
+            handle: *mut c_void,
+            ObjectType: i32,
+            SecurityInfo: u32,
+            psidOwner: *const c_void,
+            psidGroup: *const c_void,
+            pDacl: *const c_void,
+            pSacl: *const c_void,
+        ) -> u32;
+    }
+
+    /// Applies an explicit, protected NTFS DACL on an open file handle, disabling inheritance
+    /// and granting GENERIC_ALL only to the current user, BUILTIN\Administrators, and NT AUTHORITY\SYSTEM.
+    ///
+    /// # Safety
+    /// `h_file` must be a valid open Windows file handle with `WRITE_DAC` access.
+    pub unsafe fn set_restricted_handle_dacl(
+        h_file: *mut c_void,
+        path: &Path,
+    ) -> Result<(), String> {
+        let mut h_token: *mut c_void = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h_token) } == 0
+            || h_token.is_null()
+        {
+            return Err(format!(
+                "Security Error: Failed to open current process token while restricting ACL on '{}'.",
+                path.display()
+            ));
+        }
+
+        let mut token_len = 0u32;
+        unsafe {
+            GetTokenInformation(h_token, TokenUser, std::ptr::null_mut(), 0, &mut token_len);
+        }
+        if token_len == 0 {
+            unsafe {
+                CloseHandle(h_token);
+            }
+            return Err(format!(
+                "Security Error: Failed to size process token user while restricting ACL on '{}'.",
+                path.display()
+            ));
+        }
+
+        let mut token_buf = vec![0u8; token_len as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                h_token,
+                TokenUser,
+                token_buf.as_mut_ptr() as *mut c_void,
+                token_len,
+                &mut token_len,
+            )
+        };
+        unsafe {
+            CloseHandle(h_token);
+        }
+        if ok == 0 {
+            return Err(format!(
+                "Security Error: Failed to read process token user while restricting ACL on '{}'.",
+                path.display()
+            ));
+        }
+
+        let token_user = unsafe { &*(token_buf.as_ptr() as *const TOKEN_USER) };
+        let current_user_sid = token_user.User.Sid;
+
+        let mut admin_sid_buf = [0u8; 68];
+        let mut admin_sid_len = admin_sid_buf.len() as u32;
+        if unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                std::ptr::null(),
+                admin_sid_buf.as_mut_ptr() as *mut c_void,
+                &mut admin_sid_len,
+            )
+        } == 0
+        {
+            return Err("Security Error: Failed to build Administrators SID.".to_string());
+        }
+
+        let mut system_sid_buf = [0u8; 68];
+        let mut system_sid_len = system_sid_buf.len() as u32;
+        if unsafe {
+            CreateWellKnownSid(
+                WinLocalSystemSid,
+                std::ptr::null(),
+                system_sid_buf.as_mut_ptr() as *mut c_void,
+                &mut system_sid_len,
+            )
+        } == 0
+        {
+            return Err("Security Error: Failed to build SYSTEM SID.".to_string());
+        }
+
+        let sids: [*const c_void; 3] = [
+            current_user_sid as *const c_void,
+            admin_sid_buf.as_ptr() as *const c_void,
+            system_sid_buf.as_ptr() as *const c_void,
+        ];
+
+        let mut acl_size: usize = 8; // sizeof(ACL)
+        let ace_overhead = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+        for &sid in &sids {
+            acl_size += ace_overhead + unsafe { GetLengthSid(sid) } as usize;
+        }
+        // Align to 4 bytes
+        acl_size = (acl_size + 3) & !3;
+
+        let mut acl_buf = vec![0u8; acl_size];
+        let p_acl = acl_buf.as_mut_ptr() as *mut c_void;
+        if unsafe { InitializeAcl(p_acl, acl_size as u32, ACL_REVISION) } == 0 {
+            return Err(format!(
+                "Security Error: InitializeAcl failed for '{}'.",
+                path.display()
+            ));
+        }
+
+        for &sid in &sids {
+            if unsafe { AddAccessAllowedAce(p_acl, ACL_REVISION, GENERIC_ALL, sid) } == 0 {
+                return Err(format!(
+                    "Security Error: AddAccessAllowedAce failed for '{}'.",
+                    path.display()
+                ));
+            }
+        }
+
+        let status = unsafe {
+            SetSecurityInfo(
+                h_file,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null(),
+                std::ptr::null(),
+                p_acl,
+                std::ptr::null(),
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "Security Error: SetSecurityInfo failed to restrict DACL on '{}' (Win32 error: {}).",
+                path.display(),
+                status
+            ));
+        }
+
+        Ok(())
     }
 
     pub fn to_wide_null(path: &Path) -> Vec<u16> {
@@ -981,17 +1142,35 @@ pub fn validate_secure_path(path: &Path, is_file: bool) -> Result<(), String> {
 
         // 2. Validate target path on Windows (if existing) using handle-based inspection while ancestor handles are held
         let wide_target = win32::to_wide_null(&resolved_path);
-        let h_target = unsafe {
-            win32::CreateFileW(
-                wide_target.as_ptr(),
-                win32::GENERIC_READ | win32::READ_CONTROL,
-                win32::FILE_SHARE_READ,
-                std::ptr::null_mut(),
-                win32::OPEN_EXISTING,
-                win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
+        let share_mode = if is_file {
+            win32::FILE_SHARE_READ
+        } else {
+            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE
         };
+        let mut h_target = -1isize as *mut c_void;
+        let mut last_open_err = 0u32;
+        for attempt in 0..10 {
+            h_target = unsafe {
+                win32::CreateFileW(
+                    wide_target.as_ptr(),
+                    win32::GENERIC_READ | win32::READ_CONTROL,
+                    share_mode,
+                    std::ptr::null_mut(),
+                    win32::OPEN_EXISTING,
+                    win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h_target != (-1isize as *mut c_void) && !h_target.is_null() {
+                break;
+            }
+            last_open_err = unsafe { win32::GetLastError() };
+            if last_open_err == 32 && attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            break;
+        }
 
         if h_target != (-1isize as *mut c_void) && !h_target.is_null() {
             let mut file_info = win32::BY_HANDLE_FILE_INFORMATION::default();
@@ -1037,12 +1216,11 @@ pub fn validate_secure_path(path: &Path, is_file: bool) -> Result<(), String> {
             }
             val_res?;
         } else {
-            let err = unsafe { win32::GetLastError() };
-            if err != 2 && err != 3 {
+            if last_open_err != 2 && last_open_err != 3 {
                 return Err(format!(
                     "Security Error: Cannot inspect target '{}' (Win32 error: {}). Aborting to fail closed.",
                     resolved_path.display(),
-                    err
+                    last_open_err
                 ));
             }
         }
@@ -1451,29 +1629,41 @@ pub fn open_secure_file_for_read(path: &Path) -> Result<Option<fs::File>, String
 
         // WHILE ancestor handles are actively held (locking path against TOCTOU rename/delete), open target file handle
         let wide_target = win32::to_wide_null(&resolved_path);
-        let h_target = unsafe {
-            win32::CreateFileW(
-                wide_target.as_ptr(),
-                win32::GENERIC_READ | win32::READ_CONTROL,
-                win32::FILE_SHARE_READ,
-                std::ptr::null_mut(),
-                win32::OPEN_EXISTING,
-                win32::FILE_ATTRIBUTE_NORMAL
-                    | win32::FILE_FLAG_BACKUP_SEMANTICS
-                    | win32::FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
+        let mut h_target = -1isize as *mut c_void;
+        let mut last_open_err = 0u32;
+        for attempt in 0..10 {
+            h_target = unsafe {
+                win32::CreateFileW(
+                    wide_target.as_ptr(),
+                    win32::GENERIC_READ | win32::READ_CONTROL,
+                    win32::FILE_SHARE_READ,
+                    std::ptr::null_mut(),
+                    win32::OPEN_EXISTING,
+                    win32::FILE_ATTRIBUTE_NORMAL
+                        | win32::FILE_FLAG_BACKUP_SEMANTICS
+                        | win32::FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h_target != (-1isize as *mut c_void) && !h_target.is_null() {
+                break;
+            }
+            last_open_err = unsafe { win32::GetLastError() };
+            if last_open_err == 32 && attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            break;
+        }
 
         if h_target == (-1isize as *mut c_void) || h_target.is_null() {
-            let err = unsafe { win32::GetLastError() };
-            if err == 2 || err == 3 {
+            if last_open_err == 2 || last_open_err == 3 {
                 return Ok(None);
             }
             return Err(format!(
                 "Security Error: Failed to open target handle for '{}' (Win32 error: {}). Aborting.",
                 resolved_path.display(),
-                err
+                last_open_err
             ));
         }
 
@@ -1717,7 +1907,7 @@ pub fn create_secure_file_exclusive(path: &Path, mode: u32) -> Result<fs::File, 
         let h_target = unsafe {
             win32::CreateFileW(
                 wide_target.as_ptr(),
-                win32::GENERIC_READ | win32::GENERIC_WRITE | win32::READ_CONTROL,
+                win32::GENERIC_READ | win32::GENERIC_WRITE | win32::READ_CONTROL | win32::WRITE_DAC,
                 0, // Exclusive access: no sharing
                 std::ptr::null_mut(),
                 win32::CREATE_NEW,
@@ -1733,6 +1923,14 @@ pub fn create_secure_file_exclusive(path: &Path, mode: u32) -> Result<fs::File, 
                 resolved_path.display(),
                 err
             ));
+        }
+
+        if let Err(e) = unsafe { win32::set_restricted_handle_dacl(h_target, &resolved_path) } {
+            unsafe {
+                win32::CloseHandle(h_target);
+            }
+            let _ = fs::remove_file(&resolved_path);
+            return Err(e);
         }
 
         let val_res =
@@ -2023,6 +2221,7 @@ pub fn get_or_generate_master_key() -> Result<[u8; 32], String> {
 
             let mut key = [0u8; 32];
             key.copy_from_slice(&bytes);
+            volatile_zeroize(&mut bytes);
             return Ok(key);
         }
 
@@ -2066,6 +2265,27 @@ pub fn get_or_generate_master_key() -> Result<[u8; 32], String> {
     ))
 }
 
+/// Compiler-resistant best-effort zeroization of sensitive byte buffers.
+/// Note: OS paging, allocator copies, or compiler register spills prior to drop cannot be guaranteed erased.
+#[inline(never)]
+pub fn volatile_zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Compiler-resistant best-effort zeroization of a String buffer before clearing.
+#[inline(never)]
+pub fn volatile_zeroize_str(s: &mut String) {
+    unsafe {
+        volatile_zeroize(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
 /// RFC 5869 HKDF-SHA256 (Extract and Expand) using official audited `hkdf` crate
 pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], length: usize) -> Vec<u8> {
     let hk = Hkdf::<Sha256>::new(if salt.is_empty() { None } else { Some(salt) }, ikm);
@@ -2076,16 +2296,271 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], length: usize) -> Vec<u
 }
 
 pub fn derive_vault_key(passphrase: Option<&str>) -> Result<[u8; 32], String> {
-    let master = get_or_generate_master_key()?;
+    let mut master = get_or_generate_master_key()?;
     let salt = match passphrase {
         Some(pass) => pass.as_bytes(),
         None => b"secretguard_vault_rfc5869_salt_v3",
     };
     let info = b"SECRETGUARD_RFC5869_HKDF_AES256GCM_KEY";
-    let derived = hkdf_sha256(salt, &master, info, 32);
+    let mut derived = hkdf_sha256(salt, &master, info, 32);
+    volatile_zeroize(&mut master);
     let mut key = [0u8; 32];
     key.copy_from_slice(&derived[..32]);
+    volatile_zeroize(&mut derived);
     Ok(key)
+}
+
+pub const VAULT_V4_MAGIC: &[u8; 8] = b"SGVAULT4";
+pub const VAULT_V4_VERSION: u8 = 4;
+pub const VAULT_V4_FLAG_NO_PASSPHRASE: u8 = 0x00;
+pub const VAULT_V4_FLAG_ARGON2ID: u8 = 0x01;
+pub const VAULT_V4_HEADER_LEN: usize = 38;
+pub const VAULT_V4_ARGON2_M_COST_KIB: u32 = 65_536; // 64 MiB
+pub const VAULT_V4_ARGON2_T_COST: u32 = 3;
+pub const VAULT_V4_ARGON2_P_COST: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultV4Header {
+    pub version: u8,
+    pub flags: u8,
+    pub salt: [u8; 16],
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl VaultV4Header {
+    pub fn new(passphrase_protected: bool) -> Self {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        if passphrase_protected {
+            Self {
+                version: VAULT_V4_VERSION,
+                flags: VAULT_V4_FLAG_ARGON2ID,
+                salt,
+                m_cost_kib: VAULT_V4_ARGON2_M_COST_KIB,
+                t_cost: VAULT_V4_ARGON2_T_COST,
+                p_cost: VAULT_V4_ARGON2_P_COST,
+            }
+        } else {
+            Self {
+                version: VAULT_V4_VERSION,
+                flags: VAULT_V4_FLAG_NO_PASSPHRASE,
+                salt,
+                m_cost_kib: 0,
+                t_cost: 0,
+                p_cost: 0,
+            }
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; VAULT_V4_HEADER_LEN] {
+        let mut out = [0u8; VAULT_V4_HEADER_LEN];
+        out[0..8].copy_from_slice(VAULT_V4_MAGIC);
+        out[8] = self.version;
+        out[9] = self.flags;
+        out[10..26].copy_from_slice(&self.salt);
+        out[26..30].copy_from_slice(&self.m_cost_kib.to_le_bytes());
+        out[30..34].copy_from_slice(&self.t_cost.to_le_bytes());
+        out[34..38].copy_from_slice(&self.p_cost.to_le_bytes());
+        out
+    }
+
+    pub fn parse_and_validate(data: &[u8]) -> Result<Self, String> {
+        if data.len() < VAULT_V4_HEADER_LEN + 12 + 16 {
+            return Err("Encrypted v4 vault data is corrupted or truncated".to_string());
+        }
+        if &data[0..8] != VAULT_V4_MAGIC {
+            return Err("Invalid v4 vault magic".to_string());
+        }
+        let version = data[8];
+        if version != VAULT_V4_VERSION {
+            return Err(format!("Unsupported v4 vault version: {}", version));
+        }
+        let flags = data[9];
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&data[10..26]);
+        let m_cost_kib = u32::from_le_bytes([data[26], data[27], data[28], data[29]]);
+        let t_cost = u32::from_le_bytes([data[30], data[31], data[32], data[33]]);
+        let p_cost = u32::from_le_bytes([data[34], data[35], data[36], data[37]]);
+
+        // Strict pre-allocation validation: only explicitly supported KDF profiles are accepted
+        match flags {
+            VAULT_V4_FLAG_NO_PASSPHRASE => {
+                if m_cost_kib != 0 || t_cost != 0 || p_cost != 0 {
+                    return Err(
+                        "Invalid KDF parameters for no-passphrase v4 vault (must be zero)"
+                            .to_string(),
+                    );
+                }
+            }
+            VAULT_V4_FLAG_ARGON2ID => {
+                if m_cost_kib != VAULT_V4_ARGON2_M_COST_KIB
+                    || t_cost != VAULT_V4_ARGON2_T_COST
+                    || p_cost != VAULT_V4_ARGON2_P_COST
+                {
+                    return Err(format!(
+                        "Unsupported or excessive Argon2id KDF parameters (m={}, t={}, p={}); rejecting before allocation",
+                        m_cost_kib, t_cost, p_cost
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("Unsupported v4 vault flags: 0x{:02x}", other));
+            }
+        }
+
+        Ok(Self {
+            version,
+            flags,
+            salt,
+            m_cost_kib,
+            t_cost,
+            p_cost,
+        })
+    }
+}
+
+/// Derives a 256-bit v4 vault encryption key from the master key and optional passphrase.
+/// When a passphrase is provided, stretches it with Argon2id using the header's random
+/// 16-byte salt and explicitly validated KDF profile, then combines it with the 256-bit
+/// master key via RFC 5869 HKDF-SHA256.
+pub fn derive_vault_key_v4(
+    passphrase: Option<&str>,
+    header: &VaultV4Header,
+) -> Result<[u8; 32], String> {
+    let mut master = get_or_generate_master_key()?;
+    match (header.flags, passphrase) {
+        (VAULT_V4_FLAG_NO_PASSPHRASE, None) => {
+            let info = b"SECRETGUARD_V4_HKDF_AES256GCM_KEY";
+            let mut derived = hkdf_sha256(&header.salt, &master, info, 32);
+            volatile_zeroize(&mut master);
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&derived[..32]);
+            volatile_zeroize(&mut derived);
+            Ok(key)
+        }
+        (VAULT_V4_FLAG_ARGON2ID, Some(pass)) => {
+            let params = Params::new(header.m_cost_kib, header.t_cost, header.p_cost, Some(32))
+                .map_err(|e| {
+                    volatile_zeroize(&mut master);
+                    format!("Invalid Argon2id parameters: {}", e)
+                })?;
+            struct ZeroizingBlocks(Vec<Block>);
+            impl Drop for ZeroizingBlocks {
+                #[inline(never)]
+                fn drop(&mut self) {
+                    for block in self.0.iter_mut() {
+                        for word in block.as_mut().iter_mut() {
+                            unsafe {
+                                std::ptr::write_volatile(word, 0);
+                            }
+                        }
+                    }
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+            let mut memory_blocks = ZeroizingBlocks(vec![Block::default(); params.block_count()]);
+            let mut pw_key = [0u8; 32];
+            let kdf_res = argon2.hash_password_into_with_memory(
+                pass.as_bytes(),
+                &header.salt,
+                &mut pw_key,
+                &mut memory_blocks.0,
+            );
+            drop(memory_blocks);
+
+            if let Err(e) = kdf_res {
+                volatile_zeroize(&mut master);
+                volatile_zeroize(&mut pw_key);
+                return Err(format!("Argon2id key derivation failed: {}", e));
+            }
+            let mut ikm = [0u8; 64];
+            ikm[0..32].copy_from_slice(&master);
+            ikm[32..64].copy_from_slice(&pw_key);
+            volatile_zeroize(&mut master);
+            volatile_zeroize(&mut pw_key);
+
+            let info = b"SECRETGUARD_V4_ARGON2ID_AES256GCM_KEY";
+            let mut derived = hkdf_sha256(&header.salt, &ikm, info, 32);
+            volatile_zeroize(&mut ikm);
+
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&derived[..32]);
+            volatile_zeroize(&mut derived);
+            Ok(key)
+        }
+        (VAULT_V4_FLAG_NO_PASSPHRASE, Some(_)) => {
+            volatile_zeroize(&mut master);
+            Err("Vault is not passphrase-protected, but a passphrase was supplied".to_string())
+        }
+        (VAULT_V4_FLAG_ARGON2ID, None) => {
+            volatile_zeroize(&mut master);
+            Err(
+                "Vault is passphrase-protected (Argon2id), but no passphrase was supplied"
+                    .to_string(),
+            )
+        }
+        _ => {
+            volatile_zeroize(&mut master);
+            Err("Invalid v4 vault flags".to_string())
+        }
+    }
+}
+
+pub fn encrypt_vault_payload_v4(
+    plaintext: &[u8],
+    header: &VaultV4Header,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let header_bytes = header.to_bytes();
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &header_bytes,
+            },
+        )
+        .map_err(|e| format!("Encryption error: {:?}", e))?;
+
+    let mut combined = Vec::with_capacity(VAULT_V4_HEADER_LEN + 12 + ciphertext.len());
+    combined.extend_from_slice(&header_bytes);
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ciphertext);
+    Ok(combined)
+}
+
+pub fn decrypt_vault_payload_v4(data: &[u8], passphrase: Option<&str>) -> Result<Vec<u8>, String> {
+    let header = VaultV4Header::parse_and_validate(data)?;
+    let header_bytes = &data[0..VAULT_V4_HEADER_LEN];
+    let nonce_bytes = &data[VAULT_V4_HEADER_LEN..VAULT_V4_HEADER_LEN + 12];
+    let ciphertext = &data[VAULT_V4_HEADER_LEN + 12..];
+
+    let mut key = derive_vault_key_v4(passphrase, &header)?;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let nonce = Nonce::from_slice(nonce_bytes);
+
+    let res = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: header_bytes,
+            },
+        )
+        .map_err(|_| {
+            "Decryption failed: Incorrect key, password, or corrupted v4 vault".to_string()
+        });
+    volatile_zeroize(&mut key);
+    res
 }
 
 pub fn encrypt_vault_payload(plaintext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
@@ -2134,11 +2609,19 @@ pub fn load_vault(passphrase: Option<&str>) -> Result<VaultStore, String> {
         )
     })?;
 
-    let key = derive_vault_key(passphrase)?;
-    let decrypted = decrypt_vault_payload(&data, &key)?;
-    let store: VaultStore = serde_json::from_slice(&decrypted)
-        .map_err(|e| format!("Failed to parse decrypted vault data: {}", e))?;
-    Ok(store)
+    let mut decrypted = if data.starts_with(VAULT_V4_MAGIC) {
+        decrypt_vault_payload_v4(&data, passphrase)?
+    } else {
+        // Legacy v3 vault compatibility (read-only; upgraded to v4 on next save_vault)
+        let mut key = derive_vault_key(passphrase)?;
+        let decrypt_res = decrypt_vault_payload(&data, &key);
+        volatile_zeroize(&mut key);
+        decrypt_res?
+    };
+    let store_res = serde_json::from_slice::<VaultStore>(&decrypted)
+        .map_err(|e| format!("Failed to parse decrypted vault data: {}", e));
+    volatile_zeroize(&mut decrypted);
+    store_res
 }
 
 pub fn save_vault(store: &VaultStore, passphrase: Option<&str>) -> Result<(), String> {
@@ -2152,10 +2635,16 @@ pub fn save_vault(store: &VaultStore, passphrase: Option<&str>) -> Result<(), St
         )
     })?;
 
-    let json_bytes =
+    let mut json_bytes =
         serde_json::to_vec(store).map_err(|e| format!("Failed to serialize vault: {}", e))?;
-    let key = derive_vault_key(passphrase)?;
-    let encrypted = encrypt_vault_payload(&json_bytes, &key)?;
+    let header = VaultV4Header::new(passphrase.is_some());
+    let mut key = derive_vault_key_v4(passphrase, &header).inspect_err(|_| {
+        volatile_zeroize(&mut json_bytes);
+    })?;
+    let encrypt_res = encrypt_vault_payload_v4(&json_bytes, &header, &key);
+    volatile_zeroize(&mut json_bytes);
+    volatile_zeroize(&mut key);
+    let encrypted = encrypt_res?;
 
     // Unpredictable unique temporary file to eliminate race conditions and symlink replacement vulnerabilities
     let pid = process::id();
@@ -2945,31 +3434,19 @@ SUBCOMMANDS:
             // Security Defense: Restrict direct raw secret retrieval to interactive human developers.
             // AI coding assistants (Claude Code, Cursor, Aider, Copilot, etc.) and non-interactive scripts
             // are strictly prohibited from dumping raw secrets. AI agents must use SecretGuard Delegated Execution.
-            let my_pid = std::process::id();
-            let parent_pid = crate::identity::get_parent_pid(my_pid).unwrap_or(my_pid);
-            let caller_identity = crate::identity::IdentityContext::from_pid(parent_pid)
-                .or_else(|_| crate::identity::IdentityContext::from_pid(my_pid));
-
-            if let Ok(ref id) = caller_identity {
-                if id.requester_type == crate::identity::RequesterType::AutonomousAgent
-                    || id.requester_type == crate::identity::RequesterType::ApprovedIde
-                    || id.requester_type == crate::identity::RequesterType::McpServer
-                    || id.trust_tier < crate::identity::TrustTier::Tier3Privileged
-                {
-                    eprintln!("🛑 Security Violation: Direct raw credential retrieval via 'vault get' is restricted to interactive human developers.");
-                    eprintln!(
-                        "   Requester '{}' classified as {:?} (Tier: {:?}).",
-                        id.executable_name, id.requester_type, id.trust_tier
-                    );
-                    eprintln!("   AI agents and automated tools must perform operations using SecretGuard Broker Delegated Execution.");
-                    process::exit(1);
-                }
-            }
-
-            // Require an interactive terminal to prevent automated script scraping
             use std::io::IsTerminal;
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                eprintln!("🛑 Security Violation: 'vault get' requires an interactive terminal TTY session.");
+                eprintln!("🛑 Security Violation: 'vault get' requires an interactive terminal TTY session (pipes and redirections are blocked).");
+                process::exit(1);
+            }
+
+            if let Err(reason) = crate::broker::SecurityBroker::authorize_local_secret_access(
+                crate::policy::OperationType::RawCredentialAccess,
+                key_name,
+                "vault://local",
+                true,
+            ) {
+                eprintln!("🛑 Security Violation: {}", reason);
                 process::exit(1);
             }
 
@@ -2979,14 +3456,16 @@ SUBCOMMANDS:
                 key_name
             );
             let mut confirm = String::new();
-            if std::io::stdin().read_line(&mut confirm).is_err()
-                || (confirm.trim() != "y" && confirm.trim() != "Y" && confirm.trim() != "yes")
-            {
+            let read_ok = std::io::stdin().read_line(&mut confirm).is_ok();
+            let approved =
+                read_ok && matches!(confirm.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            volatile_zeroize_str(&mut confirm);
+            if !approved {
                 eprintln!("❌ Operation aborted by user.");
                 process::exit(1);
             }
 
-            let store = match load_vault(None) {
+            let mut store = match load_vault(None) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("❌ {}", e);
@@ -2994,9 +3473,16 @@ SUBCOMMANDS:
                 }
             };
 
-            if let Some(val) = store.secrets.get(key_name) {
+            if let Some(mut val) = store.secrets.remove(key_name) {
                 println!("{}", val);
+                volatile_zeroize_str(&mut val);
+                for (_, mut v) in store.secrets.drain() {
+                    volatile_zeroize_str(&mut v);
+                }
             } else {
+                for (_, mut v) in store.secrets.drain() {
+                    volatile_zeroize_str(&mut v);
+                }
                 eprintln!("❌ Secret '{}' not found in vault.", key_name);
                 process::exit(1);
             }
@@ -3061,6 +3547,34 @@ SUBCOMMANDS:
             let pos = split_pos.unwrap();
             let key_names = &args[1..pos];
             let cmd_parts = &args[pos + 1..];
+
+            use std::io::IsTerminal;
+            let is_tty = std::io::stdin().is_terminal();
+            if key_names.is_empty() {
+                if let Err(reason) = crate::broker::SecurityBroker::authorize_local_secret_access(
+                    crate::policy::OperationType::DelegatedProcessExec,
+                    "*",
+                    &cmd_parts[0],
+                    is_tty,
+                ) {
+                    eprintln!("🛑 Security Violation: {}", reason);
+                    process::exit(1);
+                }
+            } else {
+                for key in key_names {
+                    if let Err(reason) =
+                        crate::broker::SecurityBroker::authorize_local_secret_access(
+                            crate::policy::OperationType::DelegatedProcessExec,
+                            key,
+                            &cmd_parts[0],
+                            is_tty,
+                        )
+                    {
+                        eprintln!("🛑 Security Violation: {}", reason);
+                        process::exit(1);
+                    }
+                }
+            }
 
             let store = match load_vault(None) {
                 Ok(s) => s,
@@ -3276,5 +3790,91 @@ SUBCOMMANDS:
             eprintln!("Unknown vault subcommand: '{}'", args[0]);
             process::exit(2);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{create_secure_file_exclusive, open_secure_file_for_read, validate_secure_path};
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn test_windows_transient_sharing_violation_recovery_and_persistent_fail_closed() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sg_vault_share_test_{}_{:x}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("test_secret.key");
+
+        {
+            let mut f = create_secure_file_exclusive(&target, 0o600).unwrap();
+            f.write_all(&[0x42; 32]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // 1. Transient exclusive holder released within the bounded retry window (~20ms) recovers.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(holder);
+        });
+        validate_secure_path(&target, true)
+            .expect("validate_secure_path should recover from transient sharing violation");
+        let _ = releaser.join();
+
+        let holder2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let releaser2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(holder2);
+        });
+        let opened = open_secure_file_for_read(&target)
+            .expect("open_secure_file_for_read should recover from transient sharing violation");
+        assert!(opened.is_some());
+        drop(opened);
+        let _ = releaser2.join();
+
+        // 2. Persistent exclusive holder exceeding the bounded retry window still fails closed with Win32 error 32.
+        let _persistent_holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let val_err = validate_secure_path(&target, true)
+            .expect_err("persistent sharing violation must fail closed in validate_secure_path");
+        assert!(
+            val_err.contains("Win32 error: 32"),
+            "expected Win32 error: 32, got: {}",
+            val_err
+        );
+        let open_err = open_secure_file_for_read(&target).expect_err(
+            "persistent sharing violation must fail closed in open_secure_file_for_read",
+        );
+        assert!(
+            open_err.contains("Win32 error: 32"),
+            "expected Win32 error: 32, got: {}",
+            open_err
+        );
+        drop(_persistent_holder);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
