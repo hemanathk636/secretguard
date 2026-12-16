@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $Repo = "hemanathk636/secretguard"
-$PinnedMinisignPubkey = ""
+$PinnedMinisignPubkey = "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
 $InstallDir = if ($env:SECRETGUARD_INSTALL_DIR) { $env:SECRETGUARD_INSTALL_DIR } else { Join-Path $HOME ".secretguard\bin" }
 $ExePath = Join-Path $InstallDir "secretguard.exe"
 $ReleaseApiUrl = if ($env:SECRETGUARD_RELEASE_API_URL) { $env:SECRETGUARD_RELEASE_API_URL } else { "https://api.github.com/repos/$Repo/releases/latest" }

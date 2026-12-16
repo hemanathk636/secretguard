@@ -392,11 +392,28 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                 f.write(f"{digest}  {fname}\n")
 
     def test_unconfigured_production_trust_config_fails_closed(self):
-        with self.assertRaises(ValueError) as ctx:
-            re_mod.load_production_minisign_pubkey()
-        self.assertIn("UNCONFIGURED_AWAITING_OFFLINE_KEY", str(ctx.exception))
+        self.assertEqual(
+            re_mod.load_production_minisign_pubkey(),
+            "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z",
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
+            unconfigured_cfg = os.path.join(tmp, "unconfigured_trust.json")
+            with open(unconfigured_cfg, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": "1.0",
+                        "status": "UNCONFIGURED_AWAITING_OFFLINE_KEY",
+                        "minisign_public_key": None,
+                        "key_id": None,
+                    },
+                    f,
+                )
+
+            with self.assertRaises(ValueError) as ctx:
+                re_mod.load_production_minisign_pubkey(unconfigured_cfg)
+            self.assertIn("UNCONFIGURED_AWAITING_OFFLINE_KEY", str(ctx.exception))
+
             _generate_all(tmp)
             self._add_sidecars(tmp)
             with self.assertRaises(ValueError) as ctx2:
@@ -407,6 +424,7 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                     TEST_COMMIT,
                     require_exact_assets=True,
                     require_minisig=True,
+                    trust_config_path=unconfigured_cfg,
                 )
             self.assertIn("not configured", str(ctx2.exception))
 
@@ -504,8 +522,11 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                 )
 
     def test_verify_installer_trust_parity_and_drift_rejection(self):
-        # 1. Real repository must pass unconfigured parity check
-        self.assertIsNone(re_mod.verify_installer_trust())
+        # 1. Real repository must pass configured parity check
+        self.assertEqual(
+            re_mod.verify_installer_trust(),
+            "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z",
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             _, _, pub_b64, key_id_hex = self._generate_disposable_minisign_keypair()
