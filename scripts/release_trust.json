@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "status": "UNCONFIGURED_AWAITING_OFFLINE_KEY",
-  "minisign_public_key": null,
-  "key_id": null,
-  "notes": "Production release promotion and verification FAIL CLOSED until the maintainer generates an air-gapped Minisign keypair, sets minisign_public_key (RW...) and key_id, and sets status to CONFIGURED."
+  "status": "CONFIGURED",
+  "minisign_public_key": "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z",
+  "key_id": "FA561319B9969C7D",
+  "notes": "Production Ed25519 Minisign public trust root configured from air-gapped keypair; private key remains offline. Release promotion and installers require both OIDC SLSA provenance and offline Minisign verification."
 }

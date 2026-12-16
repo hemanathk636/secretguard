@@ -9,7 +9,7 @@ set -euo pipefail
 #     using a pinned public key) is MANDATORY before extraction.
 
 REPO="hemanathk636/secretguard"
-PINNED_MINISIGN_PUBKEY=""
+PINNED_MINISIGN_PUBKEY="RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 RELEASE_API_URL="${SECRETGUARD_RELEASE_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
 RELEASE_BASE_URL="${SECRETGUARD_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download}"

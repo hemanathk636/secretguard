@@ -16,6 +16,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import socketserver
 import stat
@@ -108,12 +109,14 @@ class TestInstallPs1Security(unittest.TestCase):
                 if pinned_pubkey is not None:
                     with open(INSTALL_PS1, "r", encoding="utf-8") as f:
                         src = f.read()
-                    patched = src.replace(
-                        '$PinnedMinisignPubkey = ""',
+                    patched, count = re.subn(
+                        r'^\$PinnedMinisignPubkey\s*=\s*"[^"]*"',
                         f'$PinnedMinisignPubkey = "{pinned_pubkey}"',
-                        1,
+                        src,
+                        count=1,
+                        flags=re.MULTILINE,
                     )
-                    self.assertNotEqual(patched, src, "Failed to patch $PinnedMinisignPubkey")
+                    self.assertEqual(count, 1, "Failed to patch $PinnedMinisignPubkey")
                     script_path = os.path.join(script_tmp, "install_pinned.ps1")
                     with open(script_path, "w", encoding="utf-8", newline="\n") as f:
                         f.write(patched)
@@ -166,7 +169,7 @@ class TestInstallPs1Security(unittest.TestCase):
             os.makedirs(mock_bin)
             _build_windows_zip_fixture(os.path.join(serve, "v1.2.3"))
 
-            # 1a. Unconfigured real install.ps1 MUST fail closed even if SECRETGUARD_MINISIGN_PUBKEY is set
+            # 1a. Unconfigured install.ps1 MUST fail closed even if SECRETGUARD_MINISIGN_PUBKEY is set
             _write_cmd_shim(mock_bin, "gh", "exit /b 0\n")
             _write_cmd_shim(mock_bin, "minisign", "exit /b 0\n")
             _write_cmd_shim(mock_bin, "cargo", f'echo called > "{tmp}\\cargo_called"\nexit /b 0\n')
@@ -175,6 +178,7 @@ class TestInstallPs1Security(unittest.TestCase):
                 mock_bin,
                 inst_dir,
                 extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                pinned_pubkey="",
             )
             self.assertNotEqual(proc1.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard.exe")))
@@ -422,12 +426,14 @@ class TestInstallShSecurity(unittest.TestCase):
             if pinned_pubkey is not None:
                 with open(INSTALL_SH, "r", encoding="utf-8") as f:
                     src = f.read()
-                patched = src.replace(
-                    'PINNED_MINISIGN_PUBKEY=""',
+                patched, count = re.subn(
+                    r'^PINNED_MINISIGN_PUBKEY="[^"]*"',
                     f'PINNED_MINISIGN_PUBKEY="{pinned_pubkey}"',
-                    1,
+                    src,
+                    count=1,
+                    flags=re.MULTILINE,
                 )
-                self.assertNotEqual(patched, src, "Failed to patch PINNED_MINISIGN_PUBKEY")
+                self.assertEqual(count, 1, "Failed to patch PINNED_MINISIGN_PUBKEY")
                 script_path = os.path.join(run_tmp, "install_pinned.sh")
                 with open(script_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(patched)
@@ -475,12 +481,13 @@ class TestInstallShSecurity(unittest.TestCase):
             _write_sh_shim(mock_bin, "minisign", "exit 0\n")
             _write_sh_shim(mock_bin, "cargo", f'touch "{tmp}/cargo_called"\nexit 0\n')
 
-            # Unconfigured real install.sh fails closed even when SECRETGUARD_MINISIGN_PUBKEY is set
+            # Unconfigured install.sh fails closed even when SECRETGUARD_MINISIGN_PUBKEY is set
             proc1 = self._run_sh(
                 serve,
                 mock_bin,
                 inst_dir,
                 extra_env={"SECRETGUARD_VERSION": "v1.2.3", "SECRETGUARD_MINISIGN_PUBKEY": DUMMY_PUBKEY},
+                pinned_pubkey="",
             )
             self.assertNotEqual(proc1.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
@@ -617,7 +624,7 @@ class TestUnixScriptHardeningContracts(unittest.TestCase):
         self.assertNotIn('LATEST_TAG="v1.0.0"', content)
         self.assertNotIn("cargo install", content)
         self.assertNotIn("AUTHENTICITY_VERIFIED", content)
-        self.assertIn('PINNED_MINISIGN_PUBKEY=""', content)
+        self.assertRegex(content, r'(?m)^PINNED_MINISIGN_PUBKEY="RW[A-Za-z0-9+/=]+"$')
         self.assertIn("environment override is prohibited", content)
         self.assertIn('-P "$PINNED_MINISIGN_PUBKEY"', content)
         self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", content)
