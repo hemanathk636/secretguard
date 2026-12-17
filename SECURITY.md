@@ -43,8 +43,8 @@ We actively maintain and provide security patches for the following versions:
 
 ## Known Limitations
 
-- **Installer Dual-Layer Verification (`install.sh` & `install.ps1`):** Both installers **fail closed** unless **both** cryptographic verification layers succeed before extraction: (1) offline Minisign verification over `SHA256SUMS` (`minisign` CLI + pinned `SECRETGUARD_MINISIGN_PUBKEY` + exact `SHA256SUMS` digest binding) **and** (2) GitHub OIDC SLSA build provenance (`gh attestation verify`). Missing `gh`, missing `minisign`, or missing `SECRETGUARD_MINISIGN_PUBKEY` never triggers a single-layer downgrade, stale tag fallback, or `cargo install` fallback. SHA-256 checksums verify download integrity only, not release authenticity.
-- **Production Minisign Trust Status (`UNCONFIGURED_AWAITING_OFFLINE_KEY`):** `scripts/release_trust.json` currently has `minisign_public_key: null`. Until the maintainer supplies the air-gapped Minisign public key (`RW...`) and `key_id`, production release promotion (`promote-release`) and default online installs fail closed by design.
+- **Installer Dual-Layer Verification (`install.sh` & `install.ps1`):** Both installers **fail closed** unless **both** cryptographic verification layers succeed before extraction: (1) offline Minisign verification over `SHA256SUMS` (`minisign` CLI + hardcoded pinned production public key + exact `SHA256SUMS` digest binding; `SECRETGUARD_MINISIGN_PUBKEY` env-var overrides are rejected fail-closed) **and** (2) GitHub OIDC SLSA build provenance (`gh attestation verify`). Missing `gh`, missing `minisign`, or pin drift never triggers a single-layer downgrade, stale tag fallback, or `cargo install` fallback. SHA-256 checksums verify download integrity only, not release authenticity.
+- **Production Minisign Trust Status (`CONFIGURED`):** `scripts/release_trust.json`, `install.sh`, and `install.ps1` pin the maintainer's air-gapped Ed25519 Minisign public key `RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z` (`key_id`: `FA561319B9969C7D`). The private signing key remains strictly offline; release promotion (`promote-release`) and installers require both OIDC SLSA provenance and a valid offline Minisign signature.
 - **Audit Key & Ledger Same Trust Boundary:** The tamper-evident audit HMAC key and audit ledger reside in the same `SECRETGUARD_DIR` / OS-user state directory. The local audit ledger detects accidental corruption or unauthenticated tampering, but does **not** independently protect audit evidence against a same-UID or privileged local attacker with write access to that directory; external anchoring (e.g., remote append-only log or offline checkpoint export) is required for that threat model.
 - **`SECRETGUARD_DIR` Configuration Override:** `SECRETGUARD_DIR` is a same-UID configuration override used to relocate SecretGuard's vault, audit, and approval-nonce state directory; processes running under the same OS user already share OS-level access to that state.
 - **Continuous Agent Containment (Cooperative MCP Boundary):** SecretGuard's MCP gateway, IPC broker, and `firewall` provide **protocol-level mediation**, not an OS-level kernel sandbox. Native agent tools or direct child syscalls outside SecretGuard's MCP/wrapper path can bypass mediation unless separately restricted by the host OS or provider sandbox.
@@ -57,16 +57,16 @@ We actively maintain and provide security patches for the following versions:
 
 ## Release Verification Guide
 
-> **Release Environment & Dual-Layer Trust Model:** Official releases use a two-stage fail-closed pipeline in `.github/workflows/release.yml` gated by a protected GitHub `release` deployment environment (requiring maintainer approval, `refs/heads/main`, and `v*` tag policy matching `main` ancestry and `Cargo.toml` version). Tag pushes (`prepare-draft-release`) stage an 11-file **draft** release with CycloneDX 1.5 SBOM, `release-manifest.json`, `SHA256SUMS`, and OIDC SLSA provenance. Promotion (`promote-release`) is blocked until `scripts/release_trust.json` is configured with the maintainer's air-gapped Minisign public key (`RW...`), `SHA256SUMS.minisig` is verified, all 7 OIDC attestations pass, and the exact 12-file asset set is validated.
+> **Release Environment & Dual-Layer Trust Model:** Official releases use a two-stage fail-closed pipeline in `.github/workflows/release.yml` gated by a protected GitHub `release` deployment environment (requiring 2 reviewers with `prevent_self_review` enabled and administrator bypass disabled, `refs/heads/main`, and `v*` tag policy matching `main` ancestry and `Cargo.toml` version). Tag pushes (`prepare-draft-release`) stage an 11-file **draft** release with CycloneDX 1.5 SBOM, `release-manifest.json`, `SHA256SUMS`, and OIDC SLSA provenance. Promotion (`promote-release`) requires `scripts/release_trust.json` to be `CONFIGURED`, a valid offline `SHA256SUMS.minisig` signature, all 7 OIDC attestations, and the exact 12-file asset set.
 
-> **Current Trust State:** `scripts/release_trust.json` is **`UNCONFIGURED_AWAITING_OFFLINE_KEY`** (`minisign_public_key: null`). Production release promotion remains blocked until the real offline public key is pinned here and in `scripts/release_trust.json`.
+> **Current Trust State:** `scripts/release_trust.json` is **`CONFIGURED`** with Ed25519 public key `RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z` (`key_id`: `FA561319B9969C7D`), matching `install.sh` and `install.ps1`.
 
 Verify **all three layers** — (1) Minisign signature over `SHA256SUMS`, (2) SHA-256 digest integrity, and (3) GitHub OIDC SLSA provenance — before running any downloaded release binary:
 
 ### Linux / macOS
 ```bash
 # 1. Offline Minisign signature over SHA256SUMS (requires pinned public key)
-minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "<PINNED_MINISIGN_PUBKEY>"
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
 
 # 2. Integrity check against authenticated SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # or: shasum -a 256 -c SHA256SUMS --ignore-missing
@@ -82,7 +82,7 @@ gh attestation verify secretguard-<TARGET>.tar.gz \
 ### Windows (PowerShell)
 ```powershell
 # 1. Offline Minisign signature over SHA256SUMS (requires pinned public key)
-minisign -Vm .\SHA256SUMS -x .\SHA256SUMS.minisig -P "<PINNED_MINISIGN_PUBKEY>"
+minisign -Vm .\SHA256SUMS -x .\SHA256SUMS.minisig -P "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
 
 # 2. Integrity check against authenticated SHA256SUMS
 Get-FileHash .\secretguard-x86_64-pc-windows-msvc.zip -Algorithm SHA256
