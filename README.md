@@ -230,7 +230,13 @@ SecretGuard provides a **cooperative, provider-independent security control plan
 
 ## Release Notes
 
-### `v1.0.0` (Current Release)
+### `v1.0.1` (Current Repository Version — Pending Release)
+- Configures the production air-gapped Ed25519 Minisign trust root (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) with mandatory dual-layer verification (`minisign` + GitHub OIDC SLSA provenance) across `install.sh`, `install.ps1`, and `scripts/release_trust.json`.
+- Adds cross-platform `v1.0.0-rc.1` release-candidate validation, Linux reproducibility parity, CycloneDX 1.5 SBOM attestation, and automatic prerelease detection in `.github/workflows/release.yml`.
+- Updates `SECURITY.md` and `docs/MCP_INTEGRATION.md` with verified Windows `v1.0.0-rc.1` MCP integration notes for Cursor, Claude Desktop, and Devin Desktop (`Devin.exe`), plus cross-platform uninstall instructions.
+- *(Note: `1.0.1` is the current repository version in `Cargo.toml` / `Cargo.lock`; `v1.0.0` remains the latest published stable release until `v1.0.1` is separately tagged and promoted.)*
+
+### `v1.0.0` (Latest Published Stable Release)
 - Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) with automated binary builds and Sigstore/SLSA provenance.
 - Descriptor-relative `openat(..., O_NOFOLLOW)` traversal on Unix (including variadic C ABI fix for Apple Silicon `aarch64-apple-darwin`) and Windows ancestor directory handle anchoring.
 - Authenticated local Security Broker & IPC with bounded worker pools, 64 KiB request limits, 5s I/O timeouts, and kernel peer PID verification.
