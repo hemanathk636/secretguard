@@ -81,19 +81,17 @@ Download the archive and `.sha256` checksum for your platform from [**GitHub Rel
 - **Windows (`x86_64`):** `secretguard-x86_64-pc-windows-msvc.zip`
 
 ### One-Line Installers (macOS / Linux & Windows PowerShell)
-Both `install.sh` and `install.ps1` enforce **mandatory dual-layer verification** before extraction — **both** `gh` (GitHub CLI) **and** `minisign` (with `SECRETGUARD_MINISIGN_PUBKEY` pinned) are required. Missing tools, missing public-key configuration, API failures, or verification errors **fail closed** with no single-layer downgrade, no stale version fallback, and no automatic `cargo install` fallback.
+Both `install.sh` and `install.ps1` enforce **mandatory dual-layer verification** before extraction — **both** `gh` (GitHub CLI) **and** `minisign` are required, and the installers verify `SHA256SUMS.minisig` against the **hardcoded pinned production public key** inside the script. Missing tools, API failures, verification errors, or setting a `SECRETGUARD_MINISIGN_PUBKEY` environment-variable override **fail closed** with no single-layer downgrade, no stale version fallback, and no automatic `cargo install` fallback.
 
-> **Current Trust State:** Production Minisign public-key configuration in `scripts/release_trust.json` is currently `UNCONFIGURED_AWAITING_OFFLINE_KEY`; automated online installer runs fail closed until the maintainer supplies and pins the air-gapped Minisign public key.
+> **Pinned Production Trust Root (`scripts/release_trust.json`):** `CONFIGURED` with Ed25519 Minisign public key `RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z` (`key_id`: `FA561319B9969C7D`).
 
 **macOS / Linux:**
 ```bash
-SECRETGUARD_MINISIGN_PUBKEY="<PINNED_MINISIGN_PUBKEY>" \
-  curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash
 ```
 
 **Windows (PowerShell):**
 ```powershell
-$env:SECRETGUARD_MINISIGN_PUBKEY = "<PINNED_MINISIGN_PUBKEY>"
 irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex
 ```
 
@@ -107,7 +105,7 @@ cargo install secretguard --locked
 Verify **all three layers**: (1) the offline Minisign signature over `SHA256SUMS`, (2) the SHA-256 checksum against `SHA256SUMS`, and (3) the GitHub OIDC SLSA provenance attestation:
 ```bash
 # 1. Offline Minisign signature over SHA256SUMS
-minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "<PINNED_MINISIGN_PUBKEY>"
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
 
 # 2. Integrity
 sha256sum -c SHA256SUMS --ignore-missing   # or: shasum -a 256 -c SHA256SUMS --ignore-missing
@@ -120,6 +118,20 @@ gh attestation verify secretguard-<TARGET>.tar.gz \
   --deny-self-hosted-runners
 ```
 See [SECURITY.md](SECURITY.md) for Windows PowerShell verification commands and current trust status.
+
+### Uninstall
+- **Windows (PowerShell):** Remove the installed binary (`secretguard.exe` in `$HOME\.secretguard\bin` by default, or `$env:SECRETGUARD_INSTALL_DIR`) and strip that directory from your User `PATH`:
+  ```powershell
+  $InstallDir = if ($env:SECRETGUARD_INSTALL_DIR) { $env:SECRETGUARD_INSTALL_DIR } else { Join-Path $HOME ".secretguard\bin" }
+  Remove-Item (Join-Path $InstallDir "secretguard.exe") -Force -ErrorAction SilentlyContinue
+  $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  $Filtered = ($UserPath -split ';' | Where-Object { $_ -and $_ -ne $InstallDir }) -join ';'
+  [Environment]::SetEnvironmentVariable("Path", $Filtered, "User")
+  ```
+- **macOS / Linux:** Remove the installed binary (`/usr/local/bin/secretguard` by default, or `"$INSTALL_DIR/secretguard"`):
+  ```bash
+  rm -f "${INSTALL_DIR:-/usr/local/bin}/secretguard"
+  ```
 
 ---
 

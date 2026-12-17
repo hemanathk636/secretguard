@@ -364,6 +364,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/secretguard-aarch64-apple-darwin.tar.gz
             release-assets/secretguard-aarch64-apple-darwin.tar.gz.sha256
