@@ -1,0 +1,146 @@
+name: Native macOS RC Acceptance (v1.0.0-rc.1)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-rc-acceptance:
+    name: Native macOS Acceptance (${{ matrix.expected_target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            expected_arch: arm64
+            expected_target: aarch64-apple-darwin
+            expected_macho: "Mach-O 64-bit executable arm64"
+          - os: macos-26-intel
+            expected_arch: x86_64
+            expected_target: x86_64-apple-darwin
+            expected_macho: "Mach-O 64-bit executable x86_64"
+
+    steps:
+      - name: Checkout exact RC tag source (v1.0.0-rc.1)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: v1.0.0-rc.1
+          persist-credentials: false
+
+      - name: Assert native macOS architecture & ensure gh/minisign
+        shell: bash
+        run: |
+          set -euo pipefail
+          OS_NAME="$(uname -s)"
+          ARCH_NAME="$(uname -m)"
+          echo "Runner OS: ${OS_NAME}"
+          echo "Runner Arch: ${ARCH_NAME}"
+          if [ "${OS_NAME}" != "Darwin" ] || [ "${ARCH_NAME}" != "${{ matrix.expected_arch }}" ]; then
+            echo "::error::Expected Darwin/${{ matrix.expected_arch }}, got ${OS_NAME}/${ARCH_NAME}; failing closed."
+            exit 1
+          fi
+          if ! command -v minisign >/dev/null 2>&1; then
+            brew install minisign
+          fi
+          if ! command -v gh >/dev/null 2>&1; then
+            brew install gh
+          fi
+
+      - name: Run isolated install.sh RC acceptance (v1.0.0-rc.1)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RC_TAG: "v1.0.0-rc.1"
+          EXPECTED_MACHO: ${{ matrix.expected_macho }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/macos-rc-acceptance.log"
+          {
+            echo "=== System & Tool Versions ==="
+            sw_vers
+            uname -m
+            gh --version
+            minisign -v
+
+            echo "=== Installer Source Identity ==="
+            git rev-parse HEAD
+            shasum -a 256 install.sh
+            python3 scripts/release_evidence.py --verify-installer-trust
+
+            TMP_ROOT="$(mktemp -d "${RUNNER_TEMP}/sg_macos_accept.XXXXXX")"
+            cleanup() { rm -rf "$TMP_ROOT"; }
+            trap cleanup EXIT
+
+            mkdir -p "$TMP_ROOT/home" "$TMP_ROOT/bin"
+            export HOME="$TMP_ROOT/home"
+            touch "$HOME/.zshrc" "$HOME/.bashrc"
+            export SECRETGUARD_VERSION="$RC_TAG"
+            export INSTALL_DIR="$TMP_ROOT/bin"
+
+            echo "=== 1. Fresh install.sh against ${RC_TAG} ==="
+            bash ./install.sh
+
+            echo "=== 2. Binary version & Mach-O architecture ==="
+            "$INSTALL_DIR/secretguard" --version
+            FILE_OUT="$(file "$INSTALL_DIR/secretguard")"
+            echo "$FILE_OUT"
+            if ! echo "$FILE_OUT" | grep -q "$EXPECTED_MACHO"; then
+              echo "::error::Unexpected Mach-O architecture: $FILE_OUT (expected $EXPECTED_MACHO)"
+              exit 1
+            fi
+
+            echo "=== 3. Idempotent reinstall / upgrade ==="
+            bash ./install.sh
+            "$INSTALL_DIR/secretguard" --version
+
+            echo "=== 4. Clean fixture scan (expect exit 0) ==="
+            printf 'hello world\n' > "$TMP_ROOT/clean.txt"
+            "$INSTALL_DIR/secretguard" scan "$TMP_ROOT/clean.txt"
+
+            echo "=== 5. Synthetic AWS key scan (expect exit 1 + redaction) ==="
+            SYNTH_KEY="AKIA""IOSFODNN7EXAMPLE"
+            printf 'AWS_KEY=%s\n' "$SYNTH_KEY" > "$TMP_ROOT/leak.txt"
+            set +e
+            LEAK_OUT="$("$INSTALL_DIR/secretguard" scan "$TMP_ROOT/leak.txt" 2>&1)"
+            LEAK_EC=$?
+            set -e
+            echo "$LEAK_OUT"
+            echo "Leak scan exit: $LEAK_EC"
+            if [ "$LEAK_EC" -ne 1 ]; then
+              echo "::error::Expected exit code 1 for synthetic secret scan, got $LEAK_EC"
+              exit 1
+            fi
+            if ! echo "$LEAK_OUT" | grep -q '\[REDACTED\]'; then
+              echo "::error::Expected [REDACTED] in scan output"
+              exit 1
+            fi
+            if echo "$LEAK_OUT" | grep -q "$SYNTH_KEY"; then
+              echo "::error::Raw synthetic secret leaked in scan output"
+              exit 1
+            fi
+
+            echo "=== 6. Cleanup & environment hygiene check ==="
+            if [ -e "/usr/local/bin/secretguard" ]; then
+              echo "::error::Unexpected binary written to /usr/local/bin/secretguard"
+              exit 1
+            fi
+            rm -rf "$TMP_ROOT"
+            if [ -e "$TMP_ROOT" ]; then
+              echo "::error::Temporary directory was not cleaned up: $TMP_ROOT"
+              exit 1
+            fi
+            echo "MACOS_RC_ACCEPTANCE_OK (${EXPECTED_MACHO})"
+          } 2>&1 | tee "$LOG_FILE"
+
+      - name: Upload native macOS acceptance log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-rc-acceptance-${{ matrix.expected_arch }}
+          path: ${{ runner.temp }}/macos-rc-acceptance.log
+          retention-days: 7
