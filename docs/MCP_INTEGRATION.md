@@ -130,9 +130,23 @@ Verified end-to-end with Claude Code (`2.1.332`) using strict, isolated project-
 Cline supports stdio `mcpServers` in its VS Code MCP settings (`cline_mcp_settings.json`) using the same JSON structure shown in the Generic Stdio example above.
 - **Caveat:** Cline was not installed on the verification host (`NOT VERIFIED` live). If Cline's built-in file/command tools remain enabled, Cline can still bypass SecretGuard unless native tool approvals are disabled or restricted.
 
-### Cursor (`NOT VERIFIED`)
+### Cursor (`VERIFIED` — Tested on Windows against `v1.0.0-rc.1`)
 
-Cursor was not installed on the verification host, so Cursor-specific MCP configuration behavior and native-tool restriction options are `NOT VERIFIED`.
+Verified live in Cursor (`~/.cursor/mcp.json`) using the Generic Stdio JSON template above against `v1.0.0-rc.1`:
+- Verified stdio `initialize` / `tools/list`, disconnect & reconnect lifecycle, fail-closed rejection when `SECRETGUARD_DIR` has overly permissive Windows ACLs, `get_security_posture`, allowed workspace scans with `[REDACTED]` masking, `deny-sensitive-path` (`.env`), `deny-path-traversal` (`..\..\..\Windows\win.ini`), and `audit-ledger verify` with zero raw secret leakage.
+- **Limitation:** Cursor's built-in file/terminal tools remain outside SecretGuard unless separately restricted in Cursor settings.
+
+### Claude Desktop (`VERIFIED` — Tested on Windows against `v1.0.0-rc.1`)
+
+Verified live in Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json` on Windows) using the Generic Stdio JSON template above against `v1.0.0-rc.1`:
+- After modifying `claude_desktop_config.json`, fully quit Claude Desktop from the system tray and reopen it so the updated stdio configuration is loaded.
+- Verified `get_security_posture`, allowed workspace scans with `[REDACTED]` masking, `deny-sensitive-path` (`.env`), `deny-path-traversal`, and `audit-ledger verify` with zero raw secret leakage.
+
+### Devin Desktop (formerly Windsurf) (`VERIFIED` — Tested executable `Devin.exe` on Windows against `v1.0.0-rc.1`)
+
+Verified live in **Devin Desktop** (`Devin.exe`, `%APPDATA%\devin\mcp_config.json` on Windows) using the Generic Stdio JSON template above against `v1.0.0-rc.1`:
+- Verified `McpGatewayService` startup, `get_security_posture`, allowed workspace scans with `[REDACTED]` masking, `deny-sensitive-path` (`.env`), `deny-path-traversal`, and `audit-ledger verify` with zero raw secret leakage.
+- **Scope Note:** This verifies compatibility with the tested `Devin.exe` desktop distribution; it does not establish compatibility with every Windsurf/Devin release or platform, and live IDE integration acceptance is **not** an independent external security audit.
 
 ---
 
