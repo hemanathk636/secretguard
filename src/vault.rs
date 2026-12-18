@@ -3341,7 +3341,11 @@ pub fn sanitize_stream_buffer(
 pub fn run_vault_cli(args: &[String], engine: &SecretGuardEngine) {
     if args.is_empty() {
         eprintln!(
-            r#"SecretGuard Encrypted Zero-Knowledge Memory Vault (v1.0.0)
+            "{}",
+            concat!(
+                "SecretGuard Encrypted Zero-Knowledge Memory Vault (v",
+                env!("CARGO_PKG_VERSION"),
+                r#")
 
 USAGE:
     secretguard vault <SUBCOMMAND> [OPTIONS]
@@ -3354,6 +3358,7 @@ SUBCOMMANDS:
     run <KEYS...> -- <CMD...>  Injects vault secrets into child process in-memory only.
     import-env [PATH]          Imports secrets from .env file into vault and creates .env.example.
 "#
+            )
         );
         process::exit(2);
     }

@@ -1438,7 +1438,8 @@ fn handle_connection(
     }
 }
 
-const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
+const DASHBOARD_HTML: &str = concat!(
+    r#"<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -1611,14 +1612,17 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         </div>
 
         <footer>
-            <p>SecretGuard (v1.0.0) • Dual-Licensed under MIT and Apache-2.0 • 100% Free and Open Source • <a href="https://github.com/hemanathk636/secretguard" target="_blank" rel="noopener noreferrer">GitHub Repository</a> • <a href="https://crates.io/crates/secretguard" target="_blank" rel="noopener noreferrer">Crates.io</a></p>
+            <p>SecretGuard (v"#,
+    env!("CARGO_PKG_VERSION"),
+    r#") • Dual-Licensed under MIT and Apache-2.0 • 100% Free and Open Source • <a href="https://github.com/hemanathk636/secretguard" target="_blank" rel="noopener noreferrer">GitHub Repository</a> • <a href="https://crates.io/crates/secretguard" target="_blank" rel="noopener noreferrer">Crates.io</a></p>
         </footer>
     </div>
 
     <script src="/app.js"></script>
 </body>
 </html>
-"#;
+"#
+);
 
 const DASHBOARD_APP_JS: &str = r#"let csrfToken = null;
 

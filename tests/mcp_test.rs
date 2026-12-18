@@ -81,12 +81,20 @@ fn test_mcp_security_gateway_inspection() {
 static MCP_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct IsolatedSecretGuardDir {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_dir: Option<std::ffi::OsString>,
     path: std::path::PathBuf,
 }
 
 impl IsolatedSecretGuardDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{}_{}", prefix, std::process::id()));
+        let lock = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
         let dir = secretguard::vault::resolve_canonical_security_path(&dir).unwrap_or(dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create isolated SECRETGUARD_DIR");
@@ -96,33 +104,29 @@ impl IsolatedSecretGuardDir {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         std::env::set_var("SECRETGUARD_DIR", &dir);
-        Self { path: dir }
+        Self {
+            _lock: lock,
+            prev_dir,
+            path: dir,
+        }
     }
 }
 
 impl Drop for IsolatedSecretGuardDir {
     fn drop(&mut self) {
-        std::env::remove_var("SECRETGUARD_DIR");
+        match &self.prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
 #[test]
 fn test_authenticated_ipc_and_lifecycle_integration() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_ipc_test");
     use secretguard::ipc::{IpcMessage, IpcServer};
     use secretguard::lifecycle::LifecycleManager;
-
-    let test_dir = std::env::temp_dir().join(format!("sg_ipc_test_{}", std::process::id()));
-    let test_dir =
-        secretguard::vault::resolve_canonical_security_path(&test_dir).unwrap_or(test_dir);
-    let _ = std::fs::create_dir_all(&test_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
 
     let server = IpcServer::new();
     let auth_token = IpcServer::get_or_create_token().expect("derive token");
@@ -178,26 +182,12 @@ fn test_authenticated_ipc_and_lifecycle_integration() {
     assert!(lm.record_usage("GITHUB_TOKEN"));
     lm.quarantine_credential("GITHUB_TOKEN", "Exposed in log");
     assert!(!lm.record_usage("GITHUB_TOKEN"));
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_unauthenticated_ipc_and_invalid_tokens_rejected() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_ipc_reject_test");
     use secretguard::ipc::{IpcMessage, IpcServer};
-
-    let test_dir = std::env::temp_dir().join(format!("sg_ipc_reject_test_{}", std::process::id()));
-    let test_dir =
-        secretguard::vault::resolve_canonical_security_path(&test_dir).unwrap_or(test_dir);
-    let _ = std::fs::create_dir_all(&test_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
 
     let server = IpcServer::new();
 
@@ -243,14 +233,10 @@ fn test_unauthenticated_ipc_and_invalid_tokens_rejected() {
         }
         _ => panic!("Expected Error response for unauthenticated operation"),
     }
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_mcp_bounded_line_exact_64kib_accepted() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _dir = IsolatedSecretGuardDir::new("sg_mcp_exact64k");
     use secretguard::mcp::{read_bounded_mcp_line, run_mcp_server_with_io, MAX_MCP_LINE_BYTES};
     use std::io::Cursor;
@@ -286,14 +272,13 @@ fn test_mcp_bounded_line_exact_64kib_accepted() {
 
 #[test]
 fn test_mcp_bounded_line_oversized_terminates_session() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _dir = IsolatedSecretGuardDir::new("sg_mcp_oversize_term");
     use secretguard::mcp::{run_mcp_server_with_io, MAX_MCP_LINE_BYTES};
     use std::io::Cursor;
 
     let mut input = Vec::new();
     // 1. Just over the 64 KiB boundary (65,537 bytes)
-    input.extend(std::iter::repeat_n(b'x', MAX_MCP_LINE_BYTES + 1));
+    input.extend(std::iter::repeat(b'x').take(MAX_MCP_LINE_BYTES + 1));
     input.push(b'\n');
     // 2. Subsequent valid JSON-RPC request must not be processed once session terminates
     input.extend_from_slice(br#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#);
@@ -319,7 +304,6 @@ fn test_mcp_bounded_line_oversized_terminates_session() {
 
 #[test]
 fn test_mcp_oversized_no_newline_open_stream_does_not_block() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _dir = IsolatedSecretGuardDir::new("sg_mcp_open_stream");
     use secretguard::mcp::{run_mcp_server_with_io, MAX_MCP_LINE_BYTES};
     use std::io::{self, BufReader, Read};
@@ -383,7 +367,6 @@ fn test_mcp_oversized_no_newline_open_stream_does_not_block() {
 
 #[test]
 fn test_mcp_bounded_line_invalid_utf8_and_malformed_json() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _dir = IsolatedSecretGuardDir::new("sg_mcp_bad_utf8");
     use secretguard::mcp::run_mcp_server_with_io;
     use std::io::Cursor;
@@ -449,21 +432,9 @@ fn test_mcp_bounded_line_incomplete_eof_handling() {
 
 #[test]
 fn test_mcp_authenticate_client_never_exposes_raw_session_id() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_mcp_fp_test");
     use secretguard::mcp::run_mcp_server_with_io;
     use std::io::Cursor;
-
-    let test_dir = std::env::temp_dir().join(format!("sg_mcp_fp_test_{}", std::process::id()));
-    let test_dir =
-        secretguard::vault::resolve_canonical_security_path(&test_dir).unwrap_or(test_dir);
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
 
     let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"authenticate_client","arguments":{}}}
 "#;
@@ -487,29 +458,13 @@ fn test_mcp_authenticate_client_never_exposes_raw_session_id() {
         "Raw bearer session_id must NEVER be exposed in MCP response: {}",
         text
     );
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_mcp_tool_arguments_cannot_override_bound_session() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_mcp_override_test");
     use secretguard::mcp::run_mcp_server_with_io;
     use std::io::Cursor;
-
-    let test_dir =
-        std::env::temp_dir().join(format!("sg_mcp_override_test_{}", std::process::id()));
-    let test_dir =
-        secretguard::vault::resolve_canonical_security_path(&test_dir).unwrap_or(test_dir);
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
 
     let req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"authorize_operation","arguments":{"session_id":"sess_attacker_override_9999","credential_name":"GITHUB_TOKEN","operation":"GET","target_resource":"https://api.github.com/user"}}}
 "#;
@@ -528,28 +483,13 @@ fn test_mcp_tool_arguments_cannot_override_bound_session() {
         text
     );
     assert!(!text.contains("sess_attacker_override_9999"));
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_mcp_authorize_tool_action_dispatch_and_security() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_mcp_tool_test");
     use secretguard::mcp::run_mcp_server_with_io;
     use std::io::Cursor;
-
-    let test_dir = std::env::temp_dir().join(format!("sg_mcp_tool_test_{}", std::process::id()));
-    let test_dir =
-        secretguard::vault::resolve_canonical_security_path(&test_dir).unwrap_or(test_dir);
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
 
     let engine = SecretGuardEngine::new();
 
@@ -648,29 +588,14 @@ fn test_mcp_authorize_tool_action_dispatch_and_security() {
         "Client duplicate sequence must not cause replay failure on server: {}",
         text2
     );
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_mcp_sequence_integrity_client_sequence_ignored_and_no_dos() {
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_mcp_seq_dos_test");
     use secretguard::mcp::{run_mcp_server_with_state, McpGatewayState};
     use std::io::Cursor;
     use std::sync::Arc;
-
-    let test_dir = std::env::temp_dir().join(format!("sg_mcp_seq_dos_test_{}", std::process::id()));
-    let test_dir =
-        secretguard::vault::resolve_canonical_security_path(&test_dir).unwrap_or(test_dir);
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
 
     let engine = SecretGuardEngine::new();
     let state = McpGatewayState::new();
@@ -842,36 +767,35 @@ fn test_mcp_sequence_integrity_client_sequence_ignored_and_no_dos() {
     );
     assert_eq!(seqs.first(), Some(&1));
     assert_eq!(seqs.last(), Some(&16));
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_mcp_explicit_workspace_binding_and_sibling_isolation() {
     use secretguard::mcp::{run_mcp_server_with_state, McpGatewayState};
     use std::io::Cursor;
-    let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let base = std::env::temp_dir().join(format!("sg_mcp_h3_iso_{}", std::process::id()));
-    let sg_dir = base.join(".secretguard");
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_mcp_h3_iso");
+    struct WorkspaceEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for WorkspaceEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("SECRETGUARD_WORKSPACE", v),
+                None => std::env::remove_var("SECRETGUARD_WORKSPACE"),
+            }
+        }
+    }
+    let _ws_restore = WorkspaceEnvGuard(std::env::var_os("SECRETGUARD_WORKSPACE"));
+
+    let base = &_sg_guard.path;
     let proj_a = base.join("project_a");
     let proj_b = base.join("project_b");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&sg_dir).expect("create sg_dir");
     std::fs::create_dir_all(proj_a.join("src")).expect("create proj_a");
     std::fs::create_dir_all(&proj_b).expect("create proj_b");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sg_dir, std::fs::Permissions::from_mode(0o700));
-    }
 
     std::fs::write(proj_a.join("src").join("lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
     std::fs::write(proj_a.join(".env"), "API_KEY=sk_test_123\n").expect("write .env");
     std::fs::write(proj_a.join("explicit_deny.txt"), "blocked\n").expect("write explicit deny");
     std::fs::write(proj_b.join("secret.txt"), "sibling-data\n").expect("write sibling");
 
-    std::env::set_var("SECRETGUARD_DIR", &sg_dir);
     std::env::remove_var("SECRETGUARD_WORKSPACE");
 
     let engine = SecretGuardEngine::new();
@@ -1039,9 +963,6 @@ fn test_mcp_explicit_workspace_binding_and_sibling_isolation() {
         .as_str()
         .unwrap()
         .contains("deny-explicit-path"));
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1055,6 +976,7 @@ fn test_mcp_rejects_broad_roots_explicit_env_and_inherited_cwd() {
         sg_ws: Option<std::ffi::OsString>,
         home: Option<std::ffi::OsString>,
         userprofile: Option<std::ffi::OsString>,
+        base: std::path::PathBuf,
     }
     impl Drop for EnvCwdGuard {
         fn drop(&mut self) {
@@ -1075,18 +997,25 @@ fn test_mcp_rejects_broad_roots_explicit_env_and_inherited_cwd() {
                 Some(v) => std::env::set_var("USERPROFILE", v),
                 None => std::env::remove_var("USERPROFILE"),
             }
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
 
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("sg_mcp_h3_broad_{}_{}", std::process::id(), nanos));
     let _restore = EnvCwdGuard {
         orig_cwd: std::env::current_dir().expect("orig cwd"),
         sg_dir: std::env::var_os("SECRETGUARD_DIR"),
         sg_ws: std::env::var_os("SECRETGUARD_WORKSPACE"),
         home: std::env::var_os("HOME"),
         userprofile: std::env::var_os("USERPROFILE"),
+        base: base.clone(),
     };
 
-    let base = std::env::temp_dir().join(format!("sg_mcp_h3_broad_{}", std::process::id()));
     let sg_dir = base.join(".secretguard");
     let fake_home = base.join("FakeHome");
     let proj_a = fake_home.join("proj_a");
@@ -1144,9 +1073,6 @@ fn test_mcp_rejects_broad_roots_explicit_env_and_inherited_cwd() {
         root_cwd_state.current_session_id.is_none(),
         "inherited filesystem-root CWD must fail closed"
     );
-
-    drop(_restore);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1203,6 +1129,7 @@ fn test_mcp_cli_arg_parsing_and_env_capability_fail_closed() {
         sg_dir: Option<std::ffi::OsString>,
         r: Option<std::ffi::OsString>,
         w: Option<std::ffi::OsString>,
+        base: std::path::PathBuf,
     }
     impl Drop for CapEnvGuard {
         fn drop(&mut self) {
@@ -1218,15 +1145,22 @@ fn test_mcp_cli_arg_parsing_and_env_capability_fail_closed() {
                 Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_WRITE", v),
                 None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_WRITE"),
             }
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("sg_mcp_p10_cfg_{}_{}", std::process::id(), nanos));
     let _restore = CapEnvGuard {
         sg_dir: std::env::var_os("SECRETGUARD_DIR"),
         r: std::env::var_os("SECRETGUARD_MCP_ALLOW_READ"),
         w: std::env::var_os("SECRETGUARD_MCP_ALLOW_WRITE"),
+        base: base.clone(),
     };
 
-    let base = std::env::temp_dir().join(format!("sg_mcp_p10_cfg_{}", std::process::id()));
     let sg_dir = base.join(".secretguard");
     let ws = base.join("ws");
     let _ = std::fs::remove_dir_all(&base);
@@ -1255,9 +1189,6 @@ fn test_mcp_cli_arg_parsing_and_env_capability_fail_closed() {
             bad
         );
     }
-
-    drop(_restore);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1270,6 +1201,7 @@ fn test_mcp_capability_profiles_default_deny_readonly_readwrite_and_precedence()
         sg_dir: Option<std::ffi::OsString>,
         r: Option<std::ffi::OsString>,
         w: Option<std::ffi::OsString>,
+        base: std::path::PathBuf,
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -1285,15 +1217,22 @@ fn test_mcp_capability_profiles_default_deny_readonly_readwrite_and_precedence()
                 Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_WRITE", v),
                 None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_WRITE"),
             }
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("sg_mcp_p10_caps_{}_{}", std::process::id(), nanos));
     let _restore = EnvGuard {
         sg_dir: std::env::var_os("SECRETGUARD_DIR"),
         r: std::env::var_os("SECRETGUARD_MCP_ALLOW_READ"),
         w: std::env::var_os("SECRETGUARD_MCP_ALLOW_WRITE"),
+        base: base.clone(),
     };
 
-    let base = std::env::temp_dir().join(format!("sg_mcp_p10_caps_{}", std::process::id()));
     let sg_dir = base.join(".secretguard");
     let proj = base.join("proj");
     let outside = base.join("outside");
@@ -1512,9 +1451,6 @@ fn test_mcp_capability_profiles_default_deny_readonly_readwrite_and_precedence()
     ))
     .expect("audit ledger");
     assert!(ledger.records.len() >= 14);
-
-    drop(_restore);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1527,6 +1463,7 @@ fn test_mcp_scan_path_authorization_and_containment() {
         sg_dir: Option<std::ffi::OsString>,
         r: Option<std::ffi::OsString>,
         w: Option<std::ffi::OsString>,
+        base: std::path::PathBuf,
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -1542,15 +1479,22 @@ fn test_mcp_scan_path_authorization_and_containment() {
                 Some(v) => std::env::set_var("SECRETGUARD_MCP_ALLOW_WRITE", v),
                 None => std::env::remove_var("SECRETGUARD_MCP_ALLOW_WRITE"),
             }
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("sg_mcp_scan_auth_{}_{}", std::process::id(), nanos));
     let _restore = EnvGuard {
         sg_dir: std::env::var_os("SECRETGUARD_DIR"),
         r: std::env::var_os("SECRETGUARD_MCP_ALLOW_READ"),
         w: std::env::var_os("SECRETGUARD_MCP_ALLOW_WRITE"),
+        base: base.clone(),
     };
 
-    let base = std::env::temp_dir().join(format!("sg_mcp_scan_auth_{}", std::process::id()));
     let sg_dir = base.join(".secretguard");
     let proj = base.join("proj");
     let outside = base.join("outside");
@@ -1680,9 +1624,6 @@ fn test_mcp_scan_path_authorization_and_containment() {
     .expect("corrupt ledger");
     let r_audit_fail = call_scan(&ro_state, 21, &app_file);
     assert_eq!(r_audit_fail["isError"], true);
-
-    drop(_restore);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1691,18 +1632,30 @@ fn test_mcp_eval_firewall_policy_auth_atomic_audit_and_sanitization() {
     use std::io::Cursor;
     let _guard = MCP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    struct EnvGuard(Option<std::ffi::OsString>);
+    struct EnvGuard {
+        sg_dir: Option<std::ffi::OsString>,
+        base: std::path::PathBuf,
+    }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            match &self.0 {
+            match &self.sg_dir {
                 Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
                 None => std::env::remove_var("SECRETGUARD_DIR"),
             }
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
-    let _restore = EnvGuard(std::env::var_os("SECRETGUARD_DIR"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("sg_mcp_fw_auth_{}_{}", std::process::id(), nanos));
+    let _restore = EnvGuard {
+        sg_dir: std::env::var_os("SECRETGUARD_DIR"),
+        base: base.clone(),
+    };
 
-    let base = std::env::temp_dir().join(format!("sg_mcp_fw_auth_{}", std::process::id()));
     let sg_dir = base.join(".secretguard");
     let proj = base.join("proj");
     let _ = std::fs::remove_dir_all(&base);
@@ -1828,9 +1781,6 @@ fn test_mcp_eval_firewall_policy_auth_atomic_audit_and_sanitization() {
         .unwrap()
         .to_lowercase()
         .contains("revoked"));
-
-    drop(_restore);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1838,17 +1788,15 @@ fn test_mcp_scan_path_relative_path_when_cwd_differs_from_workspace() {
     use secretguard::mcp::{run_mcp_server_with_state, McpGatewayState};
     use serde_json::Value;
 
-    let base = std::env::temp_dir().join(format!("sg_mcp_rel_cwd_{}", std::process::id()));
+    let _sg_guard = IsolatedSecretGuardDir::new("sg_mcp_rel_cwd");
+    let base = _sg_guard.path.clone();
     let ws = base.join("workspace");
     let public_dir = ws.join("public");
     let secret_dir = ws.join("secret");
     let outside_dir = base.join("outside");
-    let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&public_dir).unwrap();
     std::fs::create_dir_all(&secret_dir).unwrap();
     std::fs::create_dir_all(&outside_dir).unwrap();
-
-    std::env::set_var("SECRETGUARD_DIR", &base);
 
     let synth_pat = ["ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"].concat();
     std::fs::write(public_dir.join("ok.rs"), "let safe = 1;\n").unwrap();
@@ -1946,6 +1894,4 @@ fn test_mcp_scan_path_relative_path_when_cwd_differs_from_workspace() {
     assert_eq!(r_link["isError"], true, "symlink/junction must be denied");
 
     drop(_cwd_guard);
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&base);
 }
