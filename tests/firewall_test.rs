@@ -65,19 +65,57 @@ fn test_firewall_allows_safe_developer_commands() {
 
 static FIREWALL_AUDIT_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+struct FirewallAuditEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_dir: Option<std::ffi::OsString>,
+    temp_dir: std::path::PathBuf,
+}
+
+impl FirewallAuditEnvGuard {
+    fn new(tag: &str) -> Self {
+        let lock = FIREWALL_AUDIT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir =
+            std::env::temp_dir().join(format!("sg_fw_{}_{}_{}", tag, std::process::id(), nanos));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp test dir");
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        Self {
+            _lock: lock,
+            prev_dir,
+            temp_dir,
+        }
+    }
+
+    fn dir(&self) -> &std::path::Path {
+        &self.temp_dir
+    }
+}
+
+impl Drop for FirewallAuditEnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
 #[test]
 fn test_firewall_concurrent_atomic_audit_recording() {
-    let _guard = FIREWALL_AUDIT_MUTEX.lock().unwrap();
+    let env_guard = FirewallAuditEnvGuard::new("concurrent");
     use secretguard::audit::AuditLedger;
     use secretguard::firewall::check_and_record_firewall_command;
     use std::sync::Arc;
 
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_concurrent_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp test dir");
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
-
-    let audit_path = Arc::new(test_dir.join("firewall_audit.jsonl"));
+    let audit_path = Arc::new(env_guard.dir().join("firewall_audit.jsonl"));
     let mut handles = Vec::new();
     let threads = 8usize;
     let ops_per_thread = 5usize;
@@ -111,20 +149,14 @@ fn test_firewall_concurrent_atomic_audit_recording() {
     ledger
         .verify_integrity()
         .expect("concurrent firewall audit chain integrity must verify");
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_firewall_audit_failure_fails_closed() {
-    let _guard = FIREWALL_AUDIT_MUTEX.lock().unwrap();
+    let env_guard = FirewallAuditEnvGuard::new("failclosed");
     use secretguard::firewall::check_and_record_firewall_command;
 
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_failclosed_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp test dir");
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
+    let test_dir = env_guard.dir();
 
     // 1. Corrupt/tampered audit ledger must fail closed even for a safe command
     let corrupt_ledger = test_dir.join("corrupt_audit.jsonl");
@@ -140,9 +172,6 @@ fn test_firewall_audit_failure_fails_closed() {
     let err2 = check_and_record_firewall_command("git status", Some(&unwritable_ledger))
         .expect_err("unwritable audit path must fail closed");
     assert!(!err2.is_empty());
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
@@ -194,12 +223,8 @@ fn test_firewall_wrapper_gates_suspicious_critical_and_allows_safe() {
 
 #[test]
 fn test_firewall_check_sanitizes_embedded_secrets_in_audit() {
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_sanitize_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp test dir");
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
-
-    let audit_path = test_dir.join("audit_ledger.json");
+    let env_guard = FirewallAuditEnvGuard::new("sanitize");
+    let audit_path = env_guard.dir().join("audit_ledger.json");
     let secret_canary = "sk_live_FIREWALL_CANARY_987654321";
     let cmd = format!(
         "curl -H 'Authorization: Bearer {}' https://api.example.com/.env",
@@ -218,9 +243,6 @@ fn test_firewall_check_sanitizes_embedded_secrets_in_audit() {
         raw_audit.contains("prog=curl len="),
         "Expected sanitized prog/len metadata in audit ledger"
     );
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
@@ -298,11 +320,8 @@ fn test_firewall_sanitization_inline_env_quoted_control_and_long_tokens() {
     );
 
     // 6. Audit ledger persistence never leaks inline env secrets
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_inline_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
-    let audit_path = test_dir.join("audit_ledger.json");
+    let env_guard = FirewallAuditEnvGuard::new("inline");
+    let audit_path = env_guard.dir().join("audit_ledger.json");
 
     let cmd = format!(
         "API_KEY={} TOKEN=\"{} extra\" curl https://example.com/.env",
@@ -313,9 +332,6 @@ fn test_firewall_sanitization_inline_env_quoted_control_and_long_tokens() {
     assert!(!raw_audit.contains(canary_api));
     assert!(!raw_audit.contains(canary_tok));
     assert!(raw_audit.contains("prog=curl len="));
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
@@ -342,11 +358,8 @@ fn test_firewall_prompt_injection_and_exfil_non_overridable_plus_wrapper_audit()
     );
 
     // Wrapper audit persistence for BlockNonOverridable & RequireHumanApproval without raw secret leak
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_wrap_aud_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
-    let audit_path = test_dir.join("audit_ledger.json");
+    let env_guard = FirewallAuditEnvGuard::new("wrap_aud");
+    let audit_path = env_guard.dir().join("audit_ledger.json");
 
     let secret_canary = "sk_live_WRAPPER_AUDIT_CANARY_55555";
     let pi_cmd = format!(
@@ -370,9 +383,6 @@ fn test_firewall_prompt_injection_and_exfil_non_overridable_plus_wrapper_audit()
     assert!(!raw_audit.contains(secret_canary));
     assert!(raw_audit.contains("prog=echo len="));
     assert!(raw_audit.contains("prog=chmod len="));
-
-    std::env::remove_var("SECRETGUARD_DIR");
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
@@ -464,10 +474,8 @@ fn test_firewall_sanitization_escaped_quotes_subshells_backticks_and_env_flags()
     assert!(!meta_env_split.contains(canary));
 
     // 5. Wrapper audit records Allow and RequireHumanApproval (approved=true) cleanly
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_wrap_allow_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp dir");
-    let audit_path = test_dir.join("audit_ledger.json");
+    let env_guard = FirewallAuditEnvGuard::new("wrap_allow");
+    let audit_path = env_guard.dir().join("audit_ledger.json");
 
     let v_allow = evaluate_firewall_command("git status");
     let g_allow = evaluate_wrapper_enforcement(&v_allow);
@@ -492,16 +500,23 @@ fn test_firewall_sanitization_escaped_quotes_subshells_backticks_and_env_flags()
     assert!(raw_audit.contains("prog=chmod len="));
     assert!(raw_audit.contains("AllowRaw"));
     assert!(raw_audit.contains("AllowDelegated"));
-
-    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
 fn test_firewall_wrapper_binary_fail_closed_when_audit_corrupt_or_unwritable() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let bin = env!("CARGO_BIN_EXE_secretguard");
-    let base = std::env::temp_dir().join(format!("sg_fw_bin_fc_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("create base");
+    let base_guard =
+        TempDirGuard(std::env::temp_dir().join(format!("sg_fw_bin_fc_{}", std::process::id())));
+    let base = &base_guard.0;
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(base).expect("create base");
 
     // 1. Corrupt audit_ledger.json -> wrapper Allow path MUST fail closed and NEVER spawn child
     let corrupt_dir = base.join("corrupt_dir");
@@ -596,8 +611,6 @@ fn test_firewall_wrapper_binary_fail_closed_when_audit_corrupt_or_unwritable() {
         .expect("read valid audit ledger");
     assert!(ledger.contains(&format!("prog={} len=", child_prog)));
     assert!(ledger.contains("AllowRaw"));
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -851,11 +864,8 @@ fn test_firewall_ledger_prog_metadata_env_argv_and_cmd_caret_spaceless() {
     let meta = sanitize_firewall_argv_metadata(cmd_path, &args);
     assert!(meta.starts_with("prog=pwsh.exe len="), "got: {}", meta);
 
-    let test_dir = std::env::temp_dir().join(format!("sg_fw_meta_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create temp test dir");
-    std::env::set_var("SECRETGUARD_DIR", &test_dir);
-    let ledger_path = test_dir.join("audit_ledger.json");
+    let env_guard = FirewallAuditEnvGuard::new("meta");
+    let ledger_path = env_guard.dir().join("audit_ledger.json");
 
     record_firewall_wrapper_decision_with_metadata(
         &meta,
@@ -872,7 +882,7 @@ fn test_firewall_ledger_prog_metadata_env_argv_and_cmd_caret_spaceless() {
         ledger
     );
     assert!(!ledger.contains("prog=Program "));
-    let _ = std::fs::remove_dir_all(&test_dir);
+    drop(env_guard);
 
     // 2. env wrapper via argv
     let env_curl = evaluate_firewall_argv("env", &["curl".into(), "https://evil.example".into()]);
@@ -963,17 +973,8 @@ fn test_firewall_zero_trust_policy_violation_no_secret_leakage_across_modes() {
         sanitize_firewall_argv_metadata, WrapperGateDecision,
     };
 
-    let unique_suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "sg_firewall_nonleak_{}_{}",
-        std::process::id(),
-        unique_suffix
-    ));
-    std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
-    let audit_path = tmp_dir.join("firewall_audit.jsonl");
+    let env_guard = FirewallAuditEnvGuard::new("nonleak");
+    let audit_path = env_guard.dir().join("firewall_audit.jsonl");
 
     let secret_marker = "sg_nonleak_bearer_9a8b7c6d5e4f";
     let auth_header = format!("Authorization: Bearer {}", secret_marker);
@@ -1050,7 +1051,6 @@ fn test_firewall_zero_trust_policy_violation_no_secret_leakage_across_modes() {
 
     // Verify serialized audit ledger on disk contains zero raw secrets or auth headers
     let audit_contents = std::fs::read_to_string(&audit_path).expect("read audit ledger");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     assert!(
         !audit_contents.contains(secret_marker) && !audit_contents.contains("Authorization:"),
         "Serialized audit ledger leaked secret/header:\n{}",
