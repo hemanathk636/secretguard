@@ -8,7 +8,11 @@ use std::thread;
 
 fn print_usage() {
     eprintln!(
-        r#"SecretGuard (v1.0.0) — Sub-millisecond Terminal Secret & Privacy Guard
+        "{}",
+        concat!(
+            "SecretGuard (v",
+            env!("CARGO_PKG_VERSION"),
+            r#") — Sub-millisecond Terminal Secret & Privacy Guard
 The Autonomous Developer Security & AI Agent Firewall Platform
 
 USAGE:
@@ -49,6 +53,7 @@ POPULAR SHORTCUTS (Fast Direct Access):
     audit-ledger [verify|tail] Tamper-Evident SHA-256 Hash-Chained Audit Ledger
     security-test [--json]     Run adversarial attack simulations verifying zero-trust perimeter
 "#
+        )
     );
 }
 
@@ -885,7 +890,10 @@ fn main() {
         process::exit(0);
     }
     if subcommand == "--version" || subcommand == "-V" || subcommand == "version" {
-        println!("SecretGuard v1.0.0 (sub-millisecond terminal secret interceptor & AI firewall)");
+        println!(
+            "SecretGuard v{} (sub-millisecond terminal secret interceptor & AI firewall)",
+            env!("CARGO_PKG_VERSION")
+        );
         process::exit(0);
     }
 
