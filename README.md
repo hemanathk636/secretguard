@@ -230,13 +230,18 @@ SecretGuard provides a **cooperative, provider-independent security control plan
 
 ## Release Notes
 
-### `v1.0.1` (Current Repository Version — Pending Release)
-- Configures the production air-gapped Ed25519 Minisign trust root (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) with mandatory dual-layer verification (`minisign` + GitHub OIDC SLSA provenance) across `install.sh`, `install.ps1`, and `scripts/release_trust.json`.
-- Adds cross-platform `v1.0.0-rc.1` release-candidate validation, Linux reproducibility parity, CycloneDX 1.5 SBOM attestation, and automatic prerelease detection in `.github/workflows/release.yml`.
-- Updates `SECURITY.md` and `docs/MCP_INTEGRATION.md` with verified Windows `v1.0.0-rc.1` MCP integration notes for Cursor, Claude Desktop, and Devin Desktop (`Devin.exe`), plus cross-platform uninstall instructions.
-- *(Note: `1.0.1` is the current repository version in `Cargo.toml` / `Cargo.lock`; `v1.0.0` remains the latest published stable release until `v1.0.1` is separately tagged and promoted.)*
+### `v1.0.2` (Current Repository Version — Pending Release)
+- Replaces 6 stale hardcoded `v1.0.0` user-visible string occurrences across 5 source files (`src/main.rs` `--version`/`-V`/`version` and `--help`, `src/firewall.rs`, `src/init.rs`, `src/vault.rs`, and `src/dashboard.rs` HTML footer) with compile-time `env!("CARGO_PKG_VERSION")`.
+- Preserves `rust-version = "1.78"` MSRV compatibility across all targets by pinning `base64ct` to `1.6.0` in `Cargo.lock` and replacing `std::iter::repeat_n` in `tests/mcp_test.rs` with `std::iter::repeat(b'x').take(...)`.
+- Adds `tests/version_consistency_test.rs` (5 integration tests covering `--version`/`-V`/`version`, `--help`, `agent-firewall` & `init` banners, `DashboardStatusDTO.version` + HTTP `GET /` HTML footer, and MCP `serverInfo.version`) plus RAII `Drop` environment/temp-directory isolation across `tests/firewall_test.rs` and `tests/mcp_test.rs`.
+- *(Note: `1.0.2` is the current repository version in `Cargo.toml` / `Cargo.lock`; `v1.0.1` remains the latest published stable release until `v1.0.2` is separately tagged and promoted.)*
 
-### `v1.0.0` (Latest Published Stable Release)
+### `v1.0.1` (Latest Published Stable Release — 2026-12-18)
+- Configures the production air-gapped Ed25519 Minisign trust root (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) with fail-closed dual-layer verification (`minisign` + GitHub OIDC SLSA provenance) across `install.sh`, `install.ps1`, `scripts/release_trust.json`, and `.github/workflows/release.yml`.
+- Adds Argon2id v4 vault KDF + scratchpad zeroization, firewall/dashboard/MCP/scanner hardening, CycloneDX 1.5 SBOM attestation, Linux reproducibility parity, and automatic prerelease detection.
+- Adds `SECURITY.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `docs/MCP_INTEGRATION.md` (verified `v1.0.0-rc.1` Cursor/Claude Desktop/Devin Desktop notes), and cross-platform uninstall instructions.
+
+### `v1.0.0` (2026-11-25)
 - Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) with automated binary builds and Sigstore/SLSA provenance.
 - Descriptor-relative `openat(..., O_NOFOLLOW)` traversal on Unix (including variadic C ABI fix for Apple Silicon `aarch64-apple-darwin`) and Windows ancestor directory handle anchoring.
 - Authenticated local Security Broker & IPC with bounded worker pools, 64 KiB request limits, 5s I/O timeouts, and kernel peer PID verification.
