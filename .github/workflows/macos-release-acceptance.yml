@@ -157,7 +157,8 @@ jobs:
               echo "::error::Expected version v${EXPECTED_VER} in --version output, got: $VER_OUT"
               exit 1
             fi
-            HELP_HEAD="$("$BIN" --help | head -n 3)"
+            HELP_OUT="$("$BIN" --help 2>&1)"
+            HELP_HEAD="$(printf '%s\n' "$HELP_OUT" | head -n 3)"
             echo "$HELP_HEAD"
             if ! echo "$HELP_HEAD" | grep -q "v${EXPECTED_VER}"; then
               echo "::error::Expected version v${EXPECTED_VER} in --help banner"
