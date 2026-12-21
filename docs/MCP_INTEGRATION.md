@@ -148,6 +148,21 @@ Verified live in **Devin Desktop** (`Devin.exe`, `%APPDATA%\devin\mcp_config.jso
 - Verified `McpGatewayService` startup, `get_security_posture`, allowed workspace scans with `[REDACTED]` masking, `deny-sensitive-path` (`.env`), `deny-path-traversal`, and `audit-ledger verify` with zero raw secret leakage.
 - **Scope Note:** This verifies compatibility with the tested `Devin.exe` desktop distribution; it does not establish compatibility with every Windsurf/Devin release or platform, and live IDE integration acceptance is **not** an independent external security audit.
 
+### Published `v1.0.2` CLI, Stdio MCP & Broker IPC Verification (`VERIFIED` — Windows 11 & WSL2 Ubuntu)
+
+Verified using the published `v1.0.2` release binaries (`secretguard-x86_64-pc-windows-msvc.zip` on Windows 11 outside restricted AppContainer sandboxes and `secretguard-x86_64-unknown-linux-gnu.tar.gz` on WSL2 Ubuntu):
+- Verified `initialize` (`serverInfo.version: "1.0.2"`), OS kernel peer-PID broker IPC authentication, `get_security_posture`, `scan_path` (`clean.rs` and `[REDACTED]` AWS key masking on `synthetic_leak.txt`), `deny-sensitive-path` (`.env`), `deny-path-traversal`, and `audit-ledger verify` (`5` records intact).
+- **Distinction:** This verifies the `v1.0.2` MCP stdio gateway and broker IPC protocol directly; live desktop IDE UI integration for Cursor, Claude Desktop, and Devin Desktop remains at the `v1.0.0-rc.1` baseline noted above.
+
+### NVIDIA OpenShell (`DOCUMENTED — NOT VERIFIED`)
+
+SecretGuard is intended to operate as a complementary layer alongside **NVIDIA OpenShell**, without duplicating OpenShell's runtime isolation:
+- **OpenShell:** Provides agent runtime isolation, filesystem/process restrictions, network policy enforcement, credential mediation, and policy verification.
+- **SecretGuard:** Provides MCP tool authorization, deterministic secret detection and redaction, local security policy controls, and tamper-evident SHA-256 audit records over `stdio`.
+- **Combined Use:** Potentially complementary layers, subject to explicit configuration and end-to-end compatibility testing.
+- **Proposed Integration Pattern (Unverified):** Launch `secretguard mcp --workspace <WORKSPACE_PATH> --allow-read` inside or alongside the OpenShell-managed agent environment using the Generic Stdio MCP configuration above. The workspace and `SECRETGUARD_DIR` must be accessible under OpenShell's filesystem policy, and the required local IPC must be permitted.
+- **Caveat (`NOT VERIFIED`):** End-to-end compatibility and runtime placement against an actual NVIDIA OpenShell environment have not yet been tested; kernel-level sandboxing and OpenShell policy enforcement remain OpenShell's responsibility.
+
 ---
 
 ## 5. Step-by-Step Setup & Verification

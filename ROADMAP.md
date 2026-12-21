@@ -42,7 +42,7 @@
 | 16 | Cross-Platform Compatibility | Pending |
 | 17 | Real-World AI Agent Compatibility | Pending |
 | 18 | Performance & Reliability Engineering | Accepted (18.1–18.7 + Cleanup) |
-| 19 | Secure Build, Signing & Release Engineering | Pending |
+| 19 | Secure Build, Signing & Release Engineering | Completed |
 | 20 | Release Candidate & Acceptance Testing | Pending |
 | 21 | SecretGuard Production Release | Pending |
 
@@ -51,7 +51,7 @@
 > **Phase 18 Completion & Open Gate Status:**
 > - **Phases 18.1–18.7 & Final Cleanup:** Accepted and complete (`18.1` Baseline Audit, `18.2` Scanner & Pre-commit Optimization, `18.3` Identity & IPC Efficiency, `18.4` Concurrency & Flake Elimination, `18.5` Bounded Resources & Degradation, `18.6` Reliability & Regression, `18.7` Independent Adversarial Review — `ACCEPT` with 0 Critical/High/Medium findings, plus `tests/identity_perf_test.rs` `ScopedEnvGuard` cleanup).
 > - **Retained Informational Observations (Non-Blocking):** (1) `MockProxyServer` 503 overload path (`src/proxy.rs`) closes without draining buffered request bytes; (2) `IpcServer::start_background` (`src/ipc.rs`) spawns listener/worker threads without a shutdown channel.
-> - **Open Gate (Separate from Phase 18):** Phase 16 `macos-latest` CI runtime verification remains **OPEN**. Phase 19 (`Secure Build, Signing & Release Engineering`) remains `Pending` (not started).
+> - **Open Gate (Separate from Phase 18):** Phase 16 native macOS post-release installation/runtime acceptance for published `v1.0.2` remains **OPEN** (Intel and Apple Silicon). Phase 19 (`Secure Build, Signing & Release Engineering`) is `Completed` (the release pipeline—4-platform builds, Linux reproducibility, CycloneDX SBOM, GitHub OIDC/SLSA provenance, offline Minisign verification, and protected release promotion—was implemented and successfully exercised for `v1.0.1` and `v1.0.2`).
 
 ---
 
