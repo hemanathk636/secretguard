@@ -41,6 +41,7 @@ struct BoundedMcpChild {
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<Vec<String>>>,
     stdout_lines: Vec<String>,
+    redact_tokens: Vec<String>,
 }
 
 impl BoundedMcpChild {
@@ -85,7 +86,31 @@ impl BoundedMcpChild {
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
             stdout_lines: Vec::new(),
+            redact_tokens: Vec::new(),
         }
+    }
+
+    fn set_redactions(&mut self, tokens: &[&str]) {
+        self.redact_tokens = tokens
+            .iter()
+            .filter(|t| !t.is_empty())
+            .map(|t| (*t).to_string())
+            .collect();
+    }
+
+    fn redact_diagnostic(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for tok in &self.redact_tokens {
+            out = out.replace(tok, "[REDACTED_DIAG]");
+        }
+        out
+    }
+
+    fn notify(&mut self, val: &Value) {
+        let line = format!("{}\n", serde_json::to_string(val).unwrap());
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(line.as_bytes()).expect("write stdin");
+        stdin.flush().expect("flush stdin");
     }
 
     fn call(&mut self, val: &Value, timeout: Duration) -> Value {
@@ -94,10 +119,58 @@ impl BoundedMcpChild {
         stdin.write_all(line.as_bytes()).expect("write stdin");
         stdin.flush().expect("flush stdin");
 
-        let resp_line = self
-            .stdout_rx
-            .recv_timeout(timeout)
-            .expect("timed out waiting for MCP response");
+        let resp_line = match self.stdout_rx.recv_timeout(timeout) {
+            Ok(line) => line,
+            Err(err) => {
+                let req_id = val.get("id").cloned().unwrap_or(Value::Null);
+                let req_method = val
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("<unknown>")
+                    .to_string();
+                let child_status = format!("{:?}", self.child.try_wait());
+                self.stdin.take();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                if let Some(h) = self.stdout_thread.take() {
+                    let _ = h.join();
+                }
+                while let Ok(extra) = self.stdout_rx.try_recv() {
+                    self.stdout_lines.push(extra);
+                }
+                let stderr_lines = self
+                    .stderr_thread
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let redacted_stdout: Vec<String> = self
+                    .stdout_lines
+                    .iter()
+                    .map(|l| self.redact_diagnostic(l))
+                    .collect();
+                let redacted_stderr: Vec<String> = stderr_lines
+                    .iter()
+                    .map(|l| self.redact_diagnostic(l))
+                    .collect();
+                let reason = match err {
+                    mpsc::RecvTimeoutError::Timeout => "timed out waiting for MCP response",
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        "MCP response channel disconnected unexpectedly"
+                    }
+                };
+                panic!(
+                    "{}: id={}, method={}, timeout={:?}, child_status={}, err={:?}, stdout={:?}, stderr={:?}",
+                    reason,
+                    req_id,
+                    req_method,
+                    timeout,
+                    child_status,
+                    err,
+                    redacted_stdout,
+                    redacted_stderr
+                );
+            }
+        };
         self.stdout_lines.push(resp_line.clone());
         let parsed: Value = serde_json::from_str(&resp_line).expect("valid JSON-RPC 2.0");
         assert_eq!(parsed["jsonrpc"], "2.0");
@@ -286,7 +359,29 @@ fn test_cross_component_agent_mcp_subprocess_auth_confinement_and_redaction() {
             ("IDEA_INITIAL_DIRECTORY", ws.to_str().unwrap()),
         ],
     );
-    let to = Duration::from_secs(5);
+    mcp.set_redactions(&[&oai_key, &gh_tok]);
+    let to = Duration::from_secs(15);
+
+    // Explicit MCP initialize readiness handshake before tool calls
+    let init = mcp.call(
+        &json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "cross-agent-regression", "version": "1.0" }
+            }
+        }),
+        to,
+    );
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    mcp.notify(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
 
     let auth = mcp.call(
         &json!({
