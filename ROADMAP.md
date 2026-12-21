@@ -39,19 +39,19 @@
 | 13 | Remaining Security Hardening | Completed |
 | 14 | Documentation & Threat Model | In Progress |
 | 15 | Independent Security Audit | Pending |
-| 16 | Cross-Platform Compatibility | Pending |
+| 16 | Cross-Platform Compatibility | Completed |
 | 17 | Real-World AI Agent Compatibility | Pending |
 | 18 | Performance & Reliability Engineering | Accepted (18.1–18.7 + Cleanup) |
 | 19 | Secure Build, Signing & Release Engineering | Completed |
-| 20 | Release Candidate & Acceptance Testing | Pending |
+| 20 | Release Candidate & Acceptance Testing | Completed |
 | 21 | SecretGuard Production Release | Pending |
 
 > **Phase 17 Strategic Scope (Non-Reopening):** Preserve existing agent compatibility coverage, treat NVIDIA OpenShell as a first-class compatibility target, and explicitly document supported integration boundaries and limitations without reopening accepted work unless specific missing requirements are identified.
 >
-> **Phase 18 Completion & Open Gate Status:**
+> **Phase 18 Completion & Stage 3 Status:**
 > - **Phases 18.1–18.7 & Final Cleanup:** Accepted and complete (`18.1` Baseline Audit, `18.2` Scanner & Pre-commit Optimization, `18.3` Identity & IPC Efficiency, `18.4` Concurrency & Flake Elimination, `18.5` Bounded Resources & Degradation, `18.6` Reliability & Regression, `18.7` Independent Adversarial Review — `ACCEPT` with 0 Critical/High/Medium findings, plus `tests/identity_perf_test.rs` `ScopedEnvGuard` cleanup).
 > - **Retained Informational Observations (Non-Blocking):** (1) `MockProxyServer` 503 overload path (`src/proxy.rs`) closes without draining buffered request bytes; (2) `IpcServer::start_background` (`src/ipc.rs`) spawns listener/worker threads without a shutdown channel.
-> - **Open Gate (Separate from Phase 18):** Phase 16 native macOS post-release installation/runtime acceptance for published `v1.0.2` remains **OPEN** (Intel and Apple Silicon). Phase 19 (`Secure Build, Signing & Release Engineering`) is `Completed` (the release pipeline—4-platform builds, Linux reproducibility, CycloneDX SBOM, GitHub OIDC/SLSA provenance, offline Minisign verification, and protected release promotion—was implemented and successfully exercised for `v1.0.1` and `v1.0.2`).
+> - **Stage 3 Closure Evidence (Phases 16, 19 & 20):** Phase 16 (`Cross-Platform Compatibility`) is `Completed` based on `v1.0.2` post-release acceptance across all 4 targets: Windows 11 (`x86_64`), WSL2 Ubuntu (`x86_64`), and native macOS Apple Silicon (`aarch64-apple-darwin`, job `156968336746`) & Intel (`x86_64-apple-darwin`, job `156968336828`) in workflow run `50856924465` (`main` commit `82261ba46844046e4f07f2b9f147b17b2c013050`). Phase 20 (`Release Candidate & Acceptance Testing`) is `Completed` based on historical `v1.0.0-rc.1` RC acceptance together with the `v1.0.2` 4-target post-release acceptance above. Phase 19 (`Secure Build, Signing & Release Engineering`) is `Completed` (the release pipeline—4-platform builds, Linux reproducibility, CycloneDX SBOM, GitHub OIDC/SLSA provenance, offline Minisign verification, and protected release promotion—was implemented and successfully exercised for `v1.0.1` and `v1.0.2`).
 
 ---
 
