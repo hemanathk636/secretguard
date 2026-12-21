@@ -1,0 +1,284 @@
+name: Native macOS Release Acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published SecretGuard release tag to verify (e.g. v1.0.2)"
+        required: true
+        default: "v1.0.2"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate-input:
+    name: Validate Published Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Validate release_tag format & published status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release_tag format: '${RELEASE_TAG}'. Expected vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
+          REL_JSON="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets)"
+          python3 -c 'import json, sys
+          rel = json.loads(sys.argv[1])
+          tag = sys.argv[2]
+          got = rel["tagName"]
+          is_pre = rel["isPrerelease"]
+          assert got == tag, f"tag mismatch: {got} != {tag}"
+          assert rel["isDraft"] is False, "release must be published, not a draft"
+          names = {a["name"] for a in rel.get("assets", [])}
+          assert "SHA256SUMS" in names and "SHA256SUMS.minisig" in names, f"missing signed manifest assets: {sorted(names)}"
+          print(f"Validated published release {tag} (isPrerelease={is_pre}, assets={len(names)})")' "$REL_JSON" "$RELEASE_TAG"
+
+  macos-release-acceptance:
+    name: Native macOS Acceptance (${{ matrix.expected_target }})
+    needs: validate-input
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            expected_arch: arm64
+            expected_target: aarch64-apple-darwin
+            expected_macho: "Mach-O 64-bit executable arm64"
+          - os: macos-26-intel
+            expected_arch: x86_64
+            expected_target: x86_64-apple-darwin
+            expected_macho: "Mach-O 64-bit executable x86_64"
+
+    steps:
+      - name: Checkout trusted workflow revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assert native macOS architecture & ensure gh/minisign
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+        run: |
+          set -euo pipefail
+          OS_NAME="$(uname -s)"
+          ARCH_NAME="$(uname -m)"
+          echo "Runner OS: ${OS_NAME}"
+          echo "Runner Arch: ${ARCH_NAME}"
+          if [ "${OS_NAME}" != "Darwin" ] || [ "${ARCH_NAME}" != "${EXPECTED_ARCH}" ]; then
+            echo "::error::Expected Darwin/${EXPECTED_ARCH}, got ${OS_NAME}/${ARCH_NAME}; failing closed."
+            exit 1
+          fi
+          if ! command -v minisign >/dev/null 2>&1; then
+            brew install minisign
+          fi
+          if ! command -v gh >/dev/null 2>&1; then
+            brew install gh
+          fi
+
+      - name: Verify release & install published binary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release_tag format: '${RELEASE_TAG}'"
+            exit 1
+          fi
+          LOG_FILE="${RUNNER_TEMP}/macos-release-acceptance.log"
+          TMP_ROOT="$(mktemp -d "${RUNNER_TEMP}/sg_macos_rel_accept.XXXXXX")"
+          echo "SG_TMP_ROOT=${TMP_ROOT}" >> "$GITHUB_ENV"
+          echo "SG_LOG_FILE=${LOG_FILE}" >> "$GITHUB_ENV"
+
+          {
+            echo "=== System & Tool Versions ==="
+            sw_vers
+            uname -m
+            gh --version
+            minisign -v
+
+            echo "=== Trusted Workflow Checkout Identity ==="
+            git rev-parse HEAD
+            shasum -a 256 install.sh
+            python3 scripts/release_evidence.py --verify-installer-trust
+
+            mkdir -p "$TMP_ROOT/home" "$TMP_ROOT/bin" "$TMP_ROOT/sg_dir" "$TMP_ROOT/ws"
+            chmod 700 "$TMP_ROOT/sg_dir"
+            export HOME="$TMP_ROOT/home"
+            export SECRETGUARD_DIR="$TMP_ROOT/sg_dir"
+            touch "$HOME/.zshrc" "$HOME/.bashrc"
+            export SECRETGUARD_VERSION="$RELEASE_TAG"
+            export INSTALL_DIR="$TMP_ROOT/bin"
+
+            echo "=== 1. Fresh install.sh against ${RELEASE_TAG} (SHA-256 + Minisign + OIDC) ==="
+            bash ./install.sh
+
+            echo "=== 2. Idempotent reinstall ==="
+            bash ./install.sh
+          } 2>&1 | tee "$LOG_FILE"
+
+      - name: Run isolated binary, security & MCP acceptance (no GH_TOKEN)
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_MACHO: ${{ matrix.expected_macho }}
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN GITHUB_TOKEN || true
+          EXPECTED_VER="${RELEASE_TAG#v}"
+          TMP_ROOT="${SG_TMP_ROOT}"
+          LOG_FILE="${SG_LOG_FILE}"
+          export HOME="$TMP_ROOT/home"
+          export SECRETGUARD_DIR="$TMP_ROOT/sg_dir"
+          BIN="$TMP_ROOT/bin/secretguard"
+
+          {
+            echo "=== 3. Version, Help & Mach-O architecture ==="
+            VER_OUT="$("$BIN" --version)"
+            echo "$VER_OUT"
+            if ! echo "$VER_OUT" | grep -q "v${EXPECTED_VER}"; then
+              echo "::error::Expected version v${EXPECTED_VER} in --version output, got: $VER_OUT"
+              exit 1
+            fi
+            HELP_HEAD="$("$BIN" --help | head -n 3)"
+            echo "$HELP_HEAD"
+            if ! echo "$HELP_HEAD" | grep -q "v${EXPECTED_VER}"; then
+              echo "::error::Expected version v${EXPECTED_VER} in --help banner"
+              exit 1
+            fi
+            FILE_OUT="$(file "$BIN")"
+            echo "$FILE_OUT"
+            if ! echo "$FILE_OUT" | grep -q "$EXPECTED_MACHO"; then
+              echo "::error::Unexpected Mach-O architecture: $FILE_OUT (expected $EXPECTED_MACHO)"
+              exit 1
+            fi
+
+            echo "=== 4. Diagnostics (doctor) ==="
+            "$BIN" doctor
+
+            echo "=== 5. Adversarial security simulations (security-test --json) ==="
+            SEC_OUT="$("$BIN" security-test --json)"
+            echo "$SEC_OUT"
+            python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["total"] == 6 and d["passed"] == 6 and d["failed"] == 0, d; print("SECURITY_TEST_VERIFIED: 6/6 passed")' "$SEC_OUT"
+
+            echo "=== 6. CLI Scanner (clean + synthetic AWS key redaction) ==="
+            printf 'fn main() { println!("hello"); }\n' > "$TMP_ROOT/ws/clean.rs"
+            "$BIN" scan "$TMP_ROOT/ws/clean.rs"
+
+            SYNTH_KEY="AKIA""IOSFODNN7EXAMPLE"
+            printf 'AWS_KEY=%s\n' "$SYNTH_KEY" > "$TMP_ROOT/ws/synthetic_leak.txt"
+            printf 'SECRET=%s\n' "$SYNTH_KEY" > "$TMP_ROOT/ws/.env"
+            set +e
+            LEAK_OUT="$("$BIN" scan "$TMP_ROOT/ws/synthetic_leak.txt" 2>&1)"
+            LEAK_EC=$?
+            set -e
+            echo "$LEAK_OUT"
+            if [ "$LEAK_EC" -ne 1 ]; then
+              echo "::error::Expected exit code 1 for synthetic secret scan, got $LEAK_EC"
+              exit 1
+            fi
+            if ! echo "$LEAK_OUT" | grep -Fq '[REDACTED]'; then
+              echo "::error::Expected [REDACTED] in scan output"
+              exit 1
+            fi
+            if echo "$LEAK_OUT" | grep -Fq "$SYNTH_KEY"; then
+              echo "::error::Raw synthetic secret leaked in scan output"
+              exit 1
+            fi
+
+            echo "=== 7. Bounded MCP stdio & broker IPC acceptance ==="
+            MCP_OUT="$(python3 -c '
+          import json, subprocess, sys
+          bin_path, ws, expected_ver, synth_key = sys.argv[1:5]
+          msgs = [
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"macos-accept","version":"1.0"}}},
+            {"jsonrpc":"2.0","method":"notifications/initialized"},
+            {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_security_posture","arguments":{}}},
+            {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan_path","arguments":{"path":f"{ws}/clean.rs"}}},
+            {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scan_path","arguments":{"path":f"{ws}/synthetic_leak.txt"}}},
+            {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"scan_path","arguments":{"path":f"{ws}/.env"}}},
+            {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scan_path","arguments":{"path":f"{ws}/../../../etc/passwd"}}}
+          ]
+          payload = "\n".join(json.dumps(m) for m in msgs) + "\n"
+          proc = subprocess.run([bin_path, "mcp", "--workspace", ws, "--allow-read"], input=payload, text=True, capture_output=True, timeout=15)
+          if proc.returncode != 0:
+            print(proc.stderr, file=sys.stderr)
+            sys.exit(proc.returncode)
+          print(proc.stdout)
+          lines = [json.loads(l) for l in proc.stdout.strip().splitlines() if l.strip()]
+          by_id = {o["id"]: o for o in lines if "id" in o}
+          assert by_id[1]["result"]["serverInfo"]["version"] == expected_ver, by_id[1]
+          posture = json.loads(by_id[2]["result"]["content"][0]["text"])
+          assert by_id[2]["result"]["isError"] is False and posture["ledger_integrity"] == "Verified" and posture["active_policy_rules"] >= 1, posture
+          clean = json.loads(by_id[3]["result"]["content"][0]["text"])
+          assert by_id[3]["result"]["isError"] is False and clean["leaks_found"] == 0, clean
+          leak = json.loads(by_id[4]["result"]["content"][0]["text"])
+          assert by_id[4]["result"]["isError"] is False and leak["leaks_found"] == 1, leak
+          assert leak["findings"][0]["redacted"] == "AWS_KEY=[REDACTED]", leak
+          assert "AWS Access Key" in leak["findings"][0]["rules"], leak
+          assert synth_key not in proc.stdout, "raw synthetic secret leaked in MCP output"
+          assert by_id[5]["result"]["isError"] is True and "denied by tool authorization policy" in by_id[5]["result"]["content"][0]["text"], by_id[5]
+          assert by_id[6]["result"]["isError"] is True and "denied by tool authorization policy" in by_id[6]["result"]["content"][0]["text"], by_id[6]
+          print("MCP_ACCEPTANCE_VERIFIED")
+          ' "$BIN" "$TMP_ROOT/ws" "$EXPECTED_VER" "$SYNTH_KEY")"
+            echo "$MCP_OUT"
+
+            echo "=== 8. Tamper-evident audit ledger verification ==="
+            LEDGER_OUT="$("$BIN" audit-ledger verify)"
+            echo "$LEDGER_OUT"
+            if ! echo "$LEDGER_OUT" | grep -q "Audit Ledger Integrity Verified: 5 records intact"; then
+              echo "::error::Unexpected audit-ledger verify output: $LEDGER_OUT"
+              exit 1
+            fi
+            if ! echo "$LEDGER_OUT" | grep -q "All SHA-256 links in the hash-chain match from genesis to head."; then
+              echo "::error::Missing hash-chain verification line: $LEDGER_OUT"
+              exit 1
+            fi
+            if grep -Fq "$SYNTH_KEY" "$TMP_ROOT/sg_dir/audit_ledger.json" 2>/dev/null; then
+              echo "::error::Raw synthetic secret found in audit_ledger.json"
+              exit 1
+            fi
+            echo "MACOS_RELEASE_ACCEPTANCE_OK (${RELEASE_TAG} / ${EXPECTED_MACHO})"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      - name: Cleanup & environment hygiene check
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e "/usr/local/bin/secretguard" ]; then
+            echo "::error::Unexpected binary written to /usr/local/bin/secretguard"
+            exit 1
+          fi
+          if [ -n "${SG_TMP_ROOT:-}" ] && [ -e "$SG_TMP_ROOT" ]; then
+            rm -rf "$SG_TMP_ROOT"
+            if [ -e "$SG_TMP_ROOT" ]; then
+              echo "::error::Temporary directory was not cleaned up: $SG_TMP_ROOT"
+              exit 1
+            fi
+          fi
+
+      - name: Upload native macOS acceptance log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-release-acceptance-${{ matrix.expected_arch }}
+          path: ${{ runner.temp }}/macos-release-acceptance.log
+          retention-days: 14
