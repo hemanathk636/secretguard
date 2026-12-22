@@ -3872,16 +3872,18 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
 
-    #[cfg(unix)]
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::{
+        getuid, open, open_verified_unix_parent_dir, unix_flags, validate_unix_dir_descriptor,
+        FdGuard,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     #[test]
     fn test_unix_validate_dir_descriptor_ownership_and_root_rules() {
-        use super::{
-            getuid, open, open_verified_unix_parent_dir, unix_flags, validate_unix_dir_descriptor,
-            FdGuard,
-        };
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
         let current_uid = unsafe { getuid() };
         let dir = std::env::temp_dir().join(format!("sg_uid_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
