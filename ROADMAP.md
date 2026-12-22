@@ -40,7 +40,7 @@
 | 14 | Documentation & Threat Model | In Progress |
 | 15 | Independent Security Audit | Pending |
 | 16 | Cross-Platform Compatibility | Completed |
-| 17 | Real-World AI Agent Compatibility | Pending |
+| 17 | Real-World AI Agent Compatibility | In Progress |
 | 18 | Performance & Reliability Engineering | Accepted (18.1–18.7 + Cleanup) |
 | 19 | Secure Build, Signing & Release Engineering | Completed |
 | 20 | Release Candidate & Acceptance Testing | Completed |
@@ -52,6 +52,7 @@
 > - **Phases 18.1–18.7 & Final Cleanup:** Accepted and complete (`18.1` Baseline Audit, `18.2` Scanner & Pre-commit Optimization, `18.3` Identity & IPC Efficiency, `18.4` Concurrency & Flake Elimination, `18.5` Bounded Resources & Degradation, `18.6` Reliability & Regression, `18.7` Independent Adversarial Review — `ACCEPT` with 0 Critical/High/Medium findings, plus `tests/identity_perf_test.rs` `ScopedEnvGuard` cleanup).
 > - **Retained Informational Observations (Non-Blocking):** (1) `MockProxyServer` 503 overload path (`src/proxy.rs`) closes without draining buffered request bytes; (2) `IpcServer::start_background` (`src/ipc.rs`) spawns listener/worker threads without a shutdown channel.
 > - **Stage 3 Closure Evidence (Phases 16, 19 & 20):** Phase 16 (`Cross-Platform Compatibility`) is `Completed` based on `v1.0.2` post-release acceptance across all 4 targets: Windows 11 (`x86_64`), WSL2 Ubuntu (`x86_64`), and native macOS Apple Silicon (`aarch64-apple-darwin`, job `156968336746`) & Intel (`x86_64-apple-darwin`, job `156968336828`) in workflow run `50856924465` (`main` commit `82261ba46844046e4f07f2b9f147b17b2c013050`). Phase 20 (`Release Candidate & Acceptance Testing`) is `Completed` based on historical `v1.0.0-rc.1` RC acceptance together with the `v1.0.2` 4-target post-release acceptance above. Phase 19 (`Secure Build, Signing & Release Engineering`) is `Completed` (the release pipeline—4-platform builds, Linux reproducibility, CycloneDX SBOM, GitHub OIDC/SLSA provenance, offline Minisign verification, and protected release promotion—was implemented and successfully exercised for `v1.0.1` and `v1.0.2`).
+> - **Phase 17.1–17.4 OpenShell Interoperability Evidence (Experimental WSL2):** Phases `17.1–17.3` (`548baa79`, PR #29) and the Linux `O_PATH` Landlock traversal fix (`1162eadda3fad6c42fd2402199aca03f2fd2c6d5`, PR #30) are merged on `main`. Phase `17.4` live acceptance passed **11/11** checks using a disposable Linux binary built from `1162eadd` inside **NVIDIA OpenShell `0.1.9` (Snap rev `2609`)** on **WSL2 Ubuntu `26.04` (kernel `6.18.33.2`, Landlock ABI v7)** + **Docker Engine `29.10.2`** with `examples/openshell-secretguard-policy.yaml` unchanged (`hard_requirement`, `include_workdir: false`, `network_policies: {}`), verifying Landlock enforcement, kernel `EACCES` network denial, `6/6` security simulations, MCP initialization/posture, secret redaction, `.env`/traversal denial, `5`-record audit-ledger integrity, and fail-closed unwritable `TMPDIR`. **Scope note:** Experimental WSL2/`0.1.9` interoperability only; OpenShell `v0.1.13`, native Linux production, and Cline remain unverified, and published `v1.0.2` remains untouched.
 
 ---
 

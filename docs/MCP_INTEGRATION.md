@@ -154,14 +154,30 @@ Verified using the published `v1.0.2` release binaries (`secretguard-x86_64-pc-w
 - Verified `initialize` (`serverInfo.version: "1.0.2"`), OS kernel peer-PID broker IPC authentication, `get_security_posture`, `scan_path` (`clean.rs` and `[REDACTED]` AWS key masking on `synthetic_leak.txt`), `deny-sensitive-path` (`.env`), `deny-path-traversal`, and `audit-ledger verify` (`5` records intact).
 - **Distinction:** This verifies the `v1.0.2` MCP stdio gateway and broker IPC protocol directly; live desktop IDE UI integration for Cursor, Claude Desktop, and Devin Desktop remains at the `v1.0.0-rc.1` baseline noted above.
 
-### NVIDIA OpenShell (`DOCUMENTED — NOT VERIFIED`)
+### NVIDIA OpenShell (`VERIFIED — EXPERIMENTAL WSL2 INTEROPERABILITY`)
 
-SecretGuard is intended to operate as a complementary layer alongside **NVIDIA OpenShell**, without duplicating OpenShell's runtime isolation:
+SecretGuard operates as a complementary layer alongside **NVIDIA OpenShell**, without duplicating OpenShell's runtime isolation:
 - **OpenShell:** Provides agent runtime isolation, filesystem/process restrictions, network policy enforcement, credential mediation, and policy verification.
 - **SecretGuard:** Provides MCP tool authorization, deterministic secret detection and redaction, local security policy controls, and tamper-evident SHA-256 audit records over `stdio`.
-- **Combined Use:** Potentially complementary layers, subject to explicit configuration and end-to-end compatibility testing.
-- **Proposed Integration Pattern (Unverified):** Launch `secretguard mcp --workspace <WORKSPACE_PATH> --allow-read` inside or alongside the OpenShell-managed agent environment using the Generic Stdio MCP configuration above. The workspace and `SECRETGUARD_DIR` must be accessible under OpenShell's filesystem policy, and the required local IPC must be permitted.
-- **Caveat (`NOT VERIFIED`):** End-to-end compatibility and runtime placement against an actual NVIDIA OpenShell environment have not yet been tested; kernel-level sandboxing and OpenShell policy enforcement remain OpenShell's responsibility.
+- **Integration Pattern (`secretguard mcp` inside sandbox):** Launch `secretguard mcp --workspace <WORKSPACE_PATH> --allow-read` inside the OpenShell sandbox with `SECRETGUARD_DIR=/var/lib/secretguard` and `TMPDIR=/tmp/sg-run` owned by the sandbox process UID/GID (`meta.uid() == geteuid()`). A restrictive policy template is provided at `examples/openshell-secretguard-policy.yaml` (`landlock.compatibility: hard_requirement`, `filesystem_policy.include_workdir: false`, `network_policies: {}`).
+- **Verified Experimental Evidence (`main` @ `1162eadda3fad6c42fd2402199aca03f2fd2c6d5`, newly built disposable binary):**
+  - **Environment:** WSL2 Ubuntu `26.04 LTS` (`x86_64`), Linux kernel `6.18.33.2-microsoft-standard-WSL2` (Landlock ABI v7), Docker Engine - Community `29.10.2` (`CgroupDriver=systemd`, `CgroupVersion=2`), NVIDIA OpenShell `0.1.9` (Snap revision `2609`, mTLS gateway `https://127.0.0.1:17670`). Live acceptance used a newly built disposable binary from merged `main` (`1162eadd`), not the published `v1.0.2` release binary.
+  - **11/11 Live Acceptance Checks Passed** against the unchanged `examples/openshell-secretguard-policy.yaml`:
+    1. Sandbox startup with `hard_requirement` Landlock (`Ready`, `uid=1000 gid=1000`).
+    2. Landlock filesystem enforcement (`/workspace` read-only, `/outside_secret.txt` denied).
+    3. Kernel-enforced network egress denial under `network_policies: {}` (`curl` `connect()` denied with `EACCES: Permission denied`).
+    4. CLI `--version` (`1.0.2`) and `secretguard doctor` (`4.788 ms`).
+    5. `secretguard security-test` (`6/6` adversarial simulations `SIM-01`..`SIM-06` passed, including audit-lock creation).
+    6. MCP `initialize` and pre-call `get_security_posture` (`Uninitialized`, `0` records, zero `.audit_ledger.lock`/`audit.hmac.key`/`audit_ledger.json` side effects).
+    7. `scan_path` on `clean.rs` (`leaks_found: 0`) and `mixed_real_and_placeholder.txt` (`leaks_found: 1`, `AWS_KEY=[REDACTED]`, `openshell:resolve:env:*` placeholder handled cleanly, zero raw secrets in stdout/stderr).
+    8. Verified write-denial test under `--allow-read` (`authorize_tool_action(file_write)` → `isError: true`, `deny-default-file-write`; does not represent exhaustive coverage of every MCP authorization path).
+    9. `.env` and `../outside_secret.txt` path-traversal denials (`isError: true`).
+    10. Post-call `get_security_posture` (`Verified`, `5` records) and `secretguard audit-ledger verify` (`5 records intact`, SHA-256 hash chain verified).
+    11. Fail-closed unwritable `TMPDIR` under Landlock (`isError: true`, `No active broker session`).
+- **Scope Limitations & Untested Environments:**
+  - This establishes **experimental WSL2/OpenShell `0.1.9` interoperability only** — **not** production-qualified sandbox support.
+  - **Not claimed / untested:** OpenShell `v0.1.13` (and other versions beyond `0.1.9`), native Linux production deployments, macOS/KVM/Kubernetes OpenShell drivers, and the unmodified published `v1.0.2` release binary (which predates the `1162eadd` Linux `O_PATH` Landlock traversal fix and fails closed on `open("/")`).
+  - Kernel-level sandboxing and OpenShell policy enforcement remain OpenShell's responsibility.
 
 ---
 
