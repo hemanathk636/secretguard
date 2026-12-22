@@ -2263,3 +2263,123 @@ fn test_phase22_clear_dashboard_aborts_inflight_clears_input_and_guards_stale_re
 
     server.shutdown();
 }
+
+#[test]
+fn test_phase23_no_fabricated_shield_telemetry_and_honest_readiness() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let shields = &parsed["shields"];
+
+    let ghost = shields["ghost_tokens"].as_str().unwrap();
+    let firewall = shields["ai_firewall"].as_str().unwrap();
+    let terminal = shields["terminal_hook"].as_str().unwrap();
+    let screen = shields["screen_shield"].as_str().unwrap();
+    let clipboard = shields["clipboard_guardian"].as_str().unwrap();
+    let tls = shields["tls_swapper"].as_str().unwrap();
+
+    assert!(
+        ghost.starts_with("Ready ("),
+        "unexpected ghost_tokens: {ghost}"
+    );
+    assert!(
+        firewall.starts_with("Ready ("),
+        "unexpected ai_firewall: {firewall}"
+    );
+    assert!(
+        tls.starts_with("Standby ("),
+        "unexpected tls_swapper: {tls}"
+    );
+
+    for (name, val) in [
+        ("terminal_hook", terminal),
+        ("screen_shield", screen),
+        ("clipboard_guardian", clipboard),
+    ] {
+        assert!(
+            val.starts_with("Not Probed ("),
+            "{name} must not claim active runtime status without probing: {val}"
+        );
+        assert!(!val.contains("Active ("));
+        assert!(!val.contains("Monitoring active"));
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase23_live_overview_html_and_js_intelligence_sections() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_html, _, html) = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_html, 200);
+    for id in [
+        "id=\"posture-hero\"",
+        "id=\"posture-badge\"",
+        "id=\"posture-checked-at\"",
+        "id=\"metric-vault-policy\"",
+        "id=\"audit-meta\"",
+        "id=\"warnings-list\"",
+        "id=\"intel-vault-policy\"",
+        "id=\"activity-feed\"",
+        "id=\"shield-screen\"",
+        "id=\"shield-tls\"",
+    ] {
+        assert!(html.contains(id), "missing overview element {id}");
+    }
+    assert!(html.contains("secretguard doctor"));
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    for fn_name in [
+        "renderPosture",
+        "renderVaultAndPolicy",
+        "renderWarnings",
+        "renderActivityFeed",
+        "classifyShieldStatus",
+        "formatEpoch",
+    ] {
+        assert!(js.contains(fn_name), "missing JS function {fn_name}");
+    }
+    assert!(!js.contains("innerHTML"));
+    assert!(!js.contains("outerHTML"));
+    assert!(!js.contains("insertAdjacentHTML"));
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase23_clear_dashboard_resets_all_overview_intelligence_and_activity() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    assert!(js.contains("sessionActivity.length = 0;"));
+    assert!(js.contains("postureBadge.textContent = 'LOCKED';"));
+    assert!(js.contains("auditMeta.textContent = 'Sequence: -- • Anchor: --';"));
+    assert!(js.contains("'shield-screen', 'shield-tls'"));
+
+    server.shutdown();
+}

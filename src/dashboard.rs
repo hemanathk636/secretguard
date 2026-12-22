@@ -324,8 +324,9 @@ pub fn get_safe_dashboard_status(
         AuditIntegrityState::Verified => {}
     }
 
+    let policy_available = policy.available;
     let status = match audit.state {
-        AuditIntegrityState::Verified if policy.available => "healthy",
+        AuditIntegrityState::Verified if policy_available => "healthy",
         AuditIntegrityState::IntegrityFailure => "integrity_failure",
         _ => "degraded",
     };
@@ -341,12 +342,20 @@ pub fn get_safe_dashboard_status(
         vault,
         audit,
         shields: ShieldsSummaryDTO {
-            terminal_hook: "Active (Sub-millisecond Pre-exec)",
-            ghost_tokens: "Active (Zero-Knowledge LLM Context Virtualization)",
-            tls_swapper: "Standby (127.0.0.1:9090) - Development Simulation Testbed",
-            screen_shield: "Monitoring active screen capture",
-            clipboard_guardian: "Active (Auto-scrub 30s TTL)",
-            ai_firewall: "Active (Egress & Prompt Air-Gap)",
+            terminal_hook: "Not Probed (Local Shell Hook - run secretguard doctor)",
+            ghost_tokens: if patterns_loaded > 0 {
+                "Ready (Scanner & Sanitizer Loaded)"
+            } else {
+                "Unavailable (Zero Patterns Loaded)"
+            },
+            tls_swapper: "Standby (127.0.0.1:9090 - Local Simulation Testbed)",
+            screen_shield: "Not Probed (Local Runtime - run secretguard doctor)",
+            clipboard_guardian: "Not Probed (Local Daemon - run secretguard doctor)",
+            ai_firewall: if policy_available {
+                "Ready (Policy Rules Loaded)"
+            } else {
+                "Degraded (Policy Unavailable)"
+            },
         },
         warnings,
     }
@@ -1447,30 +1456,41 @@ const DASHBOARD_HTML: &str = concat!(
     <title>SecretGuard — Unified Developer Security Command Center</title>
     <style>
         :root {
-            --bg: #090d16;
-            --surface: #111827;
-            --surface-alt: #0c121e;
-            --border: #1f293d;
+            --bg: #050811;
+            --surface: rgba(15, 23, 42, 0.78);
+            --surface-alt: rgba(9, 14, 28, 0.85);
+            --border: rgba(56, 189, 248, 0.16);
+            --border-strong: rgba(56, 189, 248, 0.34);
+            --cyan: #22d3ee;
+            --cyan-glow: rgba(34, 211, 238, 0.18);
             --accent: #10b981;
             --accent-glow: rgba(16, 185, 129, 0.2);
             --danger: #ef4444;
             --warning: #f59e0b;
-            --text-main: #f3f4f6;
-            --text-muted: #9ca3af;
+            --text-main: #f1f5f9;
+            --text-muted: #94a3b8;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "JetBrains Mono", monospace; }
-        body { background-color: var(--bg); color: var(--text-main); min-height: 100vh; padding: 24px; }
-        .container { max-width: 1200px; margin: 0 auto; }
+        body {
+            background-color: var(--bg);
+            background-image:
+                radial-gradient(circle at 15% 0%, rgba(34, 211, 238, 0.08), transparent 42%),
+                radial-gradient(circle at 85% 10%, rgba(16, 185, 129, 0.07), transparent 38%);
+            color: var(--text-main);
+            min-height: 100vh;
+            padding: 24px;
+        }
+        .container { max-width: 1260px; margin: 0 auto; }
 
-        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 
         header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 16px; }
         .brand { display: flex; align-items: center; gap: 12px; }
-        .logo-badge { background: linear-gradient(135deg, #10b981, #047857); color: #052e16; padding: 8px 14px; border-radius: 8px; font-weight: 800; font-size: 20px; letter-spacing: -0.5px; }
-        .brand-text h1 { font-size: 20px; font-weight: 700; }
-        .brand-text p { font-size: 13px; color: var(--text-muted); }
+        .logo-badge { background: linear-gradient(135deg, #22d3ee, #0ea5e9); color: #04131c; padding: 8px 14px; border-radius: 10px; font-weight: 800; font-size: 20px; letter-spacing: -0.5px; box-shadow: 0 0 20px var(--cyan-glow); }
+        .brand-text h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.2px; }
+        .brand-text p { font-size: 12px; color: var(--text-muted); }
         .header-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-        .status-pill { display: flex; align-items: center; gap: 8px; background: rgba(16, 185, 129, 0.1); border: 1px solid var(--accent); color: #34d399; padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+        .status-pill { display: flex; align-items: center; gap: 8px; background: rgba(16, 185, 129, 0.12); border: 1px solid var(--accent); color: #34d399; padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; }
         .status-dot { width: 8px; height: 8px; background: var(--accent); border-radius: 50%; box-shadow: 0 0 10px var(--accent); animation: pulse 2s infinite; }
 
         @keyframes pulse {
@@ -1479,45 +1499,73 @@ const DASHBOARD_HTML: &str = concat!(
         }
 
         .cmd-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
-        .nav-tab { background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
-        .nav-tab:hover { color: var(--text-main); border-color: #334155; transform: none; background: var(--surface); }
-        .nav-tab[aria-selected="true"] { background: rgba(16, 185, 129, 0.15); color: #34d399; border-color: var(--accent); }
+        .nav-tab { background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; backdrop-filter: blur(8px); }
+        .nav-tab:hover { color: var(--text-main); border-color: var(--border-strong); transform: none; background: var(--surface); }
+        .nav-tab[aria-selected="true"] { background: rgba(34, 211, 238, 0.14); color: #67e8f9; border-color: var(--cyan); box-shadow: 0 0 14px var(--cyan-glow); }
         .nav-badge-planned { margin-left: 6px; font-size: 10px; text-transform: uppercase; color: var(--text-muted); }
 
         .btn-secondary { background: var(--surface); color: var(--text-main); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
-        .btn-secondary:hover { background: #1e293b; transform: none; }
+        .btn-secondary:hover { background: rgba(30, 41, 59, 0.9); border-color: var(--border-strong); transform: none; }
         .toggle-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); cursor: pointer; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 
         .banner { display: none; margin-bottom: 16px; padding: 12px 16px; border-radius: 8px; font-size: 13px; }
         .banner-auth { background: rgba(239,68,68,0.12); border: 1px solid var(--danger); color: #fecaca; }
         .banner-audit { background: rgba(239,68,68,0.18); border: 1px solid var(--danger); color: #fecaca; font-weight: 700; }
 
-        .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 24px; }
-        .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; box-shadow: 0 4px 20px rgba(0,0,0,0.3); }
-        .card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 8px; }
-        .card-metric { font-size: 32px; font-weight: 800; color: #fff; margin-bottom: 4px; display: flex; align-items: baseline; gap: 6px; }
-        .card-metric span { font-size: 14px; font-weight: 500; color: var(--text-muted); }
-        .card-sub { font-size: 12px; color: var(--accent); font-weight: 600; }
+        .posture-hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 20px; margin-bottom: 20px; backdrop-filter: blur(12px); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }
+        .posture-left { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+        .posture-badge { font-size: 12px; font-weight: 800; letter-spacing: 0.6px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: rgba(148, 163, 184, 0.12); color: var(--text-muted); }
+        .posture-healthy { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.45); color: #34d399; }
+        .posture-degraded { background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.45); color: #fbbf24; }
+        .posture-critical { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+        .posture-meta { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--text-muted); }
+        .posture-meta strong { color: var(--text-main); }
+
+        .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 20px; }
+        .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; box-shadow: 0 8px 28px rgba(0,0,0,0.34); backdrop-filter: blur(12px); }
+        .card-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-muted); margin-bottom: 8px; }
+        .card-metric { font-size: 28px; font-weight: 800; color: #fff; margin-bottom: 4px; display: flex; align-items: baseline; gap: 6px; }
+        .card-metric span { font-size: 13px; font-weight: 500; color: var(--text-muted); }
+        .card-sub { font-size: 12px; color: var(--cyan); font-weight: 600; }
+        .card-meta { font-size: 11px; color: var(--text-muted); margin-top: 6px; }
+
+        .intel-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 20px; }
+        @media(max-width: 1024px) { .intel-grid { grid-template-columns: 1fr; } }
+
+        .kv-list { display: flex; flex-direction: column; gap: 10px; }
+        .kv-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 10px 12px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+        .kv-label { color: var(--text-muted); }
+        .kv-value { color: var(--text-main); font-weight: 600; text-align: right; word-break: break-word; }
+
+        .feed-list { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow-y: auto; }
+        .feed-item { padding: 10px 12px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+        .feed-warn { border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.08); color: #fde68a; }
+        .feed-crit { border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.12); color: #fecaca; }
+        .feed-ok { border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.08); color: #a7f3d0; }
+        .diag-note { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(34, 211, 238, 0.06); border: 1px solid var(--border); font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+        .diag-note code { color: #67e8f9; }
 
         .main-layout { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; }
         @media(max-width: 900px) { .main-layout { grid-template-columns: 1fr; } }
 
-        .section-header { font-size: 16px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; }
+        .section-header { font-size: 15px; font-weight: 700; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
-        .shield-list { display: flex; flex-direction: column; gap: 12px; }
-        .shield-item { display: flex; justify-content: space-between; align-items: center; background: var(--surface-alt); border: 1px solid var(--border); padding: 14px 16px; border-radius: 8px; }
-        .shield-info h4 { font-size: 14px; font-weight: 600; margin-bottom: 2px; }
-        .shield-info p { font-size: 12px; color: var(--text-muted); }
-        .shield-status { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 6px; }
-        .active-status { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
-        .standby-status { background: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
+        .shield-list { display: flex; flex-direction: column; gap: 10px; }
+        .shield-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: var(--surface-alt); border: 1px solid var(--border); padding: 12px 14px; border-radius: 10px; }
+        .shield-info h4 { font-size: 13px; font-weight: 600; margin-bottom: 2px; }
+        .shield-info p { font-size: 11px; color: var(--text-muted); }
+        .shield-status { font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 6px; text-align: right; flex-shrink: 0; max-width: 48%; }
+        .active-status { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
+        .standby-status { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.3); }
+        .unprobed-status { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.28); }
+        .degraded-status { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
 
         .sandbox-box { display: flex; flex-direction: column; gap: 12px; }
-        textarea { width: 100%; height: 110px; background: #080c14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; color: #f3f4f6; font-family: monospace; font-size: 13px; resize: none; }
-        textarea:focus { border-color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
-        button { background: var(--accent); color: #052e16; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; transition: all 0.2s; align-self: flex-start; }
-        button:hover { background: #34d399; transform: translateY(-1px); }
-        .sandbox-result { background: #080c14; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: monospace; font-size: 13px; min-height: 80px; word-break: break-all; }
+        textarea { width: 100%; height: 110px; background: #060a14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; color: #f1f5f9; font-family: monospace; font-size: 13px; resize: none; }
+        textarea:focus { border-color: var(--cyan); box-shadow: 0 0 12px var(--cyan-glow); }
+        button { background: linear-gradient(135deg, #22d3ee, #10b981); color: #04131c; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; transition: all 0.2s; align-self: flex-start; }
+        button:hover { filter: brightness(1.08); transform: translateY(-1px); }
+        .sandbox-result { background: #060a14; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: monospace; font-size: 13px; min-height: 90px; word-break: break-all; }
         .leak-alert { color: var(--danger); font-weight: bold; margin-bottom: 6px; }
         .clean-alert { color: var(--accent); font-weight: bold; }
 
@@ -1527,7 +1575,7 @@ const DASHBOARD_HTML: &str = concat!(
         .qual-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 12px; }
         .qual-badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(245, 158, 11, 0.12); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
         footer { text-align: center; border-top: 1px solid var(--border); padding-top: 20px; font-size: 12px; color: var(--text-muted); }
-        footer a { color: #34d399; text-decoration: none; }
+        footer a { color: #67e8f9; text-decoration: none; }
 
         @media (prefers-reduced-motion: reduce) {
             .status-dot { animation: none; }
@@ -1576,6 +1624,21 @@ const DASHBOARD_HTML: &str = concat!(
             <div id="audit-alert-banner" class="banner banner-audit" role="alert"></div>
 
             <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+                <div class="posture-hero" id="posture-hero">
+                    <div class="posture-left">
+                        <span class="posture-badge" id="posture-badge">AUTHENTICATING</span>
+                        <div>
+                            <div style="font-size:14px; font-weight:700;">Live Security Posture</div>
+                            <div style="font-size:12px; color:var(--text-muted);" id="posture-summary">Awaiting authenticated backend telemetry...</div>
+                        </div>
+                    </div>
+                    <div class="posture-meta">
+                        <span>Version: <strong id="posture-version">--</strong></span>
+                        <span>Mode: <strong>Read-Only</strong></span>
+                        <span>Last Checked: <strong id="posture-checked-at">--</strong></span>
+                    </div>
+                </div>
+
                 <div class="grid-stats">
                     <div class="card">
                         <div class="card-title">Interception Latency</div>
@@ -1588,51 +1651,104 @@ const DASHBOARD_HTML: &str = concat!(
                         <div class="card-sub">Loaded pattern definitions</div>
                     </div>
                     <div class="card">
-                        <div class="card-title">Mode</div>
-                        <div class="card-metric" id="metric-mode">Read-Only <span>Safe</span></div>
-                        <div class="card-sub">No ledger auto-repair on query</div>
+                        <div class="card-title">Vault &amp; Policy</div>
+                        <div class="card-metric" id="metric-vault-policy">-- <span>Status</span></div>
+                        <div class="card-sub" id="vault-policy-sub" style="color:var(--text-muted);">Awaiting authentication...</div>
                     </div>
                     <div class="card">
                         <div class="card-title">Audit Integrity</div>
                         <div class="card-metric" id="metric-compliance">-- <span>Ledger</span></div>
                         <div class="card-sub" id="audit-sub" style="color:var(--text-muted);">Awaiting authentication...</div>
+                        <div class="card-meta" id="audit-meta">Sequence: -- • Anchor: --</div>
+                    </div>
+                </div>
+
+                <div class="intel-grid">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Posture Warnings &amp; Diagnostics</span>
+                            <span style="font-size:11px; color:var(--text-muted);" id="warnings-count-label">--</span>
+                        </div>
+                        <div class="feed-list" id="warnings-list">
+                            <div class="feed-item">Awaiting authentication...</div>
+                        </div>
+                        <div class="diag-note">
+                            Unprobed local hooks/daemons are never marked active without verification. Run <code>secretguard doctor</code> in your shell to inspect host hooks, clipboard, and runtime posture.
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Vault &amp; Policy Intelligence</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Metadata Only</span>
+                        </div>
+                        <div class="kv-list" id="intel-vault-policy">
+                            <div class="kv-row"><span class="kv-label">Vault Keystore</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Encryption Scheme</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Policy Validation</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Decision Categories</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>System Activity</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Genuine Events Only</span>
+                        </div>
+                        <div class="feed-list" id="activity-feed">
+                            <div class="feed-item">No authenticated session events recorded yet.</div>
+                        </div>
                     </div>
                 </div>
 
                 <div class="main-layout">
                     <div class="card">
                         <div class="section-header">
-                            <span>Active Security Pillars</span>
-                            <span style="font-size:12px; color:var(--text-muted);">Local Control Plane</span>
+                            <span>Protection Capabilities &amp; Diagnostics</span>
+                            <span style="font-size:12px; color:var(--text-muted);">Verified vs. Unprobed</span>
                         </div>
                         <div class="shield-list">
+                            <div class="shield-item">
+                                <div class="shield-info">
+                                    <h4>Ghost Tokens Context Virtualizer</h4>
+                                    <p>In-process scanner &amp; polymorphic sanitization</p>
+                                </div>
+                                <div class="shield-status unprobed-status" id="shield-ghost">AUTHENTICATING</div>
+                            </div>
+                            <div class="shield-item">
+                                <div class="shield-info">
+                                    <h4>AI Firewall &amp; MCP Policy Engine</h4>
+                                    <p>Cooperative protocol-level mediation (not an OS sandbox)</p>
+                                </div>
+                                <div class="shield-status unprobed-status" id="shield-firewall">AUTHENTICATING</div>
+                            </div>
                             <div class="shield-item">
                                 <div class="shield-info">
                                     <h4>Terminal Line Pre-Execution Hook</h4>
                                     <p>Zsh, Bash, PowerShell, Fish &amp; NuShell command guard</p>
                                 </div>
-                                <div class="shield-status active-status" id="shield-terminal">AUTHENTICATING</div>
+                                <div class="shield-status unprobed-status" id="shield-terminal">AUTHENTICATING</div>
                             </div>
                             <div class="shield-item">
                                 <div class="shield-info">
-                                    <h4>Ghost Tokens Context Virtualizer</h4>
-                                    <p>Polymorphic LLM context sanitization</p>
+                                    <h4>Clipboard Guardian</h4>
+                                    <p>Clipboard secret hygiene (local daemon)</p>
                                 </div>
-                                <div class="shield-status active-status" id="shield-ghost">AUTHENTICATING</div>
+                                <div class="shield-status unprobed-status" id="shield-clipboard">AUTHENTICATING</div>
                             </div>
                             <div class="shield-item">
                                 <div class="shield-info">
-                                    <h4>AI Firewall &amp; MCP Gateway</h4>
-                                    <p>Cooperative protocol-level mediation (not an OS sandbox)</p>
+                                    <h4>Screen Shield</h4>
+                                    <p>Terminal masking &amp; screen capture protection</p>
                                 </div>
-                                <div class="shield-status active-status" id="shield-firewall">AUTHENTICATING</div>
+                                <div class="shield-status unprobed-status" id="shield-screen">AUTHENTICATING</div>
                             </div>
                             <div class="shield-item">
                                 <div class="shield-info">
-                                    <h4>Screen &amp; Clipboard Guard</h4>
-                                    <p>Terminal masking &amp; clipboard secret hygiene</p>
+                                    <h4>TLS Swapper Testbed</h4>
+                                    <p>Local simulation listener (127.0.0.1:9090)</p>
                                 </div>
-                                <div class="shield-status standby-status" id="shield-clipboard">AUTHENTICATING</div>
+                                <div class="shield-status standby-status" id="shield-tls">AUTHENTICATING</div>
                             </div>
                         </div>
                     </div>
@@ -1681,8 +1797,10 @@ const DASHBOARD_APP_JS: &str = r#"let csrfToken = null;
 let authEpoch = 0;
 let autoRefreshTimer = null;
 const inFlightControllers = new Map();
+const sessionActivity = [];
 const REQUEST_TIMEOUT_MS = 5000;
 const AUTO_REFRESH_INTERVAL_MS = 30000;
+const MAX_ACTIVITY_ITEMS = 12;
 
 function stopAutoRefresh() {
     if (autoRefreshTimer !== null) {
@@ -1725,14 +1843,81 @@ function setAuthState(authenticated, message) {
     syncAutoRefresh();
 }
 
+function formatEpoch(epochSecs) {
+    if (!epochSecs || typeof epochSecs !== 'number') return '--';
+    try {
+        return new Date(epochSecs * 1000).toLocaleTimeString();
+    } catch (_e) {
+        return String(epochSecs);
+    }
+}
+
+function makeKvRow(label, value) {
+    const row = document.createElement('div');
+    row.className = 'kv-row';
+    const k = document.createElement('span');
+    k.className = 'kv-label';
+    k.textContent = label;
+    const v = document.createElement('span');
+    v.className = 'kv-value';
+    v.textContent = value;
+    row.appendChild(k);
+    row.appendChild(v);
+    return row;
+}
+
+function renderActivityFeed() {
+    const feed = document.getElementById('activity-feed');
+    if (!feed) return;
+    if (sessionActivity.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'feed-item';
+        empty.textContent = 'No authenticated session events recorded yet.';
+        feed.replaceChildren(empty);
+        return;
+    }
+    const nodes = sessionActivity.map((entry) => {
+        const item = document.createElement('div');
+        item.className = 'feed-item ' + entry.cls;
+        item.textContent = '[' + entry.time + '] ' + entry.text;
+        return item;
+    });
+    feed.replaceChildren(...nodes);
+}
+
+function appendActivity(cls, text) {
+    const time = new Date().toLocaleTimeString();
+    sessionActivity.unshift({ cls, text, time });
+    if (sessionActivity.length > MAX_ACTIVITY_ITEMS) {
+        sessionActivity.length = MAX_ACTIVITY_ITEMS;
+    }
+    renderActivityFeed();
+}
+
 function clearDashboardData() {
     csrfToken = null;
     authEpoch += 1;
+    sessionActivity.length = 0;
     stopAutoRefresh();
     for (const ctrl of inFlightControllers.values()) {
         try { ctrl.abort(); } catch (_e) {}
     }
     inFlightControllers.clear();
+
+    const postureBadge = document.getElementById('posture-badge');
+    if (postureBadge) {
+        postureBadge.className = 'posture-badge';
+        postureBadge.textContent = 'LOCKED';
+    }
+    const postureSummary = document.getElementById('posture-summary');
+    if (postureSummary) {
+        postureSummary.textContent = 'Awaiting authenticated backend telemetry...';
+    }
+    const postureVersion = document.getElementById('posture-version');
+    if (postureVersion) postureVersion.textContent = '--';
+    const postureChecked = document.getElementById('posture-checked-at');
+    if (postureChecked) postureChecked.textContent = '--';
+
     const latencyEl = document.getElementById('metric-latency');
     if (latencyEl) {
         const unit = document.createElement('span');
@@ -1744,6 +1929,18 @@ function clearDashboardData() {
         const unit = document.createElement('span');
         unit.textContent = 'Rules';
         patternsEl.replaceChildren(document.createTextNode('-- '), unit);
+    }
+    const vaultPolicyEl = document.getElementById('metric-vault-policy');
+    if (vaultPolicyEl) {
+        const unit = document.createElement('span');
+        unit.textContent = 'Status';
+        vaultPolicyEl.style.color = '#fff';
+        vaultPolicyEl.replaceChildren(document.createTextNode('-- '), unit);
+    }
+    const vaultPolicySub = document.getElementById('vault-policy-sub');
+    if (vaultPolicySub) {
+        vaultPolicySub.style.color = 'var(--text-muted)';
+        vaultPolicySub.textContent = 'Awaiting authentication...';
     }
     const complianceEl = document.getElementById('metric-compliance');
     if (complianceEl) {
@@ -1757,14 +1954,40 @@ function clearDashboardData() {
         auditSub.style.color = 'var(--text-muted)';
         auditSub.textContent = 'Awaiting authentication...';
     }
+    const auditMeta = document.getElementById('audit-meta');
+    if (auditMeta) {
+        auditMeta.textContent = 'Sequence: -- • Anchor: --';
+    }
     const auditBanner = document.getElementById('audit-alert-banner');
     if (auditBanner) {
         auditBanner.textContent = '';
         auditBanner.style.display = 'none';
     }
-    for (const id of ['shield-terminal', 'shield-ghost', 'shield-firewall', 'shield-clipboard']) {
+    const warnCount = document.getElementById('warnings-count-label');
+    if (warnCount) warnCount.textContent = '--';
+    const warnList = document.getElementById('warnings-list');
+    if (warnList) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.textContent = 'Awaiting authentication...';
+        warnList.replaceChildren(item);
+    }
+    const intelBox = document.getElementById('intel-vault-policy');
+    if (intelBox) {
+        intelBox.replaceChildren(
+            makeKvRow('Vault Keystore', '--'),
+            makeKvRow('Encryption Scheme', '--'),
+            makeKvRow('Policy Validation', '--'),
+            makeKvRow('Decision Categories', '--')
+        );
+    }
+    renderActivityFeed();
+    for (const id of ['shield-terminal', 'shield-ghost', 'shield-firewall', 'shield-clipboard', 'shield-screen', 'shield-tls']) {
         const el = document.getElementById(id);
-        if (el) el.textContent = 'LOCKED';
+        if (el) {
+            el.className = 'shield-status unprobed-status';
+            el.textContent = 'LOCKED';
+        }
     }
     const sampleInput = document.getElementById('sample-input');
     if (sampleInput) {
@@ -1823,14 +2046,122 @@ async function apiRequest(endpoint, options) {
     }
 }
 
+function renderPosture(data) {
+    const badge = document.getElementById('posture-badge');
+    const summary = document.getElementById('posture-summary');
+    const version = document.getElementById('posture-version');
+    const checkedAt = document.getElementById('posture-checked-at');
+    const status = String(data.status || 'unavailable');
+
+    if (badge) {
+        if (status === 'healthy') {
+            badge.className = 'posture-badge posture-healthy';
+            badge.textContent = 'HEALTHY';
+        } else if (status === 'integrity_failure') {
+            badge.className = 'posture-badge posture-critical';
+            badge.textContent = 'INTEGRITY FAILURE';
+        } else if (status === 'degraded') {
+            badge.className = 'posture-badge posture-degraded';
+            badge.textContent = 'DEGRADED';
+        } else {
+            badge.className = 'posture-badge';
+            badge.textContent = status.toUpperCase();
+        }
+    }
+    if (summary) {
+        const warnLen = Array.isArray(data.warnings) ? data.warnings.length : 0;
+        if (status === 'healthy' && warnLen === 0) {
+            summary.textContent = 'All probed local controls nominal.';
+        } else if (status === 'integrity_failure') {
+            summary.textContent = 'Critical audit integrity failure detected — inspect alerts immediately.';
+        } else {
+            summary.textContent = String(warnLen) + ' posture warning(s) reported by local control plane.';
+        }
+    }
+    if (version && data.version) {
+        version.textContent = 'v' + String(data.version);
+    }
+    if (checkedAt) {
+        checkedAt.textContent = formatEpoch(data.checked_at_epoch_secs);
+    }
+}
+
+function renderVaultAndPolicy(vault, policy) {
+    const metric = document.getElementById('metric-vault-policy');
+    const sub = document.getElementById('vault-policy-sub');
+    const intelBox = document.getElementById('intel-vault-policy');
+
+    const vaultAvail = Boolean(vault && vault.available);
+    const policyAvail = Boolean(policy && policy.available);
+    const ruleCount = policy && typeof policy.rule_count === 'number' ? policy.rule_count : 0;
+
+    if (metric) {
+        const unit = document.createElement('span');
+        unit.textContent = String(ruleCount) + ' Policy Rules';
+        if (vaultAvail && policyAvail) {
+            metric.style.color = 'var(--accent)';
+            metric.replaceChildren(document.createTextNode('READY '), unit);
+        } else {
+            metric.style.color = 'var(--warning)';
+            metric.replaceChildren(document.createTextNode('PARTIAL '), unit);
+        }
+    }
+    if (sub) {
+        sub.style.color = vaultAvail ? 'var(--accent)' : 'var(--warning)';
+        sub.textContent = vaultAvail ? 'Vault keystore present (read-only)' : 'Vault keystore not configured';
+    }
+    if (intelBox) {
+        const cats = policy && Array.isArray(policy.decision_categories) ? policy.decision_categories.join(', ') : '--';
+        intelBox.replaceChildren(
+            makeKvRow('Vault Keystore', vaultAvail ? 'Configured (metadata only)' : 'Not configured'),
+            makeKvRow('Encryption Scheme', vault && vault.encryption_scheme ? String(vault.encryption_scheme) : '--'),
+            makeKvRow('Policy Validation', policy && policy.validation_status ? String(policy.validation_status).toUpperCase() + ' (' + String(ruleCount) + ' rules)' : '--'),
+            makeKvRow('Decision Categories', cats)
+        );
+    }
+}
+
+function renderWarnings(warnings) {
+    const list = document.getElementById('warnings-list');
+    const label = document.getElementById('warnings-count-label');
+    const items = Array.isArray(warnings) ? warnings : [];
+    if (label) {
+        label.textContent = String(items.length) + ' active';
+    }
+    if (!list) return;
+    if (items.length === 0) {
+        const ok = document.createElement('div');
+        ok.className = 'feed-item feed-ok';
+        ok.textContent = 'Zero active warnings — all probed local controls nominal.';
+        list.replaceChildren(ok);
+        return;
+    }
+    const nodes = items.map((w) => {
+        const text = String(w);
+        const div = document.createElement('div');
+        const isCrit = text.toLowerCase().includes('integrity verification failed');
+        div.className = isCrit ? 'feed-item feed-crit' : 'feed-item feed-warn';
+        div.textContent = text;
+        return div;
+    });
+    list.replaceChildren(...nodes);
+}
+
 function renderAuditState(audit) {
     const el = document.getElementById('metric-compliance');
     const sub = document.getElementById('audit-sub');
+    const meta = document.getElementById('audit-meta');
     const alertBanner = document.getElementById('audit-alert-banner');
     if (!el || !sub || !audit) return;
 
     const unit = document.createElement('span');
     const state = String(audit.state || 'unavailable');
+
+    if (meta) {
+        const seq = audit.head_sequence !== null && audit.head_sequence !== undefined ? String(audit.head_sequence) : '--';
+        const anchor = audit.external_integrity_anchor ? 'Configured' : 'None';
+        meta.textContent = 'Sequence: ' + seq + ' • Anchor: ' + anchor + ' • Checked: ' + formatEpoch(audit.verified_at_epoch_secs);
+    }
 
     if (state === 'verified') {
         el.style.color = 'var(--accent)';
@@ -1875,17 +2206,30 @@ function renderAuditState(audit) {
     }
 }
 
+function classifyShieldStatus(val) {
+    const lower = String(val || '').toLowerCase();
+    if (lower.startsWith('ready')) return 'shield-status active-status';
+    if (lower.startsWith('standby')) return 'shield-status standby-status';
+    if (lower.startsWith('degraded') || lower.startsWith('unavailable')) return 'shield-status degraded-status';
+    return 'shield-status unprobed-status';
+}
+
 function renderShields(shields) {
     if (!shields) return;
     const map = [
         ['shield-terminal', shields.terminal_hook],
         ['shield-ghost', shields.ghost_tokens],
         ['shield-firewall', shields.ai_firewall],
-        ['shield-clipboard', shields.clipboard_guardian]
+        ['shield-clipboard', shields.clipboard_guardian],
+        ['shield-screen', shields.screen_shield],
+        ['shield-tls', shields.tls_swapper]
     ];
     for (const [id, val] of map) {
         const el = document.getElementById(id);
-        if (el && val) el.textContent = String(val).toUpperCase();
+        if (el && val) {
+            el.className = classifyShieldStatus(val);
+            el.textContent = String(val).toUpperCase();
+        }
     }
 }
 
@@ -1896,6 +2240,7 @@ async function loadStatus() {
     if (!csrfToken || requestEpoch !== authEpoch) return;
     if (res.skipped || !res.ok || !res.data) return;
     const data = res.data;
+    renderPosture(data);
     if (typeof data.latency_us === 'number') {
         const el = document.getElementById('metric-latency');
         if (el) {
@@ -1912,12 +2257,19 @@ async function loadStatus() {
             el.replaceChildren(document.createTextNode(String(data.patterns_loaded) + ' '), unit);
         }
     }
+    renderVaultAndPolicy(data.vault, data.policy);
+    renderWarnings(data.warnings);
     if (data.audit) {
         renderAuditState(data.audit);
     }
     if (data.shields) {
         renderShields(data.shields);
     }
+    const auditState = data.audit && data.audit.state ? String(data.audit.state) : 'unavailable';
+    appendActivity(
+        data.status === 'healthy' ? 'feed-ok' : 'feed-warn',
+        'Status check: ' + String(data.status || 'unknown').toUpperCase() + ' (audit: ' + auditState + ', patterns: ' + String(data.patterns_loaded || 0) + ')'
+    );
 }
 
 function setMutedMessage(outputBox, text, color) {
@@ -1987,6 +2339,8 @@ async function runTestScan() {
         syntheticDiv.appendChild(document.createTextNode(String(data.synthetic_text || '')));
 
         outputBox.replaceChildren(alertDiv, rulesDiv, redactedDiv, syntheticDiv);
+        const matchCount = Array.isArray(data.matched_rules) ? data.matched_rules.length : 0;
+        appendActivity('feed-warn', 'Sandbox scan: SECRET INTERCEPTED (' + String(matchCount) + ' rule match(es))');
     } else {
         const cleanDiv = document.createElement('div');
         cleanDiv.className = 'clean-alert';
@@ -1998,6 +2352,7 @@ async function runTestScan() {
         textDiv.textContent = String(data.sanitized_text || '');
 
         outputBox.replaceChildren(cleanDiv, textDiv);
+        appendActivity('feed-ok', 'Sandbox scan: CLEAN (' + String(data.latency_us) + ' µs)');
     }
 }
 
