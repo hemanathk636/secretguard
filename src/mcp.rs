@@ -1071,13 +1071,29 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                 } else {
                                     let policy_res =
                                         state.broker_server.broker.policy_engine.read();
-                                    let ledger_res = state.broker_server.broker.audit_ledger.lock();
-                                    match (policy_res, ledger_res) {
-                                        (Ok(policies), Ok(ledger)) => {
+                                    match policy_res {
+                                        Ok(policies) => {
+                                            let audit_path =
+                                                crate::audit::AuditLedger::get_default_path();
+                                            let (audit_records_count, ledger_integrity) =
+                                                match crate::audit::AuditLedger::probe_and_load_readonly(
+                                                    Some(&audit_path),
+                                                ) {
+                                                    crate::audit::AuditReadonlyLoad::Loaded(
+                                                        ledger,
+                                                    ) => (ledger.records.len(), "Verified"),
+                                                    crate::audit::AuditReadonlyLoad::NotInitialized => {
+                                                        (0, "Uninitialized")
+                                                    }
+                                                    crate::audit::AuditReadonlyLoad::PathUnreadable
+                                                    | crate::audit::AuditReadonlyLoad::LoadError {
+                                                        ..
+                                                    } => (0, "Error/Tampered"),
+                                                };
                                             let text = serde_json::to_string_pretty(&json!({
                                                 "active_policy_rules": policies.rules.len(),
-                                                "audit_records_count": ledger.records.len(),
-                                                "ledger_integrity": if ledger.verify_integrity().is_ok() { "Verified" } else { "Uninitialized/Error" }
+                                                "audit_records_count": audit_records_count,
+                                                "ledger_integrity": ledger_integrity
                                             }))
                                             .unwrap_or_else(|_| "{}".to_string());
                                             json!({
