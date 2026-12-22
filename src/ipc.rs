@@ -2521,17 +2521,35 @@ mod tests {
             let p = sock_path.clone();
             let tok = token.clone();
             handles.push(std::thread::spawn(move || {
-                for _ in 0..3 {
-                    let msg = IpcMessage::Authenticate {
-                        token: tok.clone(),
-                        client_name: "mcp-server".to_string(),
-                        pid: std::process::id(),
-                    };
-                    match send_ipc_request_uds(&p, &msg).expect("concurrent UDS request") {
-                        IpcMessage::AuthenticateResponse { authenticated, .. } => {
+                let auth_msg = IpcMessage::Authenticate {
+                    token: tok,
+                    client_name: "mcp-server".to_string(),
+                    pid: std::process::id(),
+                };
+                let session_id =
+                    match send_ipc_request_uds(&p, &auth_msg).expect("concurrent UDS auth") {
+                        IpcMessage::AuthenticateResponse {
+                            authenticated,
+                            session_id,
+                            ..
+                        } => {
                             assert!(authenticated);
+                            session_id
                         }
-                        other => panic!("unexpected response: {:?}", other),
+                        other => panic!("unexpected auth response: {:?}", other),
+                    };
+
+                for seq in 1..=2 {
+                    let req = IpcMessage::AuthorizeRequest {
+                        session_id: session_id.clone(),
+                        credential_name: "GITHUB_TOKEN".to_string(),
+                        operation: "git:fetch".to_string(),
+                        target_resource: "https://api.github.com".to_string(),
+                        sequence: seq,
+                    };
+                    match send_ipc_request_uds(&p, &req).expect("concurrent UDS authorize") {
+                        IpcMessage::AuthorizeResponse { .. } => {}
+                        other => panic!("unexpected authorize response: {:?}", other),
                     }
                 }
             }));
