@@ -2135,3 +2135,131 @@ fn test_ro_integrity_failure_remains_persistent_and_visually_distinct() {
     assert_eq!(std::fs::read_to_string(&ledger_path).unwrap(), tampered);
     server.shutdown();
 }
+
+#[test]
+fn test_phase22_command_center_shell_landmarks_navigation_and_qualifications() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code, headers, html) = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code, 200);
+    assert!(headers.contains("X-Frame-Options: DENY"));
+
+    // Landmarks, accessibility & reduced motion
+    assert!(html.contains("<header>"));
+    assert!(html
+        .contains("<nav class=\"cmd-nav\" aria-label=\"Command Center Views\" role=\"tablist\">"));
+    assert!(html.contains("<main>"));
+    assert!(html.contains(":focus-visible"));
+    assert!(html.contains("@media (prefers-reduced-motion: reduce)"));
+
+    // Stage 4 navigation views & planned panel
+    for tab_id in [
+        "tab-overview",
+        "tab-secrets",
+        "tab-agents",
+        "tab-mcp",
+        "tab-firewall",
+        "tab-audit",
+        "tab-policy",
+        "tab-diagnostics",
+    ] {
+        assert!(html.contains(tab_id), "missing tab {}", tab_id);
+    }
+    assert!(html.contains("id=\"panel-overview\""));
+    assert!(html.contains("id=\"panel-planned\""));
+    assert!(html.contains("No fabricated telemetry is displayed"));
+
+    // Refresh & qualification badges
+    assert!(html.contains("id=\"refresh-btn\""));
+    assert!(html.contains("id=\"auto-refresh-toggle\""));
+    assert!(html.contains("External Security Audit: Deferred"));
+    assert!(html.contains("OpenShell Compatibility: Experimental"));
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase22_csp_no_external_assets_and_safe_dom_invariants() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_html, headers_html, html) = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_html, 200);
+    assert!(
+        headers_html.contains("Content-Security-Policy: default-src 'none'; script-src 'self';")
+    );
+    assert!(!html.contains("<script src=\"http"));
+    assert!(!html.contains("<link "));
+    assert!(html.contains("<script src=\"/app.js\"></script>"));
+
+    let (code_js, headers_js, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    assert!(headers_js.contains("Content-Security-Policy: default-src 'none'; script-src 'self';"));
+    assert!(!js.contains("innerHTML"));
+    assert!(!js.contains("outerHTML"));
+    assert!(!js.contains("insertAdjacentHTML"));
+    assert!(!js.contains("eval("));
+    assert!(!js.contains("new Function"));
+    assert!(js.contains("replaceChildren"));
+    assert!(js.contains("textContent"));
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase22_shared_api_client_bounded_refresh_and_auth_lifecycle() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    assert!(js.contains("inFlightControllers"));
+    assert!(js.contains("AbortController"));
+    assert!(js.contains("AUTO_REFRESH_INTERVAL_MS = 30000"));
+    assert!(js.contains("document.visibilityState === 'visible'"));
+    assert!(js.contains("stopAutoRefresh"));
+    assert!(js.contains("credentials: 'same-origin'"));
+    assert!(js.contains("'X-CSRF-Token'"));
+    assert!(js.contains("clearDashboardData()"));
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase22_clear_dashboard_aborts_inflight_clears_input_and_guards_stale_responses() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+
+    // Finding 1: abort in-flight controllers, guard finally deletion, and re-check auth/epoch post-await
+    assert!(js.contains("let authEpoch = 0;"));
+    assert!(js.contains("authEpoch += 1;"));
+    assert!(js.contains("ctrl.abort();"));
+    assert!(js.contains("inFlightControllers.clear();"));
+    assert!(js.contains("if (inFlightControllers.get(endpoint) === controller)"));
+    assert!(js.contains("if (!csrfToken || requestEpoch !== authEpoch) return;"));
+
+    // Finding 2: clear sensitive sandbox input on logout/session clearing
+    assert!(js.contains("const sampleInput = document.getElementById('sample-input');"));
+    assert!(js.contains("sampleInput.value = '';"));
+
+    server.shutdown();
+}

@@ -1444,11 +1444,12 @@ const DASHBOARD_HTML: &str = concat!(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SecretGuard — Real-Time Developer Security Dashboard</title>
+    <title>SecretGuard — Unified Developer Security Command Center</title>
     <style>
         :root {
             --bg: #090d16;
             --surface: #111827;
+            --surface-alt: #0c121e;
             --border: #1f293d;
             --accent: #10b981;
             --accent-glow: rgba(16, 185, 129, 0.2);
@@ -1460,19 +1461,36 @@ const DASHBOARD_HTML: &str = concat!(
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "JetBrains Mono", monospace; }
         body { background-color: var(--bg); color: var(--text-main); min-height: 100vh; padding: 24px; }
         .container { max-width: 1200px; margin: 0 auto; }
-        
-        header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 24px; }
+
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+        header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 16px; }
         .brand { display: flex; align-items: center; gap: 12px; }
-        .logo-badge { background: linear-gradient(135deg, #10b981, #047857); padding: 8px 14px; border-radius: 8px; font-weight: 800; font-size: 20px; letter-spacing: -0.5px; }
-        .brand-text h1 { font-size: 22px; font-weight: 700; }
+        .logo-badge { background: linear-gradient(135deg, #10b981, #047857); color: #052e16; padding: 8px 14px; border-radius: 8px; font-weight: 800; font-size: 20px; letter-spacing: -0.5px; }
+        .brand-text h1 { font-size: 20px; font-weight: 700; }
         .brand-text p { font-size: 13px; color: var(--text-muted); }
-        .status-pill { display: flex; align-items: center; gap: 8px; background: rgba(16, 185, 129, 0.1); border: 1px solid var(--accent); color: var(--accent); padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+        .header-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .status-pill { display: flex; align-items: center; gap: 8px; background: rgba(16, 185, 129, 0.1); border: 1px solid var(--accent); color: #34d399; padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; }
         .status-dot { width: 8px; height: 8px; background: var(--accent); border-radius: 50%; box-shadow: 0 0 10px var(--accent); animation: pulse 2s infinite; }
 
         @keyframes pulse {
             0%, 100% { opacity: 1; transform: scale(1); }
             50% { opacity: 0.4; transform: scale(0.85); }
         }
+
+        .cmd-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+        .nav-tab { background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+        .nav-tab:hover { color: var(--text-main); border-color: #334155; transform: none; background: var(--surface); }
+        .nav-tab[aria-selected="true"] { background: rgba(16, 185, 129, 0.15); color: #34d399; border-color: var(--accent); }
+        .nav-badge-planned { margin-left: 6px; font-size: 10px; text-transform: uppercase; color: var(--text-muted); }
+
+        .btn-secondary { background: var(--surface); color: var(--text-main); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+        .btn-secondary:hover { background: #1e293b; transform: none; }
+        .toggle-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); cursor: pointer; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+
+        .banner { display: none; margin-bottom: 16px; padding: 12px 16px; border-radius: 8px; font-size: 13px; }
+        .banner-auth { background: rgba(239,68,68,0.12); border: 1px solid var(--danger); color: #fecaca; }
+        .banner-audit { background: rgba(239,68,68,0.18); border: 1px solid var(--danger); color: #fecaca; font-weight: 700; }
 
         .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 24px; }
         .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; box-shadow: 0 4px 20px rgba(0,0,0,0.3); }
@@ -1485,9 +1503,9 @@ const DASHBOARD_HTML: &str = concat!(
         @media(max-width: 900px) { .main-layout { grid-template-columns: 1fr; } }
 
         .section-header { font-size: 16px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; }
-        
+
         .shield-list { display: flex; flex-direction: column; gap: 12px; }
-        .shield-item { display: flex; justify-content: space-between; align-items: center; background: #0c121e; border: 1px solid var(--border); padding: 14px 16px; border-radius: 8px; }
+        .shield-item { display: flex; justify-content: space-between; align-items: center; background: var(--surface-alt); border: 1px solid var(--border); padding: 14px 16px; border-radius: 8px; }
         .shield-info h4 { font-size: 14px; font-weight: 600; margin-bottom: 2px; }
         .shield-info p { font-size: 12px; color: var(--text-muted); }
         .shield-status { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 6px; }
@@ -1495,123 +1513,158 @@ const DASHBOARD_HTML: &str = concat!(
         .standby-status { background: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
 
         .sandbox-box { display: flex; flex-direction: column; gap: 12px; }
-        textarea { width: 100%; height: 110px; background: #080c14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; color: #f3f4f6; font-family: monospace; font-size: 13px; resize: none; outline: none; }
+        textarea { width: 100%; height: 110px; background: #080c14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; color: #f3f4f6; font-family: monospace; font-size: 13px; resize: none; }
         textarea:focus { border-color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
-        button { background: var(--accent); color: #000; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; transition: all 0.2s; align-self: flex-start; }
+        button { background: var(--accent); color: #052e16; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; transition: all 0.2s; align-self: flex-start; }
         button:hover { background: #34d399; transform: translateY(-1px); }
         .sandbox-result { background: #080c14; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: monospace; font-size: 13px; min-height: 80px; word-break: break-all; }
         .leak-alert { color: var(--danger); font-weight: bold; margin-bottom: 6px; }
         .clean-alert { color: var(--accent); font-weight: bold; }
 
+        .planned-panel { display: none; margin-bottom: 24px; }
+        .planned-badge { display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); margin-bottom: 12px; }
+
+        .qual-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 12px; }
+        .qual-badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(245, 158, 11, 0.12); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
         footer { text-align: center; border-top: 1px solid var(--border); padding-top: 20px; font-size: 12px; color: var(--text-muted); }
-        footer a { color: var(--accent); text-decoration: none; }
+        footer a { color: #34d399; text-decoration: none; }
+
+        @media (prefers-reduced-motion: reduce) {
+            .status-dot { animation: none; }
+            button { transition: none; }
+            button:hover { transform: none; }
+        }
     </style>
 </head>
 <body>
     <div class="container">
         <header>
             <div class="brand">
-                <div class="logo-badge">🛡️ SG</div>
+                <div class="logo-badge" aria-hidden="true">SG</div>
                 <div class="brand-text">
-                    <h1>SecretGuard Security Dashboard</h1>
-                    <p>Live In-Memory Threat Interception & Privacy Guard</p>
+                    <h1>SecretGuard Security Command Center</h1>
+                    <p>Local-First Developer &amp; AI-Agent Security Gateway</p>
                 </div>
             </div>
-            <div style="display:flex; align-items:center; gap:12px;">
-                <div class="status-pill" id="auth-status-pill">
-                    <div class="status-dot"></div>
+            <div class="header-controls">
+                <div class="status-pill" id="auth-status-pill" role="status" aria-live="polite">
+                    <div class="status-dot" aria-hidden="true"></div>
                     <span id="auth-status-text">AUTHENTICATING...</span>
                 </div>
-                <button id="logout-btn" type="button" style="background:#1f293d; color:#f3f4f6;">Logout</button>
+                <button id="refresh-btn" class="btn-secondary" type="button">Refresh</button>
+                <label class="toggle-label" for="auto-refresh-toggle">
+                    <input id="auto-refresh-toggle" type="checkbox">
+                    <span>Auto-refresh (30s)</span>
+                </label>
+                <button id="logout-btn" class="btn-secondary" type="button">Logout</button>
             </div>
         </header>
-        <div id="auth-banner" style="display:none; margin-bottom:16px; padding:12px 16px; border-radius:8px; background:rgba(239,68,68,0.12); border:1px solid var(--danger); color:#fca5a5; font-size:13px;"></div>
-        <div id="audit-alert-banner" style="display:none; margin-bottom:16px; padding:12px 16px; border-radius:8px; background:rgba(239,68,68,0.18); border:1px solid var(--danger); color:#fecaca; font-size:13px; font-weight:700;"></div>
 
-        <div class="grid-stats">
-            <div class="card">
-                <div class="card-title">Interception Latency</div>
-                <div class="card-metric" id="metric-latency">Sub-ms <span>µs</span></div>
-                <div class="card-sub">⚡ Real-time dynamic measurement</div>
-            </div>
-            <div class="card">
-                <div class="card-title">Cloud Providers Protected</div>
-                <div class="card-metric" id="metric-patterns">24+ <span>Platforms</span></div>
-                <div class="card-sub">✓ AWS, OpenAI, GitHub, Stripe...</div>
-            </div>
-            <div class="card">
-                <div class="card-title">Encoded Secret Detection</div>
-                <div class="card-metric">Tier 3 <span>Active</span></div>
-                <div class="card-sub">✓ In-Memory Base64 & URL Decode</div>
-            </div>
-            <div class="card">
-                <div class="card-title">Audit Integrity</div>
-                <div class="card-metric" id="metric-compliance">-- <span>Ledger</span></div>
-                <div class="card-sub" id="audit-sub" style="color:var(--text-muted);">Awaiting verification...</div>
-            </div>
-        </div>
+        <nav class="cmd-nav" aria-label="Command Center Views" role="tablist">
+            <button id="tab-overview" class="nav-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-view="overview">Overview</button>
+            <button id="tab-secrets" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="secrets" data-phase="Phase 24" data-title="Secret Intelligence Center">Secret Intelligence<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-agents" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="agents" data-phase="Phase 25" data-title="AI Agent Command Center">AI Agents<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-mcp" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="mcp" data-phase="Phase 26" data-title="MCP &amp; Tool Monitoring">MCP &amp; Tools<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-firewall" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="firewall" data-phase="Phase 27" data-title="Firewall &amp; OpenShell Control Center">Firewall &amp; OpenShell<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-audit" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="audit" data-phase="Phase 28" data-title="Audit &amp; Investigation Center">Audit &amp; Investigation<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-policy" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="policy" data-phase="Phase 29" data-title="Policy &amp; Configuration Center">Policy &amp; Config<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-diagnostics" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="diagnostics" data-phase="Phase 30" data-title="Performance &amp; Diagnostics Center">Diagnostics<span class="nav-badge-planned">Planned</span></button>
+        </nav>
 
-        <div class="main-layout">
-            <div class="card">
-                <div class="section-header">
-                    <span>🛡️ Active Security Pillars</span>
-                    <span style="font-size:12px; color:var(--text-muted);">Self-Healing Enabled</span>
-                </div>
-                <div class="shield-list">
-                    <div class="shield-item">
-                        <div class="shield-info">
-                            <h4>Terminal Line Pre-Execution Hook</h4>
-                            <p>Zsh, Bash, PowerShell, Fish & NuShell history guard</p>
-                        </div>
-                        <div class="shield-status active-status">ACTIVE</div>
-                    </div>
-                    <div class="shield-item">
-                        <div class="shield-info">
-                            <h4>Ghost Tokens Context Virtualizer</h4>
-                            <p>Zero-Knowledge Polymorphic LLM Context Masking</p>
-                        </div>
-                        <div class="shield-status active-status">ACTIVE</div>
-                    </div>
-                    <div class="shield-item">
-                        <div class="shield-info">
-                            <h4>Autonomous Immune Revocation</h4>
-                            <p>Self-healing emergency key quarantine (<200ms)</p>
-                        </div>
-                        <div class="shield-status active-status">READY</div>
-                    </div>
-                    <div class="shield-item">
-                        <div class="shield-info">
-                            <h4>Screen Cloaker & Conference Guard</h4>
-                            <p>Zoom, Teams & Google Meet terminal masking</p>
-                        </div>
-                        <div class="shield-status active-status">MONITORING</div>
-                    </div>
-                    <div class="shield-item">
-                        <div class="shield-info">
-                            <h4>Decoy Canary Tripwires</h4>
-                            <p>Dynamic honeytoken exfiltration traps</p>
-                        </div>
-                        <div class="shield-status standby-status">STANDBY</div>
-                    </div>
-                </div>
-            </div>
+        <main>
+            <div id="auth-banner" class="banner banner-auth" role="status" aria-live="polite"></div>
+            <div id="audit-alert-banner" class="banner banner-audit" role="alert"></div>
 
-            <div class="card">
-                <div class="section-header">
-                    <span>⚡ Live Interactive Secret Sandbox</span>
-                    <span style="font-size:12px; color:var(--text-muted);">Local In-Memory Evaluation</span>
-                </div>
-                <div class="sandbox-box">
-                    <textarea id="sample-input" placeholder="Type or paste any terminal command, prompt, or encoded secret (e.g., export API_KEY=... or Base64 credentials)"></textarea>
-                    <button id="run-scan-btn" type="button">Intercept &amp; Sanitize Test</button>
-                    <div class="sandbox-result" id="sandbox-output">
-                        <span style="color:var(--text-muted);">Result will appear here in sub-microseconds...</span>
+            <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+                <div class="grid-stats">
+                    <div class="card">
+                        <div class="card-title">Interception Latency</div>
+                        <div class="card-metric" id="metric-latency">-- <span>µs</span></div>
+                        <div class="card-sub">Authenticated runtime measurement</div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Detection Rules</div>
+                        <div class="card-metric" id="metric-patterns">-- <span>Rules</span></div>
+                        <div class="card-sub">Loaded pattern definitions</div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Mode</div>
+                        <div class="card-metric" id="metric-mode">Read-Only <span>Safe</span></div>
+                        <div class="card-sub">No ledger auto-repair on query</div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Audit Integrity</div>
+                        <div class="card-metric" id="metric-compliance">-- <span>Ledger</span></div>
+                        <div class="card-sub" id="audit-sub" style="color:var(--text-muted);">Awaiting authentication...</div>
                     </div>
                 </div>
-            </div>
-        </div>
+
+                <div class="main-layout">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Active Security Pillars</span>
+                            <span style="font-size:12px; color:var(--text-muted);">Local Control Plane</span>
+                        </div>
+                        <div class="shield-list">
+                            <div class="shield-item">
+                                <div class="shield-info">
+                                    <h4>Terminal Line Pre-Execution Hook</h4>
+                                    <p>Zsh, Bash, PowerShell, Fish &amp; NuShell command guard</p>
+                                </div>
+                                <div class="shield-status active-status" id="shield-terminal">AUTHENTICATING</div>
+                            </div>
+                            <div class="shield-item">
+                                <div class="shield-info">
+                                    <h4>Ghost Tokens Context Virtualizer</h4>
+                                    <p>Polymorphic LLM context sanitization</p>
+                                </div>
+                                <div class="shield-status active-status" id="shield-ghost">AUTHENTICATING</div>
+                            </div>
+                            <div class="shield-item">
+                                <div class="shield-info">
+                                    <h4>AI Firewall &amp; MCP Gateway</h4>
+                                    <p>Cooperative protocol-level mediation (not an OS sandbox)</p>
+                                </div>
+                                <div class="shield-status active-status" id="shield-firewall">AUTHENTICATING</div>
+                            </div>
+                            <div class="shield-item">
+                                <div class="shield-info">
+                                    <h4>Screen &amp; Clipboard Guard</h4>
+                                    <p>Terminal masking &amp; clipboard secret hygiene</p>
+                                </div>
+                                <div class="shield-status standby-status" id="shield-clipboard">AUTHENTICATING</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Live Interactive Secret Sandbox</span>
+                            <span style="font-size:12px; color:var(--text-muted);">Local In-Memory Evaluation</span>
+                        </div>
+                        <div class="sandbox-box">
+                            <textarea id="sample-input" aria-label="Sample command or text to scan" placeholder="Type or paste any terminal command, prompt, or encoded secret (e.g., export API_KEY=...)"></textarea>
+                            <button id="run-scan-btn" type="button">Intercept &amp; Sanitize Test</button>
+                            <div class="sandbox-result" id="sandbox-output" aria-live="polite">
+                                <span style="color:var(--text-muted);">Authenticate via SecretGuard CLI to run scans.</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-secrets">
+                <div class="planned-badge" id="planned-phase-badge">Planned / Not Yet Connected</div>
+                <h2 id="planned-panel-title" style="font-size:18px; margin-bottom:8px;">Planned View</h2>
+                <p id="planned-panel-desc" style="font-size:13px; color:var(--text-muted);">This Stage 4 view is planned and not yet connected to a backend endpoint. No fabricated telemetry is displayed.</p>
+            </section>
+        </main>
 
         <footer>
+            <div class="qual-badges" aria-label="Security Qualifications">
+                <span class="qual-badge" id="qual-audit-deferred">External Security Audit: Deferred</span>
+                <span class="qual-badge" id="qual-openshell-exp">OpenShell Compatibility: Experimental</span>
+            </div>
             <p>SecretGuard (v"#,
     env!("CARGO_PKG_VERSION"),
     r#") • Dual-Licensed under MIT and Apache-2.0 • 100% Free and Open Source • <a href="https://github.com/hemanathk636/secretguard" target="_blank" rel="noopener noreferrer">GitHub Repository</a> • <a href="https://crates.io/crates/secretguard" target="_blank" rel="noopener noreferrer">Crates.io</a></p>
@@ -1625,6 +1678,34 @@ const DASHBOARD_HTML: &str = concat!(
 );
 
 const DASHBOARD_APP_JS: &str = r#"let csrfToken = null;
+let authEpoch = 0;
+let autoRefreshTimer = null;
+const inFlightControllers = new Map();
+const REQUEST_TIMEOUT_MS = 5000;
+const AUTO_REFRESH_INTERVAL_MS = 30000;
+
+function stopAutoRefresh() {
+    if (autoRefreshTimer !== null) {
+        clearInterval(autoRefreshTimer);
+        autoRefreshTimer = null;
+    }
+}
+
+function syncAutoRefresh() {
+    stopAutoRefresh();
+    const toggle = document.getElementById('auto-refresh-toggle');
+    if (!csrfToken || !toggle || !toggle.checked) {
+        return;
+    }
+    if (document.visibilityState !== 'visible') {
+        return;
+    }
+    autoRefreshTimer = setInterval(() => {
+        if (csrfToken && document.visibilityState === 'visible') {
+            loadStatus();
+        }
+    }, AUTO_REFRESH_INTERVAL_MS);
+}
 
 function setAuthState(authenticated, message) {
     const statusText = document.getElementById('auth-status-text');
@@ -1641,16 +1722,36 @@ function setAuthState(authenticated, message) {
             banner.style.display = 'none';
         }
     }
+    syncAutoRefresh();
 }
 
 function clearDashboardData() {
     csrfToken = null;
+    authEpoch += 1;
+    stopAutoRefresh();
+    for (const ctrl of inFlightControllers.values()) {
+        try { ctrl.abort(); } catch (_e) {}
+    }
+    inFlightControllers.clear();
     const latencyEl = document.getElementById('metric-latency');
-    if (latencyEl) latencyEl.textContent = '--';
+    if (latencyEl) {
+        const unit = document.createElement('span');
+        unit.textContent = 'µs';
+        latencyEl.replaceChildren(document.createTextNode('-- '), unit);
+    }
     const patternsEl = document.getElementById('metric-patterns');
-    if (patternsEl) patternsEl.textContent = '--';
+    if (patternsEl) {
+        const unit = document.createElement('span');
+        unit.textContent = 'Rules';
+        patternsEl.replaceChildren(document.createTextNode('-- '), unit);
+    }
     const complianceEl = document.getElementById('metric-compliance');
-    if (complianceEl) complianceEl.textContent = '--';
+    if (complianceEl) {
+        const unit = document.createElement('span');
+        unit.textContent = 'Ledger';
+        complianceEl.style.color = '#fff';
+        complianceEl.replaceChildren(document.createTextNode('-- '), unit);
+    }
     const auditSub = document.getElementById('audit-sub');
     if (auditSub) {
         auditSub.style.color = 'var(--text-muted)';
@@ -1661,9 +1762,64 @@ function clearDashboardData() {
         auditBanner.textContent = '';
         auditBanner.style.display = 'none';
     }
+    for (const id of ['shield-terminal', 'shield-ghost', 'shield-firewall', 'shield-clipboard']) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = 'LOCKED';
+    }
+    const sampleInput = document.getElementById('sample-input');
+    if (sampleInput) {
+        sampleInput.value = '';
+    }
     const outputBox = document.getElementById('sandbox-output');
     if (outputBox) {
         setMutedMessage(outputBox, 'Authenticate via SecretGuard CLI to run scans.', 'var(--text-muted)');
+    }
+}
+
+async function apiRequest(endpoint, options) {
+    if (inFlightControllers.has(endpoint)) {
+        return { skipped: true };
+    }
+    const opts = options || {};
+    if (opts.requireCsrf && !csrfToken) {
+        return { ok: false, status: 401 };
+    }
+
+    const controller = new AbortController();
+    inFlightControllers.set(endpoint, controller);
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+        const headers = Object.assign({}, opts.headers || {});
+        if (opts.requireCsrf && csrfToken) {
+            headers['X-CSRF-Token'] = csrfToken;
+        }
+        const res = await fetch(endpoint, {
+            method: opts.method || 'GET',
+            headers,
+            body: opts.body,
+            credentials: 'same-origin',
+            signal: controller.signal
+        });
+        if (res.status === 401) {
+            clearDashboardData();
+            setAuthState(false, 'Session expired or unauthenticated. Relaunch via secretguard dashboard.');
+            return { ok: false, status: 401 };
+        }
+        if (res.status === 403) {
+            clearDashboardData();
+            setAuthState(false, 'CSRF validation failed. Relaunch via secretguard dashboard.');
+            return { ok: false, status: 403 };
+        }
+        const data = res.ok ? await res.json() : null;
+        return { ok: res.ok, status: res.status, data };
+    } catch (_e) {
+        return { ok: false, status: 0 };
+    } finally {
+        clearTimeout(timer);
+        if (inFlightControllers.get(endpoint) === controller) {
+            inFlightControllers.delete(endpoint);
+        }
     }
 }
 
@@ -1681,7 +1837,7 @@ function renderAuditState(audit) {
         unit.textContent = String(audit.record_count || 0) + ' Records';
         el.replaceChildren(document.createTextNode('VERIFIED '), unit);
         sub.style.color = 'var(--accent)';
-        sub.textContent = '✓ HMAC hash-chain verified';
+        sub.textContent = 'HMAC hash-chain verified';
         if (alertBanner) {
             alertBanner.textContent = '';
             alertBanner.style.display = 'none';
@@ -1719,36 +1875,49 @@ function renderAuditState(audit) {
     }
 }
 
+function renderShields(shields) {
+    if (!shields) return;
+    const map = [
+        ['shield-terminal', shields.terminal_hook],
+        ['shield-ghost', shields.ghost_tokens],
+        ['shield-firewall', shields.ai_firewall],
+        ['shield-clipboard', shields.clipboard_guardian]
+    ];
+    for (const [id, val] of map) {
+        const el = document.getElementById(id);
+        if (el && val) el.textContent = String(val).toUpperCase();
+    }
+}
+
 async function loadStatus() {
-    try {
-        const res = await fetch('/api/status');
-        if (res.status === 401) {
-            clearDashboardData();
-            setAuthState(false, 'Session expired or unauthenticated. Relaunch via secretguard dashboard.');
-            return;
+    if (!csrfToken) return;
+    const requestEpoch = authEpoch;
+    const res = await apiRequest('/api/status');
+    if (!csrfToken || requestEpoch !== authEpoch) return;
+    if (res.skipped || !res.ok || !res.data) return;
+    const data = res.data;
+    if (typeof data.latency_us === 'number') {
+        const el = document.getElementById('metric-latency');
+        if (el) {
+            const unit = document.createElement('span');
+            unit.textContent = 'µs';
+            el.replaceChildren(document.createTextNode(data.latency_us.toFixed(1) + ' '), unit);
         }
-        if (!res.ok) return;
-        const data = await res.json();
-        if (typeof data.latency_us === 'number') {
-            const el = document.getElementById('metric-latency');
-            if (el) {
-                const unit = document.createElement('span');
-                unit.textContent = 'µs';
-                el.replaceChildren(document.createTextNode(data.latency_us.toFixed(1) + ' '), unit);
-            }
+    }
+    if (data.patterns_loaded !== undefined) {
+        const el = document.getElementById('metric-patterns');
+        if (el) {
+            const unit = document.createElement('span');
+            unit.textContent = 'Rules';
+            el.replaceChildren(document.createTextNode(String(data.patterns_loaded) + ' '), unit);
         }
-        if (data.patterns_loaded !== undefined) {
-            const el = document.getElementById('metric-patterns');
-            if (el) {
-                const unit = document.createElement('span');
-                unit.textContent = 'Rules';
-                el.replaceChildren(document.createTextNode(String(data.patterns_loaded) + '+ '), unit);
-            }
-        }
-        if (data.audit) {
-            renderAuditState(data.audit);
-        }
-    } catch (_e) {}
+    }
+    if (data.audit) {
+        renderAuditState(data.audit);
+    }
+    if (data.shields) {
+        renderShields(data.shields);
+    }
 }
 
 function setMutedMessage(outputBox, text, color) {
@@ -1770,71 +1939,93 @@ async function runTestScan() {
         return;
     }
 
-    try {
-        const response = await fetch('/api/scan', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRF-Token': csrfToken
-            },
-            body: JSON.stringify({ text: input })
-        });
-        if (response.status === 401) {
-            clearDashboardData();
-            setAuthState(false, 'Session expired. Relaunch via secretguard dashboard.');
-            return;
-        }
-        if (!response.ok) {
+    const requestEpoch = authEpoch;
+    const res = await apiRequest('/api/scan', {
+        method: 'POST',
+        requireCsrf: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: input })
+    });
+    if (!csrfToken || requestEpoch !== authEpoch) return;
+    if (res.skipped) return;
+    if (!res.ok || !res.data) {
+        if (res.status !== 401 && res.status !== 403) {
             setMutedMessage(outputBox, 'Error evaluating test command.', 'var(--danger)');
-            return;
         }
-        const data = await response.json();
+        return;
+    }
+    const data = res.data;
 
-        if (data.has_secret) {
-            const alertDiv = document.createElement('div');
-            alertDiv.className = 'leak-alert';
-            alertDiv.textContent = '🚨 SECRET INTERCEPTED (' + String(data.latency_us) + ' µs)';
+    if (data.has_secret) {
+        const alertDiv = document.createElement('div');
+        alertDiv.className = 'leak-alert';
+        alertDiv.textContent = 'SECRET INTERCEPTED (' + String(data.latency_us) + ' µs)';
 
-            const rulesDiv = document.createElement('div');
-            rulesDiv.style.marginBottom = '6px';
-            const rulesLabel = document.createElement('strong');
-            rulesLabel.textContent = 'Matched Rules: ';
-            const rulesList = Array.isArray(data.matched_rules) ? data.matched_rules.join(', ') : '';
-            rulesDiv.appendChild(rulesLabel);
-            rulesDiv.appendChild(document.createTextNode(rulesList));
+        const rulesDiv = document.createElement('div');
+        rulesDiv.style.marginBottom = '6px';
+        const rulesLabel = document.createElement('strong');
+        rulesLabel.textContent = 'Matched Rules: ';
+        const rulesList = Array.isArray(data.matched_rules) ? data.matched_rules.join(', ') : '';
+        rulesDiv.appendChild(rulesLabel);
+        rulesDiv.appendChild(document.createTextNode(rulesList));
 
-            const redactedDiv = document.createElement('div');
-            redactedDiv.style.marginBottom = '6px';
-            redactedDiv.style.color = '#34d399';
-            const redactedLabel = document.createElement('strong');
-            redactedLabel.textContent = 'Redacted Output:';
-            redactedDiv.appendChild(redactedLabel);
-            redactedDiv.appendChild(document.createElement('br'));
-            redactedDiv.appendChild(document.createTextNode(String(data.sanitized_text || '')));
+        const redactedDiv = document.createElement('div');
+        redactedDiv.style.marginBottom = '6px';
+        redactedDiv.style.color = '#34d399';
+        const redactedLabel = document.createElement('strong');
+        redactedLabel.textContent = 'Redacted Output:';
+        redactedDiv.appendChild(redactedLabel);
+        redactedDiv.appendChild(document.createElement('br'));
+        redactedDiv.appendChild(document.createTextNode(String(data.sanitized_text || '')));
 
-            const syntheticDiv = document.createElement('div');
-            syntheticDiv.style.color = '#60a5fa';
-            const syntheticLabel = document.createElement('strong');
-            syntheticLabel.textContent = 'Synthetic Mock Context:';
-            syntheticDiv.appendChild(syntheticLabel);
-            syntheticDiv.appendChild(document.createElement('br'));
-            syntheticDiv.appendChild(document.createTextNode(String(data.synthetic_text || '')));
+        const syntheticDiv = document.createElement('div');
+        syntheticDiv.style.color = '#60a5fa';
+        const syntheticLabel = document.createElement('strong');
+        syntheticLabel.textContent = 'Synthetic Mock Context:';
+        syntheticDiv.appendChild(syntheticLabel);
+        syntheticDiv.appendChild(document.createElement('br'));
+        syntheticDiv.appendChild(document.createTextNode(String(data.synthetic_text || '')));
 
-            outputBox.replaceChildren(alertDiv, rulesDiv, redactedDiv, syntheticDiv);
-        } else {
-            const cleanDiv = document.createElement('div');
-            cleanDiv.className = 'clean-alert';
-            cleanDiv.textContent = '✅ CLEAN (Zero Secrets Detected) — Scanned in ' + String(data.latency_us) + ' µs';
+        outputBox.replaceChildren(alertDiv, rulesDiv, redactedDiv, syntheticDiv);
+    } else {
+        const cleanDiv = document.createElement('div');
+        cleanDiv.className = 'clean-alert';
+        cleanDiv.textContent = 'CLEAN (Zero Secrets Detected) — Scanned in ' + String(data.latency_us) + ' µs';
 
-            const textDiv = document.createElement('div');
-            textDiv.style.color = 'var(--text-muted)';
-            textDiv.style.marginTop = '6px';
-            textDiv.textContent = String(data.sanitized_text || '');
+        const textDiv = document.createElement('div');
+        textDiv.style.color = 'var(--text-muted)';
+        textDiv.style.marginTop = '6px';
+        textDiv.textContent = String(data.sanitized_text || '');
 
-            outputBox.replaceChildren(cleanDiv, textDiv);
+        outputBox.replaceChildren(cleanDiv, textDiv);
+    }
+}
+
+function selectView(tabBtn) {
+    const tabs = document.querySelectorAll('.nav-tab');
+    for (const t of tabs) {
+        t.setAttribute('aria-selected', t === tabBtn ? 'true' : 'false');
+    }
+    const overview = document.getElementById('panel-overview');
+    const planned = document.getElementById('panel-planned');
+    const view = tabBtn.getAttribute('data-view');
+    if (view === 'overview') {
+        if (overview) overview.style.display = 'block';
+        if (planned) planned.style.display = 'none';
+    } else {
+        if (overview) overview.style.display = 'none';
+        if (planned) {
+            planned.setAttribute('aria-labelledby', tabBtn.id);
+            const badge = document.getElementById('planned-phase-badge');
+            const title = document.getElementById('planned-panel-title');
+            const desc = document.getElementById('planned-panel-desc');
+            const phase = tabBtn.getAttribute('data-phase') || 'Stage 4';
+            const label = tabBtn.getAttribute('data-title') || 'Planned View';
+            if (badge) badge.textContent = phase + ' — Planned / Not Yet Connected';
+            if (title) title.textContent = label;
+            if (desc) desc.textContent = 'This view is reserved for ' + phase + ' and is not yet connected to a backend endpoint. No fabricated telemetry is displayed.';
+            planned.style.display = 'block';
         }
-    } catch (_err) {
-        setMutedMessage(outputBox, 'Error evaluating test command.', 'var(--danger)');
     }
 }
 
@@ -1851,43 +2042,31 @@ async function performBootstrapOrSessionCheck() {
     if (bootstrapToken) {
         const tokenToSend = bootstrapToken;
         bootstrapToken = null;
-        try {
-            const res = await fetch('/api/auth/bootstrap', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token: tokenToSend })
-            });
-            if (!res.ok) {
-                clearDashboardData();
-                setAuthState(false, 'Authentication failed. Relaunch via secretguard dashboard.');
-                return;
-            }
-            const data = await res.json();
-            csrfToken = data.csrf_token || null;
-            setAuthState(true, null);
-            await loadStatus();
-        } catch (_e) {
+        const res = await apiRequest('/api/auth/bootstrap', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: tokenToSend })
+        });
+        if (!res.ok || !res.data) {
             clearDashboardData();
-            setAuthState(false, 'Authentication failed.');
+            setAuthState(false, 'Authentication failed. Relaunch via secretguard dashboard.');
+            return;
         }
+        csrfToken = res.data.csrf_token || null;
+        setAuthState(true, null);
+        await loadStatus();
         return;
     }
 
-    try {
-        const res = await fetch('/api/auth/session');
-        if (!res.ok) {
-            clearDashboardData();
-            setAuthState(false, 'Authentication required. Launch via secretguard dashboard.');
-            return;
-        }
-        const data = await res.json();
-        csrfToken = data.csrf_token || null;
-        setAuthState(true, null);
-        await loadStatus();
-    } catch (_e) {
+    const res = await apiRequest('/api/auth/session');
+    if (!res.ok || !res.data) {
         clearDashboardData();
-        setAuthState(false, 'Authentication required.');
+        setAuthState(false, 'Authentication required. Launch via secretguard dashboard.');
+        return;
     }
+    csrfToken = res.data.csrf_token || null;
+    setAuthState(true, null);
+    await loadStatus();
 }
 
 async function performLogout() {
@@ -1896,12 +2075,10 @@ async function performLogout() {
         setAuthState(false, 'Logged out.');
         return;
     }
-    try {
-        await fetch('/api/auth/logout', {
-            method: 'POST',
-            headers: { 'X-CSRF-Token': csrfToken }
-        });
-    } catch (_e) {}
+    await apiRequest('/api/auth/logout', {
+        method: 'POST',
+        requireCsrf: true
+    });
     clearDashboardData();
     setAuthState(false, 'Logged out. Session revoked.');
 }
@@ -1909,12 +2086,16 @@ async function performLogout() {
 window.addEventListener('DOMContentLoaded', () => {
     performBootstrapOrSessionCheck();
     const btn = document.getElementById('run-scan-btn');
-    if (btn) {
-        btn.addEventListener('click', runTestScan);
-    }
+    if (btn) btn.addEventListener('click', runTestScan);
     const logoutBtn = document.getElementById('logout-btn');
-    if (logoutBtn) {
-        logoutBtn.addEventListener('click', performLogout);
+    if (logoutBtn) logoutBtn.addEventListener('click', performLogout);
+    const refreshBtn = document.getElementById('refresh-btn');
+    if (refreshBtn) refreshBtn.addEventListener('click', loadStatus);
+    const autoToggle = document.getElementById('auto-refresh-toggle');
+    if (autoToggle) autoToggle.addEventListener('change', syncAutoRefresh);
+    document.addEventListener('visibilitychange', syncAutoRefresh);
+    for (const tab of document.querySelectorAll('.nav-tab')) {
+        tab.addEventListener('click', () => selectView(tab));
     }
 });
 "#;
