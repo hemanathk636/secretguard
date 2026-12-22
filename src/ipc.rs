@@ -2545,7 +2545,7 @@ mod tests {
                         credential_name: "GITHUB_TOKEN".to_string(),
                         operation: "git:fetch".to_string(),
                         target_resource: "https://api.github.com".to_string(),
-                        sequence: seq,
+                        sequence: Some(seq),
                     };
                     match send_ipc_request_uds(&p, &req).expect("concurrent UDS authorize") {
                         IpcMessage::AuthorizeResponse { .. } => {}
