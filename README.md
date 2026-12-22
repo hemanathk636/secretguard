@@ -199,7 +199,7 @@ secretguard immune contain "sk-proj-<COMPROMISED_KEY>"
 
 ## Security Model & Known Limitations
 
-- **Threat Model & Trust Boundaries:** See [SECURITY.md](SECURITY.md) for what SecretGuard defends against (accidental shell/git/LLM leaks, SSRF, URL `@` userinfo spoofing, symlink/TOCTOU races, untrusted IPC callers) and what is out of scope (root/administrator compromise or same-UID kernel debugging).
+- **Threat Model & Trust Boundaries:** See [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [ARCHITECTURE.md](ARCHITECTURE.md) for what SecretGuard defends against (accidental shell/git/LLM leaks, SSRF, URL `@` userinfo spoofing, symlink/TOCTOU races, untrusted IPC callers) and what is out of scope (root/administrator compromise, same-UID kernel debugging, or native agent tools bypassing MCP).
 - **Defense-in-Depth:** SecretGuard reduces accidental exposure; it does not guarantee detection or prevention of every credential format or attack vector.
 
 ---
@@ -230,13 +230,14 @@ SecretGuard provides a **cooperative, provider-independent security control plan
 
 ## Release Notes
 
-### `v1.0.2` (Current Repository Version — Pending Release)
+### `v1.0.2` (Latest Published Stable Release — 2026-12-20)
 - Replaces 6 stale hardcoded `v1.0.0` user-visible string occurrences across 5 source files (`src/main.rs` `--version`/`-V`/`version` and `--help`, `src/firewall.rs`, `src/init.rs`, `src/vault.rs`, and `src/dashboard.rs` HTML footer) with compile-time `env!("CARGO_PKG_VERSION")`.
 - Preserves `rust-version = "1.78"` MSRV compatibility across all targets by pinning `base64ct` to `1.6.0` in `Cargo.lock` and replacing `std::iter::repeat_n` in `tests/mcp_test.rs` with `std::iter::repeat(b'x').take(...)`.
 - Adds `tests/version_consistency_test.rs` (5 integration tests covering `--version`/`-V`/`version`, `--help`, `agent-firewall` & `init` banners, `DashboardStatusDTO.version` + HTTP `GET /` HTML footer, and MCP `serverInfo.version`) plus RAII `Drop` environment/temp-directory isolation across `tests/firewall_test.rs` and `tests/mcp_test.rs`.
-- *(Note: `1.0.2` is the current repository version in `Cargo.toml` / `Cargo.lock`; `v1.0.1` remains the latest published stable release until `v1.0.2` is separately tagged and promoted.)*
+- Published release artifacts (`v1.0.2`, 12 assets) are immutable and verified across Windows 11 (`x86_64` MSVC), WSL2 Ubuntu (`x86_64` Linux), macOS Apple Silicon (`aarch64`), and macOS Intel (`x86_64`).
+- **Post-`v1.0.2` `main` fixes (unreleased):** Subsequent commits on `main` (including `1162eadd`) add Linux `O_PATH` parent-directory anchoring for Landlock compatibility, `AuditLedger::probe_and_load_readonly` read-only posture probing, `AuditKernelLock` error propagation, and MCP test reliability improvements. Published `v1.0.2` binaries predate those `main` fixes and are distinct from post-release `main` builds.
 
-### `v1.0.1` (Latest Published Stable Release — 2026-12-18)
+### `v1.0.1` (Previous Stable Release — 2026-12-18)
 - Configures the production air-gapped Ed25519 Minisign trust root (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) with fail-closed dual-layer verification (`minisign` + GitHub OIDC SLSA provenance) across `install.sh`, `install.ps1`, `scripts/release_trust.json`, and `.github/workflows/release.yml`.
 - Adds Argon2id v4 vault KDF + scratchpad zeroization, firewall/dashboard/MCP/scanner hardening, CycloneDX 1.5 SBOM attestation, Linux reproducibility parity, and automatic prerelease detection.
 - Adds `SECURITY.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `docs/MCP_INTEGRATION.md` (verified `v1.0.0-rc.1` Cursor/Claude Desktop/Devin Desktop notes), and cross-platform uninstall instructions.
