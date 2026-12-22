@@ -464,8 +464,23 @@ impl AuditKernelLock {
                     "Security Error: Audit lockfile is a symlink/reparse point.".to_string()
                 );
             }
-        } else {
-            let _ = crate::vault::create_secure_file_exclusive(&lock_path, 0o600);
+        } else if let Err(create_err) =
+            crate::vault::create_secure_file_exclusive(&lock_path, 0o600)
+        {
+            match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(
+                        "Security Error: Audit lockfile is a symlink/reparse point.".to_string()
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(format!(
+                        "Failed to create persistent audit lockfile: {}",
+                        create_err
+                    ));
+                }
+            }
         }
 
         #[cfg(windows)]

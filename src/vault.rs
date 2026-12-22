@@ -1231,6 +1231,153 @@ pub fn validate_secure_path(path: &Path, is_file: bool) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn open_verified_unix_parent_dir(
+    parent: &Path,
+    active_uid: u32,
+    not_found_returns_none: bool,
+) -> Result<Option<FdGuard>, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_c = std::ffi::CString::new("/").map_err(|e| e.to_string())?;
+    let root_fd = {
+        let fd = unsafe {
+            open(
+                root_c.as_ptr(),
+                unix_flags::O_RDONLY | unix_flags::O_DIRECTORY | unix_flags::O_CLOEXEC,
+                0,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let fd = if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied {
+            // Under restrictive Landlock policies where `/` lacks READ_DIR, O_PATH | O_DIRECTORY
+            // allows anchored descriptor-relative openat traversal and fstat without directory listing.
+            unsafe {
+                open(
+                    root_c.as_ptr(),
+                    libc::O_PATH | unix_flags::O_DIRECTORY | unix_flags::O_CLOEXEC,
+                    0,
+                )
+            }
+        } else {
+            fd
+        };
+        fd
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "Security Error: Failed to open root directory descriptor: {}.",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut curr_guard = FdGuard(root_fd);
+
+    validate_unix_dir_descriptor(curr_guard.0, "/", active_uid)?;
+
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => continue,
+            std::path::Component::Normal(c) => {
+                let c_bytes = c.as_bytes();
+                let c_str = std::ffi::CString::new(c_bytes).map_err(|e| e.to_string())?;
+
+                let next_fd = {
+                    let fd = unsafe {
+                        openat(
+                            curr_guard.0,
+                            c_str.as_ptr(),
+                            unix_flags::O_RDONLY
+                                | unix_flags::O_DIRECTORY
+                                | unix_flags::O_NOFOLLOW
+                                | unix_flags::O_CLOEXEC,
+                            0,
+                        )
+                    };
+
+                    #[cfg(target_os = "macos")]
+                    let fd = if fd < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::PermissionDenied
+                            || err.raw_os_error() == Some(13)
+                        {
+                            // On macOS, execute-only directories (e.g. 0o711 under /private/var/folders)
+                            // deny O_RDONLY but allow O_SEARCH (O_EXEC=0x40000000 | O_DIRECTORY) while
+                            // preserving strict descriptor-relative openat + O_NOFOLLOW guarantees.
+                            const MACOS_O_SEARCH: i32 = 0x4000_0000;
+                            unsafe {
+                                openat(
+                                    curr_guard.0,
+                                    c_str.as_ptr(),
+                                    MACOS_O_SEARCH
+                                        | unix_flags::O_DIRECTORY
+                                        | unix_flags::O_NOFOLLOW
+                                        | unix_flags::O_CLOEXEC,
+                                    0,
+                                )
+                            }
+                        } else {
+                            fd
+                        }
+                    } else {
+                        fd
+                    };
+
+                    #[cfg(target_os = "linux")]
+                    let fd = if fd < 0
+                        && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
+                    {
+                        // On Linux, execute-only or Landlock-restricted ancestor directories deny O_RDONLY
+                        // but allow O_PATH | O_DIRECTORY | O_NOFOLLOW for openat traversal and fstat.
+                        unsafe {
+                            openat(
+                                curr_guard.0,
+                                c_str.as_ptr(),
+                                libc::O_PATH
+                                    | unix_flags::O_DIRECTORY
+                                    | unix_flags::O_NOFOLLOW
+                                    | unix_flags::O_CLOEXEC,
+                                0,
+                            )
+                        }
+                    } else {
+                        fd
+                    };
+
+                    fd
+                };
+
+                if next_fd < 0 {
+                    let err = io::Error::last_os_error();
+                    if not_found_returns_none && err.kind() == io::ErrorKind::NotFound {
+                        return Ok(None);
+                    }
+                    return Err(format!(
+                        "Security Error: Failed to open directory descriptor for component '{}' relative to parent (O_NOFOLLOW): {}. Failing closed without pathname fallback.",
+                        c.to_string_lossy(),
+                        err
+                    ));
+                }
+
+                if let Err(e) =
+                    validate_unix_dir_descriptor(next_fd, &c.to_string_lossy(), active_uid)
+                {
+                    unsafe {
+                        close(next_fd);
+                    }
+                    return Err(e);
+                }
+
+                curr_guard = FdGuard(next_fd);
+            }
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err("Security Error: Invalid path component.".to_string());
+            }
+        }
+    }
+
+    Ok(Some(curr_guard))
+}
+
+#[cfg(unix)]
 fn validate_unix_dir_descriptor(fd: i32, name: &str, active_uid: u32) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::io::FromRawFd;
@@ -1243,7 +1390,7 @@ fn validate_unix_dir_descriptor(fd: i32, name: &str, active_uid: u32) -> Result<
         )
     })?;
 
-    if !meta.is_dir() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
             "Security Error: Path component '{}' is not a directory.",
             name
@@ -1481,106 +1628,9 @@ pub fn open_secure_file_for_read(path: &Path) -> Result<Option<fs::File>, String
         };
 
         let active_uid = unsafe { getuid() };
-
-        let root_c = std::ffi::CString::new("/").map_err(|e| e.to_string())?;
-        let root_fd = unsafe {
-            open(
-                root_c.as_ptr(),
-                unix_flags::O_RDONLY | unix_flags::O_DIRECTORY | unix_flags::O_CLOEXEC,
-                0,
-            )
+        let Some(curr_guard) = open_verified_unix_parent_dir(parent, active_uid, true)? else {
+            return Ok(None);
         };
-        if root_fd < 0 {
-            return Err(format!(
-                "Security Error: Failed to open root directory descriptor: {}.",
-                io::Error::last_os_error()
-            ));
-        }
-        let mut curr_guard = FdGuard(root_fd);
-
-        // Validate root directory descriptor
-        validate_unix_dir_descriptor(curr_guard.0, "/", active_uid)?;
-
-        // Traverse ancestors descriptor-relatively using openat
-        for comp in parent.components() {
-            match comp {
-                std::path::Component::RootDir | std::path::Component::CurDir => continue,
-                std::path::Component::Normal(c) => {
-                    let c_bytes = c.as_bytes();
-                    let c_str = std::ffi::CString::new(c_bytes).map_err(|e| e.to_string())?;
-
-                    let next_fd = {
-                        let fd = unsafe {
-                            openat(
-                                curr_guard.0,
-                                c_str.as_ptr(),
-                                unix_flags::O_RDONLY
-                                    | unix_flags::O_DIRECTORY
-                                    | unix_flags::O_NOFOLLOW
-                                    | unix_flags::O_CLOEXEC,
-                                0,
-                            )
-                        };
-
-                        #[cfg(target_os = "macos")]
-                        let fd = if fd < 0 {
-                            let err = io::Error::last_os_error();
-                            if err.kind() == io::ErrorKind::PermissionDenied
-                                || err.raw_os_error() == Some(13)
-                            {
-                                // On macOS, execute-only directories (e.g. 0o711 under /private/var/folders)
-                                // deny O_RDONLY but allow O_SEARCH (O_EXEC=0x40000000 | O_DIRECTORY) while
-                                // preserving strict descriptor-relative openat + O_NOFOLLOW guarantees.
-                                const MACOS_O_SEARCH: i32 = 0x4000_0000;
-                                unsafe {
-                                    openat(
-                                        curr_guard.0,
-                                        c_str.as_ptr(),
-                                        MACOS_O_SEARCH
-                                            | unix_flags::O_DIRECTORY
-                                            | unix_flags::O_NOFOLLOW
-                                            | unix_flags::O_CLOEXEC,
-                                        0,
-                                    )
-                                }
-                            } else {
-                                fd
-                            }
-                        } else {
-                            fd
-                        };
-
-                        fd
-                    };
-
-                    if next_fd < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::NotFound {
-                            return Ok(None);
-                        }
-                        return Err(format!(
-                            "Security Error: Failed to open directory descriptor for component '{}' relative to parent (O_NOFOLLOW): {}. Failing closed without pathname fallback.",
-                            c.to_string_lossy(),
-                            err
-                        ));
-                    }
-
-                    if let Err(e) =
-                        validate_unix_dir_descriptor(next_fd, &c.to_string_lossy(), active_uid)
-                    {
-                        unsafe {
-                            close(next_fd);
-                        }
-                        return Err(e);
-                    }
-
-                    curr_guard = FdGuard(next_fd);
-                }
-                std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
-                    return Err("Security Error: Invalid path component.".to_string());
-                }
-            }
-        }
 
         // Open target file strictly relative to verified parent descriptor with openat + O_NOFOLLOW
         let file_cstr = std::ffi::CString::new(file_name.as_bytes()).map_err(|e| e.to_string())?;
@@ -1777,70 +1827,10 @@ pub fn create_secure_file_exclusive(path: &Path, mode: u32) -> Result<fs::File, 
         };
 
         let active_uid = unsafe { getuid() };
-
-        let root_c = std::ffi::CString::new("/").map_err(|e| e.to_string())?;
-        let root_fd = unsafe {
-            open(
-                root_c.as_ptr(),
-                unix_flags::O_RDONLY | unix_flags::O_DIRECTORY | unix_flags::O_CLOEXEC,
-                0,
-            )
-        };
-        if root_fd < 0 {
-            return Err(format!(
-                "Security Error: Failed to open root directory descriptor: {}.",
-                io::Error::last_os_error()
-            ));
-        }
-        let mut curr_guard = FdGuard(root_fd);
-
-        // Validate root directory descriptor
-        validate_unix_dir_descriptor(curr_guard.0, "/", active_uid)?;
-
-        for comp in parent.components() {
-            match comp {
-                std::path::Component::RootDir | std::path::Component::CurDir => continue,
-                std::path::Component::Normal(c) => {
-                    let c_bytes = c.as_bytes();
-                    let c_str = std::ffi::CString::new(c_bytes).map_err(|e| e.to_string())?;
-
-                    let next_fd = unsafe {
-                        openat(
-                            curr_guard.0,
-                            c_str.as_ptr(),
-                            unix_flags::O_RDONLY
-                                | unix_flags::O_DIRECTORY
-                                | unix_flags::O_NOFOLLOW
-                                | unix_flags::O_CLOEXEC,
-                            0,
-                        )
-                    };
-
-                    if next_fd < 0 {
-                        let err = io::Error::last_os_error();
-                        return Err(format!(
-                            "Security Error: Failed to open directory descriptor for component '{}' relative to parent (O_NOFOLLOW): {}. Aborting.",
-                            c.to_string_lossy(),
-                            err
-                        ));
-                    }
-
-                    if let Err(e) =
-                        validate_unix_dir_descriptor(next_fd, &c.to_string_lossy(), active_uid)
-                    {
-                        unsafe {
-                            close(next_fd);
-                        }
-                        return Err(e);
-                    }
-
-                    curr_guard = FdGuard(next_fd);
-                }
-                std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
-                    return Err("Security Error: Invalid path component.".to_string());
-                }
-            }
-        }
+        let curr_guard =
+            open_verified_unix_parent_dir(parent, active_uid, false)?.ok_or_else(|| {
+                "Security Error: Parent directory descriptor unavailable.".to_string()
+            })?;
 
         // Exclusively create target file relative to verified parent descriptor using openat with O_CREAT | O_EXCL | O_NOFOLLOW
         let file_cstr = std::ffi::CString::new(file_name.as_bytes()).map_err(|e| e.to_string())?;
@@ -3881,5 +3871,61 @@ mod tests {
         drop(_persistent_holder);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_validate_dir_descriptor_ownership_and_root_rules() {
+        use super::{
+            getuid, open, open_verified_unix_parent_dir, unix_flags, validate_unix_dir_descriptor,
+            FdGuard,
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let current_uid = unsafe { getuid() };
+        let dir = std::env::temp_dir().join(format!("sg_uid_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let dir_c = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        let fd = unsafe {
+            open(
+                dir_c.as_ptr(),
+                unix_flags::O_RDONLY | unix_flags::O_DIRECTORY | unix_flags::O_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0, "failed to open temp test dir fd");
+        let guard = FdGuard(fd);
+        let dir_uid = std::fs::metadata(&dir).unwrap().uid();
+
+        // 1. Valid owner (matching directory UID) must be accepted.
+        assert!(validate_unix_dir_descriptor(guard.0, "test_dir", dir_uid).is_ok());
+
+        // 2. Unexpected non-root UID must be rejected when directory is owned by a non-root UID.
+        if dir_uid != 0 {
+            let other_nonroot_uid = if dir_uid == 65534 { 1001 } else { 65534 };
+            let err = validate_unix_dir_descriptor(guard.0, "test_dir", other_nonroot_uid)
+                .expect_err("directory owned by unexpected non-root UID must be rejected");
+            assert!(err.contains("owned by UID"));
+        }
+
+        // 3. Insecure 0o777 permissions (without sticky bit) must be rejected regardless of owner.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_unix_dir_descriptor(guard.0, "test_dir", dir_uid).is_err());
+
+        drop(guard);
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Root-owned `/` must remain valid for non-root active_uid (and O_PATH fallback preserves checks).
+        let verified_root =
+            open_verified_unix_parent_dir(std::path::Path::new("/"), current_uid, false);
+        assert!(
+            verified_root.is_ok(),
+            "open_verified_unix_parent_dir(\"/\") failed: {:?}",
+            verified_root
+        );
     }
 }
