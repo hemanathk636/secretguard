@@ -10,7 +10,8 @@ We actively maintain and provide security patches for the following versions:
 
 | Version | Supported          | Security Status |
 | ------- | ------------------ | --------------- |
-| 1.0.x   | :white_check_mark: | Active (Current Release) |
+| 1.0.2   | :white_check_mark: | Active (Latest Published Stable Release — 2026-12-20; immutable artifacts) |
+| `main` (post-`v1.0.2`) | :white_check_mark: | Development baseline (includes `1162eadd` Linux `O_PATH` Landlock fix & read-only audit probing) |
 | 0.3.x   | :white_check_mark: | Critical Security Fixes Only |
 | < 0.3.0 | :x:                | Unsupported (Please upgrade) |
 
@@ -47,11 +48,13 @@ We actively maintain and provide security patches for the following versions:
 - **Production Minisign Trust Status (`CONFIGURED`):** `scripts/release_trust.json`, `install.sh`, and `install.ps1` pin the maintainer's air-gapped Ed25519 Minisign public key `RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z` (`key_id`: `FA561319B9969C7D`). The private signing key remains strictly offline; release promotion (`promote-release`) and installers require both OIDC SLSA provenance and a valid offline Minisign signature.
 - **Audit Key & Ledger Same Trust Boundary:** The tamper-evident audit HMAC key and audit ledger reside in the same `SECRETGUARD_DIR` / OS-user state directory. The local audit ledger detects accidental corruption or unauthenticated tampering, but does **not** independently protect audit evidence against a same-UID or privileged local attacker with write access to that directory; external anchoring (e.g., remote append-only log or offline checkpoint export) is required for that threat model.
 - **`SECRETGUARD_DIR` Configuration Override:** `SECRETGUARD_DIR` is a same-UID configuration override used to relocate SecretGuard's vault, audit, and approval-nonce state directory; processes running under the same OS user already share OS-level access to that state.
-- **Continuous Agent Containment (Cooperative MCP Boundary):** SecretGuard's MCP gateway, IPC broker, and `firewall` provide **protocol-level mediation**, not an OS-level kernel sandbox. Native agent tools or direct child syscalls outside SecretGuard's MCP/wrapper path can bypass mediation unless separately restricted by the host OS or provider sandbox.
+- **Continuous Agent Containment (Cooperative MCP Boundary):** SecretGuard's MCP gateway, IPC broker, and `firewall` provide **protocol-level mediation**, not an OS-level kernel sandbox. Native agent tools or direct child syscalls outside SecretGuard's MCP/wrapper path can bypass mediation unless separately restricted by the host OS or provider sandbox (see [THREAT_MODEL.md](THREAT_MODEL.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)).
+- **Complementary OS Sandbox Boundary (OpenShell):** Experimental WSL2 interoperability with NVIDIA OpenShell `0.1.9` (Snap rev `2609`, Landlock ABI v7) was verified on a disposable build from post-release `main` (`1162eadd`). Immutable `v1.0.2` binaries predate the `O_PATH` directory-anchoring fix and fail closed on `open("/")` under restrictive Landlock policies. OpenShell `v0.1.13`, native Linux production deployments, and Cline integration remain unverified.
 - **macOS Peer-PID Limitation (TCP vs UDS):** On macOS, Unix-domain socket (UDS) IPC verifies kernel peer PIDs via `LOCAL_PEEREPID`, whereas loopback TCP peer-PID verification remains unsupported (`None`) and post-auth IPC calls requiring verified peer identity over TCP fail closed.
 - **Constant-Time Comparison Scope:** `constant_time_eq` avoids data-dependent early exit for equal-length byte slices, but does not provide length-independent timing for variable-length inputs; IPC bearer tokens, dashboard bootstrap tokens, and CSRF tokens are hashed to fixed 32-byte SHA-256 digests before comparison.
 - **Workspace Safe-Open Residual Risks:** Same-filesystem/volume hardlinks and pre-existing Unix mount points inside a workspace are not blocked by `O_NOFOLLOW` or `FILE_ATTRIBUTE_REPARSE_POINT`. Windows `list_child_names_bounded` uses `fs::read_dir` while ancestor handles are locked without `FILE_SHARE_DELETE`.
 - **Upstream Revocation (`immune` / `panic`):** Local vault/lifecycle quarantine is immediate and offline, whereas upstream provider revocation/status checks require outbound HTTPS connectivity and provider API support.
+- **Independent External Security Audit (Phase 15 Pending):** SecretGuard has undergone internal code/security reviews, static analysis, and automated CI testing, but has **not** yet completed an independent external third-party security audit.
 
 ---
 
