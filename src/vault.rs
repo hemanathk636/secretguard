@@ -3922,12 +3922,10 @@ mod unix_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // 4. Root-owned `/` must remain valid for non-root active_uid (and O_PATH fallback preserves checks).
-        let verified_root =
-            open_verified_unix_parent_dir(std::path::Path::new("/"), current_uid, false);
-        assert!(
-            verified_root.is_ok(),
-            "open_verified_unix_parent_dir(\"/\") failed: {:?}",
-            verified_root
-        );
+        if let Err(err) =
+            open_verified_unix_parent_dir(std::path::Path::new("/"), current_uid, false)
+        {
+            panic!("open_verified_unix_parent_dir(\"/\") failed: {}", err);
+        }
     }
 }
