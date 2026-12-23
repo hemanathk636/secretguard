@@ -328,6 +328,16 @@ pub fn strip_ansi_escapes(s: &str) -> String {
     out
 }
 
+fn is_password_placeholder_match(rule_id: &str, matched: &str) -> bool {
+    let raw_val = match rule_id {
+        "SG025" => matched.rsplit("-p").next().unwrap_or(""),
+        "SG026" => matched.split_once('=').map(|(_, v)| v).unwrap_or(""),
+        _ => return false,
+    };
+    let unquoted = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
+    entropy::is_placeholder_value(unquoted)
+}
+
 impl SecretGuardEngine {
     pub fn new() -> Self {
         let cfg = config::SecretGuardConfig::load();
@@ -421,7 +431,10 @@ impl SecretGuardEngine {
                 None => p
                     .regex
                     .find_iter(sanitized.as_ref())
-                    .filter(|m| !self.is_token_whitelisted(m.as_str()))
+                    .filter(|m| {
+                        !self.is_token_whitelisted(m.as_str())
+                            && !is_password_placeholder_match(p.rule_id, m.as_str())
+                    })
                     .map(|m| {
                         let s = m.as_str().to_string();
                         (m.start(), m.end(), s.clone(), s)
@@ -437,6 +450,8 @@ impl SecretGuardEngine {
                         let orig_matched = sanitized.get(orig_start..orig_end)?;
                         if self.is_token_whitelisted(norm_matched)
                             || self.is_token_whitelisted(orig_matched)
+                            || is_password_placeholder_match(p.rule_id, norm_matched)
+                            || is_password_placeholder_match(p.rule_id, orig_matched)
                         {
                             None
                         } else {

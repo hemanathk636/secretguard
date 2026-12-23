@@ -67,7 +67,7 @@ fn is_non_secret_key_name(key_lower: &str) -> bool {
     )
 }
 
-fn is_placeholder_value(val: &str) -> bool {
+pub(crate) fn is_placeholder_value(val: &str) -> bool {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         return true;
@@ -93,6 +93,8 @@ fn is_placeholder_value(val: &str) -> bool {
         || upper.starts_with("FAKE_")
         || upper.starts_with("PLACEHOLDER")
         || upper.starts_with("CHANGEME")
+        || upper == "CHANGE_ME"
+        || upper == "EXAMPLE"
         || upper.ends_with("_HERE")
         || upper == "SECRET"
         || upper == "PASSWORD"

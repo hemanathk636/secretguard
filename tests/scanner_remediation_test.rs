@@ -741,3 +741,152 @@ fn test_sg_p5_06_secondary_nul_plus_ansi_not_misclassified_as_binary() {
         "genuine binary data with NUL and unrelated control bytes must remain binary"
     );
 }
+
+#[test]
+fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
+    let engine = SecretGuardEngine::new();
+
+    let mysql_pw = ["Sup3r", "S3cret!"].concat();
+    let mysql_cmd = format!("mysql -u admin -p{} mydb", mysql_pw);
+    let mysql_res = engine.scan_and_sanitize(&mysql_cmd);
+    assert!(
+        mysql_res.has_secret,
+        "mysql -p inline password must be detected"
+    );
+    assert!(!mysql_res.sanitized_text.contains(&mysql_pw));
+
+    let quoted_space_pw = ["my pass!", "123"].concat();
+    let mysql_quoted_cmd = format!("mysql -u admin -p\"{}\" mydb", quoted_space_pw);
+    let mysql_quoted_res = engine.scan_and_sanitize(&mysql_quoted_cmd);
+    assert!(
+        mysql_quoted_res.has_secret,
+        "mysql -p quoted password with space and ! must be detected"
+    );
+    assert!(!mysql_quoted_res.sanitized_text.contains(&quoted_space_pw));
+
+    let db_pw = ["hunter2", "horse"].concat();
+    let env_cmd = format!("{}={} ./migrate", "DB_PASSWORD", db_pw);
+    let env_res = engine.scan_and_sanitize(&env_cmd);
+    assert!(
+        env_res.has_secret,
+        "DB_PASSWORD assignment must be detected"
+    );
+    assert!(!env_res.sanitized_text.contains(&db_pw));
+
+    let env_quoted_cmd = format!("{}=\"{}\" ./migrate", "DB_PASSWORD", quoted_space_pw);
+    let env_quoted_res = engine.scan_and_sanitize(&env_quoted_cmd);
+    assert!(
+        env_quoted_res.has_secret,
+        "quoted DB_PASSWORD with space and ! must be detected"
+    );
+    assert!(!env_quoted_res.sanitized_text.contains(&quoted_space_pw));
+
+    // Interactive prompt flag (-p without inline password), $VAR, and placeholders must not false-flag
+    assert!(!engine.scan_and_sanitize("mysql -u root -p mydb").has_secret);
+    assert!(
+        !engine
+            .scan_and_sanitize("mysql -u root -p$MYSQL_PWD mydb")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=$MY_SECRET ./migrate")
+            .has_secret
+    );
+    assert!(!engine.scan_and_sanitize("DB_PASSWORD=changeme").has_secret);
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=your_password_here")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=placeholder123")
+            .has_secret
+    );
+}
+
+#[test]
+fn test_audit_history_masks_secrets_by_default_and_doctor_is_honest() {
+    let dir = temp_dir("audit_history_mask");
+    let hist_path = dir.join(".bash_history");
+    let secret = ["sk-proj-", "MaskAuditHistory99887766554433221100"].concat();
+    fs::write(&hist_path, format!("export OPENAI_API_KEY={}\n", secret)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_secretguard");
+    let audit_out = std::process::Command::new(bin)
+        .args(["audit", "history", &hist_path.to_string_lossy()])
+        .output()
+        .expect("run secretguard audit history");
+    assert!(audit_out.status.success());
+    let audit_stdout = String::from_utf8_lossy(&audit_out.stdout);
+    assert!(
+        audit_stdout.contains("Redacted:"),
+        "audit history must show redacted preview: {audit_stdout}"
+    );
+    assert!(
+        !audit_stdout.contains("Original:"),
+        "audit history must not print Original: line by default: {audit_stdout}"
+    );
+    assert!(
+        !audit_stdout.contains(&secret),
+        "audit history must never print raw secret on stdout"
+    );
+
+    let clean_home = dir.join("clean_home");
+    fs::create_dir_all(&clean_home).unwrap();
+    let doctor_out = std::process::Command::new(bin)
+        .arg("doctor")
+        .env("HOME", &clean_home)
+        .env("USERPROFILE", &clean_home)
+        .env_remove("SECRETGUARD_HOOK_ACTIVE")
+        .output()
+        .expect("run secretguard doctor");
+    assert!(doctor_out.status.success());
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(
+        !doctor_stdout.contains("100% operational"),
+        "doctor must not claim 100% operational when no hook is installed: {doctor_stdout}"
+    );
+    assert!(
+        doctor_stdout.contains("NO interactive shell hook is loaded"),
+        "doctor must report missing shell hook plainly: {doctor_stdout}"
+    );
+
+    // Hook configured in ~/.bashrc, but NOT loaded in current shell
+    fs::write(
+        clean_home.join(".bashrc"),
+        "eval \"$(secretguard hook bash)\"\n",
+    )
+    .unwrap();
+    let doctor_cfg_only = std::process::Command::new(bin)
+        .arg("doctor")
+        .env("HOME", &clean_home)
+        .env("USERPROFILE", &clean_home)
+        .env_remove("SECRETGUARD_HOOK_ACTIVE")
+        .output()
+        .expect("run secretguard doctor config-only");
+    assert!(doctor_cfg_only.status.success());
+    let doctor_cfg_stdout = String::from_utf8_lossy(&doctor_cfg_only.stdout);
+    assert!(
+        doctor_cfg_stdout.contains("NOT loaded in current shell"),
+        "doctor must not claim hook is active when only configured in rc file: {doctor_cfg_stdout}"
+    );
+
+    // Hook loaded in current shell
+    let doctor_loaded = std::process::Command::new(bin)
+        .arg("doctor")
+        .env("HOME", &clean_home)
+        .env("USERPROFILE", &clean_home)
+        .env("SECRETGUARD_HOOK_ACTIVE", "bash")
+        .output()
+        .expect("run secretguard doctor loaded");
+    assert!(doctor_loaded.status.success());
+    let doctor_loaded_stdout = String::from_utf8_lossy(&doctor_loaded.stdout);
+    assert!(
+        doctor_loaded_stdout.contains("Loaded in current shell (bash)"),
+        "doctor must report loaded hook when active: {doctor_loaded_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
