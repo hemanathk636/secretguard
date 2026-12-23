@@ -580,12 +580,23 @@ impl AgentSessionManager {
         store.sessions.len()
     }
 
-    /// Returns non-secret summaries of all active sessions (never exposes `session_id`).
+    /// Returns non-secret summaries of all currently active (non-expired, non-idle-timed-out)
+    /// sessions without mutating session state (never exposes `session_id`).
     pub fn active_session_summaries(&self) -> Vec<AgentSessionSummary> {
         let Ok(store) = self.store.lock() else {
             return Vec::new();
         };
-        store.sessions.values().map(AgentSession::summary).collect()
+        let now = Instant::now();
+        store
+            .sessions
+            .values()
+            .filter(|s| {
+                matches!(s.state, AgentSessionState::Active)
+                    && now < s.expires_at
+                    && now.saturating_duration_since(s.last_active_at) <= s.idle_timeout
+            })
+            .map(AgentSession::summary)
+            .collect()
     }
 
     /// Returns the set of fingerprints for currently active (non-expired, non-idle-timed-out) sessions.
