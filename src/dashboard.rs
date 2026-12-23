@@ -51,6 +51,7 @@ pub struct DashboardAuthConfig {
     pub vault_path: Option<PathBuf>,
     pub lifecycle_path: Option<PathBuf>,
     pub agent_sessions: Option<Arc<crate::agent_session::AgentSessionManager>>,
+    pub tool_auth: Option<Arc<crate::tool_auth::ToolAuthorizationEngine>>,
 }
 
 impl std::fmt::Debug for DashboardAuthConfig {
@@ -64,6 +65,7 @@ impl std::fmt::Debug for DashboardAuthConfig {
             .field("vault_path", &self.vault_path)
             .field("lifecycle_path", &self.lifecycle_path)
             .field("agent_sessions_attached", &self.agent_sessions.is_some())
+            .field("tool_auth_attached", &self.tool_auth.is_some())
             .finish()
     }
 }
@@ -82,6 +84,7 @@ impl Default for DashboardAuthConfig {
             vault_path: None,
             lifecycle_path: None,
             agent_sessions: None,
+            tool_auth: None,
         }
     }
 }
@@ -265,12 +268,101 @@ pub struct AgentCommandCenterDTO {
     pub audit: AuditIntegrityDTO,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyTelemetryState {
+    Available,
+    DefaultStandalone,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionCapabilityViewDTO {
+    pub allow_file_read: bool,
+    pub allow_file_write: bool,
+    pub allow_network_egress: bool,
+    pub allow_private_network: bool,
+    pub allowed_shell_programs: Vec<String>,
+    pub approval_required_shell_programs: Vec<String>,
+    pub allowed_network_domains: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct ExplicitDenyCountsDTO {
+    pub domains: usize,
+    pub programs: usize,
+    pub paths: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolPolicyPostureDTO {
+    pub policy_state: PolicyTelemetryState,
+    pub sanitized_error: Option<&'static str>,
+    pub default_capability: Option<SessionCapabilityViewDTO>,
+    pub session_capability_count: usize,
+    pub max_session_capabilities: usize,
+    pub explicit_deny_counts: ExplicitDenyCountsDTO,
+    pub audit_failure_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpToolCatalogEntryDTO {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub auth_required: bool,
+    pub purpose: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct ToolCategoryCountsDTO {
+    pub file_read: usize,
+    pub file_write: usize,
+    pub shell_exec: usize,
+    pub network_egress: usize,
+    pub other_mcp: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct McpDecisionCountsDTO {
+    pub total_verified_tool_events: usize,
+    pub allowed: usize,
+    pub denied: usize,
+    pub approval_required: usize,
+    pub other: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpToolEventDTO {
+    pub sequence_number: u64,
+    pub timestamp_epoch_secs: u64,
+    pub category: String,
+    pub requester_type: &'static str,
+    pub requester_name: String,
+    pub decision: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpToolMonitoringDTO {
+    pub read_only_mode: bool,
+    pub checked_at_epoch_secs: u64,
+    pub tool_policy_attached: bool,
+    pub connectivity_mode: &'static str,
+    pub connectivity_note: &'static str,
+    pub policy_posture: ToolPolicyPostureDTO,
+    pub registered_tools: Vec<McpToolCatalogEntryDTO>,
+    pub decision_counts: McpDecisionCountsDTO,
+    pub category_breakdown: ToolCategoryCountsDTO,
+    pub recent_tool_events: Vec<McpToolEventDTO>,
+    pub audit: AuditIntegrityDTO,
+}
+
 #[derive(Clone)]
 struct DashboardDataSources {
     audit_ledger_path: Option<PathBuf>,
     vault_path: Option<PathBuf>,
     lifecycle_path: Option<PathBuf>,
     agent_sessions: Option<Arc<crate::agent_session::AgentSessionManager>>,
+    tool_auth: Option<Arc<crate::tool_auth::ToolAuthorizationEngine>>,
 }
 
 fn current_epoch_secs() -> u64 {
@@ -812,6 +904,256 @@ pub fn get_safe_agent_command_center(
     }
 }
 
+fn capability_to_dto(cap: &crate::tool_auth::SessionCapability) -> SessionCapabilityViewDTO {
+    const MAX_LIST_ITEMS: usize = 32;
+    SessionCapabilityViewDTO {
+        allow_file_read: cap.allow_file_read,
+        allow_file_write: cap.allow_file_write,
+        allow_network_egress: cap.allow_network_egress,
+        allow_private_network: cap.allow_private_network,
+        allowed_shell_programs: cap
+            .allowed_shell_programs
+            .iter()
+            .take(MAX_LIST_ITEMS)
+            .cloned()
+            .collect(),
+        approval_required_shell_programs: cap
+            .approval_required_shell_programs
+            .iter()
+            .take(MAX_LIST_ITEMS)
+            .cloned()
+            .collect(),
+        allowed_network_domains: cap
+            .allowed_network_domains
+            .iter()
+            .take(MAX_LIST_ITEMS)
+            .cloned()
+            .collect(),
+    }
+}
+
+fn extract_tool_auth_category(target_resource: &str) -> &'static str {
+    for token in target_resource.split_whitespace() {
+        if let Some(cat) = token.strip_prefix("cat=") {
+            return match cat {
+                "file_read" => "file_read",
+                "file_write" => "file_write",
+                "shell_exec" => "shell_exec",
+                "network_egress" => "network_egress",
+                _ => "mcp_call",
+            };
+        }
+    }
+    "mcp_call"
+}
+
+fn registered_mcp_tools_catalog() -> Vec<McpToolCatalogEntryDTO> {
+    vec![
+        McpToolCatalogEntryDTO {
+            name: "authorize_tool_action",
+            category: "tool_authorization",
+            auth_required: true,
+            purpose: "Mediates file_read, file_write, shell_exec, and network_egress against session capabilities.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "authorize_operation",
+            category: "policy_mediation",
+            auth_required: true,
+            purpose: "Mediates and authorizes an operation or API access request before execution.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "execute_delegated_call",
+            category: "delegated_broker",
+            auth_required: true,
+            purpose: "Executes an authorized HTTP API call in-memory without returning raw secrets.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "inspect_call_safety",
+            category: "firewall_inspection",
+            auth_required: true,
+            purpose: "Inspects tool arguments and responses for prompt injections, leaks, and exfiltration.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "get_security_posture",
+            category: "posture_telemetry",
+            auth_required: true,
+            purpose: "Returns active runtime zero-trust policies, trust tier assessment, and audit integrity.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "scan_secrets",
+            category: "secret_scanning",
+            auth_required: true,
+            purpose: "Scans input text or code for exposed API keys, tokens, private keys, or passwords.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "redact_secrets",
+            category: "secret_redaction",
+            auth_required: true,
+            purpose: "Scans input text and redacts detected secrets with safe placeholders.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "mock_secrets",
+            category: "secret_mocking",
+            auth_required: true,
+            purpose: "Replaces detected secrets with format-preserving synthetic dummy tokens.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "scan_path",
+            category: "workspace_scanning",
+            auth_required: true,
+            purpose: "Scans a local file or directory path under file_read capability mediation.",
+        },
+        McpToolCatalogEntryDTO {
+            name: "eval_firewall_policy",
+            category: "firewall_policy",
+            auth_required: true,
+            purpose: "Evaluates proposed agent commands against destructive-command and injection policies.",
+        },
+    ]
+}
+
+pub fn get_safe_mcp_tool_monitoring(
+    audit_path: Option<&Path>,
+    tool_auth: Option<&crate::tool_auth::ToolAuthorizationEngine>,
+) -> McpToolMonitoringDTO {
+    const MAX_RECENT_TOOL_EVENTS: usize = 25;
+    let checked_at = current_epoch_secs();
+
+    let (tool_policy_attached, connectivity_mode, connectivity_note, policy_posture) = if let Some(
+        engine,
+    ) =
+        tool_auth
+    {
+        let audit_failure_count = engine.audit_failure_count();
+        let posture = match engine.policy().read() {
+            Ok(policy) => ToolPolicyPostureDTO {
+                policy_state: PolicyTelemetryState::Available,
+                sanitized_error: None,
+                default_capability: Some(capability_to_dto(&policy.default_capability)),
+                session_capability_count: policy.session_capabilities.len(),
+                max_session_capabilities: crate::tool_auth::MAX_SESSION_CAPABILITIES,
+                explicit_deny_counts: ExplicitDenyCountsDTO {
+                    domains: policy.explicit_deny_domains.len(),
+                    programs: policy.explicit_deny_programs.len(),
+                    paths: policy.explicit_deny_paths.len(),
+                },
+                audit_failure_count,
+            },
+            Err(_) => ToolPolicyPostureDTO {
+                // Fail-closed: never treat a poisoned policy lock as a permissive or default profile.
+                policy_state: PolicyTelemetryState::Unavailable,
+                sanitized_error: Some("Tool authorization policy lock is poisoned (unavailable)."),
+                default_capability: None,
+                session_capability_count: 0,
+                max_session_capabilities: crate::tool_auth::MAX_SESSION_CAPABILITIES,
+                explicit_deny_counts: ExplicitDenyCountsDTO::default(),
+                audit_failure_count,
+            },
+        };
+        (
+            true,
+            "attached_broker",
+            "Live ToolAuthorizationEngine policy telemetry attached (read-only view).",
+            posture,
+        )
+    } else {
+        let default_cap = crate::tool_auth::SessionCapability::default();
+        (
+                false,
+                "standalone_cli",
+                "Standalone CLI dashboard: MCP servers run per-process; showing deny-by-default baseline.",
+                ToolPolicyPostureDTO {
+                    policy_state: PolicyTelemetryState::DefaultStandalone,
+                    sanitized_error: None,
+                    default_capability: Some(capability_to_dto(&default_cap)),
+                    session_capability_count: 0,
+                    max_session_capabilities: crate::tool_auth::MAX_SESSION_CAPABILITIES,
+                    explicit_deny_counts: ExplicitDenyCountsDTO::default(),
+                    audit_failure_count: 0,
+                },
+            )
+    };
+
+    let (audit, verified_records) = probe_verified_audit_ledger(audit_path);
+    let mut decision_counts = McpDecisionCountsDTO::default();
+    let mut category_breakdown = ToolCategoryCountsDTO::default();
+    let mut recent_tool_events = Vec::new();
+
+    if let Some(records) = verified_records {
+        let tool_records: Vec<&crate::audit::AuditRecord> = records
+            .iter()
+            .filter(|rec| {
+                rec.operation == "mcp:call"
+                    || matches!(
+                        rec.requester_type,
+                        crate::identity::RequesterType::McpServer
+                    )
+            })
+            .collect();
+
+        decision_counts.total_verified_tool_events = tool_records.len();
+        for rec in &tool_records {
+            if rec.decision == "AllowDelegated" || rec.decision == "AllowPrivileged" {
+                decision_counts.allowed += 1;
+            } else if rec.decision.starts_with("Deny") {
+                decision_counts.denied += 1;
+            } else if rec.decision.starts_with("RequireHumanApproval") {
+                decision_counts.approval_required += 1;
+            } else {
+                decision_counts.other += 1;
+            }
+
+            let cat = if rec.operation == "mcp:call" {
+                extract_tool_auth_category(&rec.target_resource)
+            } else {
+                "mcp_call"
+            };
+            match cat {
+                "file_read" => category_breakdown.file_read += 1,
+                "file_write" => category_breakdown.file_write += 1,
+                "shell_exec" => category_breakdown.shell_exec += 1,
+                "network_egress" => category_breakdown.network_egress += 1,
+                _ => category_breakdown.other_mcp += 1,
+            }
+        }
+
+        recent_tool_events = tool_records
+            .iter()
+            .rev()
+            .take(MAX_RECENT_TOOL_EVENTS)
+            .map(|rec| {
+                let category = if rec.operation == "mcp:call" {
+                    extract_tool_auth_category(&rec.target_resource)
+                } else {
+                    "mcp_call"
+                };
+                McpToolEventDTO {
+                    sequence_number: rec.sequence_number,
+                    timestamp_epoch_secs: rec.timestamp_epoch_secs,
+                    category: category.to_string(),
+                    requester_type: requester_type_label(rec.requester_type),
+                    requester_name: rec.requester_name.clone(),
+                    decision: rec.decision.clone(),
+                }
+            })
+            .collect();
+    }
+
+    McpToolMonitoringDTO {
+        read_only_mode: true,
+        checked_at_epoch_secs: checked_at,
+        tool_policy_attached,
+        connectivity_mode,
+        connectivity_note,
+        policy_posture,
+        registered_tools: registered_mcp_tools_catalog(),
+        decision_counts,
+        category_breakdown,
+        recent_tool_events,
+        audit,
+    }
+}
+
 pub fn get_safe_dashboard_status(
     engine: &SecretGuardEngine,
     audit_path: Option<&Path>,
@@ -1129,6 +1471,7 @@ impl DashboardServer {
             vault_path: config.vault_path.clone(),
             lifecycle_path: config.lifecycle_path.clone(),
             agent_sessions: config.agent_sessions.clone(),
+            tool_auth: config.tool_auth.clone(),
         };
         let bootstrap_token = generate_random_hex_256();
         let auth_state = Arc::new(Mutex::new(AuthState::new(config, &bootstrap_token)));
@@ -1965,6 +2308,35 @@ fn handle_connection(
             "application/json; charset=utf-8",
             json_body.as_bytes(),
         );
+    } else if req.method == "GET" && req.path == "/api/mcp/overview" {
+        if !require_authenticated_session(&req, auth_state, &mut stream) {
+            return;
+        }
+
+        let mcp_dto = get_safe_mcp_tool_monitoring(
+            data_sources.audit_ledger_path.as_deref(),
+            data_sources.tool_auth.as_deref(),
+        );
+        let json_body = match serde_json::to_string(&mcp_dto) {
+            Ok(s) => s,
+            Err(_) => {
+                write_error_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    "Failed to serialize MCP monitoring overview",
+                );
+                return;
+            }
+        };
+
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            json_body.as_bytes(),
+        );
     } else if req.method == "POST" && req.path == "/api/scan" {
         let sid = match extract_session_cookie(&req) {
             Ok(Some(s)) => s,
@@ -2222,7 +2594,7 @@ const DASHBOARD_HTML: &str = concat!(
             <button id="tab-overview" class="nav-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-view="overview">Overview</button>
             <button id="tab-secrets" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-secrets" data-view="secrets" data-phase="Phase 24" data-title="Secret Intelligence Center">Secret Intelligence</button>
             <button id="tab-agents" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-agents" data-view="agents" data-phase="Phase 25" data-title="AI Agent Command Center">AI Agents</button>
-            <button id="tab-mcp" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="mcp" data-phase="Phase 26" data-title="MCP &amp; Tool Monitoring">MCP &amp; Tools<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-mcp" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-mcp" data-view="mcp" data-phase="Phase 26" data-title="MCP &amp; Tool Monitoring">MCP &amp; Tools</button>
             <button id="tab-firewall" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="firewall" data-phase="Phase 27" data-title="Firewall &amp; OpenShell Control Center">Firewall &amp; OpenShell<span class="nav-badge-planned">Planned</span></button>
             <button id="tab-audit" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="audit" data-phase="Phase 28" data-title="Audit &amp; Investigation Center">Audit &amp; Investigation<span class="nav-badge-planned">Planned</span></button>
             <button id="tab-policy" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="policy" data-phase="Phase 29" data-title="Policy &amp; Configuration Center">Policy &amp; Config<span class="nav-badge-planned">Planned</span></button>
@@ -2541,7 +2913,86 @@ const DASHBOARD_HTML: &str = concat!(
                 </div>
             </section>
 
-            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-mcp">
+            <section id="panel-mcp" class="secrets-panel" role="tabpanel" aria-labelledby="tab-mcp">
+                <div class="posture-hero">
+                    <div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-bottom:6px;">
+                            <h2 style="font-size:18px; font-weight:700;">MCP &amp; Tool Monitoring</h2>
+                            <span class="posture-badge" id="mcp-mode-badge">LOCKED</span>
+                        </div>
+                        <p id="mcp-connectivity-note" style="font-size:12px; color:var(--text-muted);">Awaiting authenticated MCP policy and audit telemetry...</p>
+                    </div>
+                    <div class="posture-meta">
+                        <span>Registered Tools: <strong id="mcp-tools-count">--</strong></span>
+                        <span>Last Checked: <strong id="mcp-checked-at">--</strong></span>
+                    </div>
+                </div>
+
+                <div class="intel-grid">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Tool Authorization Decisions</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Verified Audit</span>
+                        </div>
+                        <div class="kv-list" id="mcp-decisions-kv">
+                            <div class="kv-row"><span class="kv-label">Verified Tool Events</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Allowed</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Denied / Blocked</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Approval Required</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Tool Category Breakdown</span>
+                            <span style="font-size:11px; color:var(--text-muted);">ToolAction Scope</span>
+                        </div>
+                        <div class="kv-list" id="mcp-categories-kv">
+                            <div class="kv-row"><span class="kv-label">File Read</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">File Write</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Shell Exec</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Network Egress / Other</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Capability Profile &amp; Deny Posture</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Configured Policy</span>
+                        </div>
+                        <div class="kv-list" id="mcp-policy-kv">
+                            <div class="kv-row"><span class="kv-label">Policy State</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Default Permissions</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Overrides / Explicit Denies</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Engine Audit Failures</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="main-layout">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Registered MCP Tools (Static Catalog)</span>
+                            <span style="font-size:11px; color:var(--text-muted);" id="mcp-tools-meta">--</span>
+                        </div>
+                        <div class="feed-list" id="mcp-tools-list">
+                            <div class="feed-item">Awaiting authentication...</div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Tool Authorization Timeline</span>
+                            <span style="font-size:11px; color:var(--text-muted);" id="mcp-activity-meta">Latest 25 Verified</span>
+                        </div>
+                        <div class="feed-list" id="mcp-activity-list">
+                            <div class="feed-item">Awaiting authentication...</div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-firewall">
                 <div class="planned-badge" id="planned-phase-badge">Planned / Not Yet Connected</div>
                 <h2 id="planned-panel-title" style="font-size:18px; margin-bottom:8px;">Planned View</h2>
                 <p id="planned-panel-desc" style="font-size:13px; color:var(--text-muted);">This Stage 4 view is planned and not yet connected to a backend endpoint. No fabricated telemetry is displayed.</p>
@@ -2600,6 +3051,10 @@ function syncAutoRefresh() {
             const agentsPanel = document.getElementById('panel-agents');
             if (agentsPanel && agentsPanel.style.display === 'block') {
                 loadAgentsOverview();
+            }
+            const mcpPanel = document.getElementById('panel-mcp');
+            if (mcpPanel && mcpPanel.style.display === 'block') {
+                loadMcpOverview();
             }
         }
     }, AUTO_REFRESH_INTERVAL_MS);
@@ -2878,6 +3333,62 @@ function clearDashboardData() {
         item.className = 'feed-item';
         item.textContent = 'Awaiting authentication...';
         agentsActList.replaceChildren(item);
+    }
+    const mcpBadge = document.getElementById('mcp-mode-badge');
+    if (mcpBadge) {
+        mcpBadge.className = 'posture-badge';
+        mcpBadge.textContent = 'LOCKED';
+    }
+    const mcpNote = document.getElementById('mcp-connectivity-note');
+    if (mcpNote) mcpNote.textContent = 'Awaiting authenticated MCP policy and audit telemetry...';
+    const mcpCount = document.getElementById('mcp-tools-count');
+    if (mcpCount) mcpCount.textContent = '--';
+    const mcpChecked = document.getElementById('mcp-checked-at');
+    if (mcpChecked) mcpChecked.textContent = '--';
+    const mcpDec = document.getElementById('mcp-decisions-kv');
+    if (mcpDec) {
+        mcpDec.replaceChildren(
+            makeKvRow('Verified Tool Events', '--'),
+            makeKvRow('Allowed', '--'),
+            makeKvRow('Denied / Blocked', '--'),
+            makeKvRow('Approval Required', '--')
+        );
+    }
+    const mcpCat = document.getElementById('mcp-categories-kv');
+    if (mcpCat) {
+        mcpCat.replaceChildren(
+            makeKvRow('File Read', '--'),
+            makeKvRow('File Write', '--'),
+            makeKvRow('Shell Exec', '--'),
+            makeKvRow('Network Egress / Other', '--')
+        );
+    }
+    const mcpPol = document.getElementById('mcp-policy-kv');
+    if (mcpPol) {
+        mcpPol.replaceChildren(
+            makeKvRow('Policy State', '--'),
+            makeKvRow('Default Permissions', '--'),
+            makeKvRow('Overrides / Explicit Denies', '--'),
+            makeKvRow('Engine Audit Failures', '--')
+        );
+    }
+    const mcpToolsMeta = document.getElementById('mcp-tools-meta');
+    if (mcpToolsMeta) mcpToolsMeta.textContent = '--';
+    const mcpToolsList = document.getElementById('mcp-tools-list');
+    if (mcpToolsList) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.textContent = 'Awaiting authentication...';
+        mcpToolsList.replaceChildren(item);
+    }
+    const mcpActMeta = document.getElementById('mcp-activity-meta');
+    if (mcpActMeta) mcpActMeta.textContent = 'Latest 25 Verified';
+    const mcpActList = document.getElementById('mcp-activity-list');
+    if (mcpActList) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.textContent = 'Awaiting authentication...';
+        mcpActList.replaceChildren(item);
     }
 }
 
@@ -3394,6 +3905,167 @@ async function loadAgentsOverview() {
     renderAgentsOverview(res.data);
 }
 
+function renderMcpOverview(data) {
+    if (!data) return;
+    if (data.audit) {
+        renderAuditState(data.audit);
+    }
+    const badge = document.getElementById('mcp-mode-badge');
+    const policyPosture = data.policy_posture || {};
+    const policyUnavailable = policyPosture.policy_state === 'unavailable';
+    if (badge) {
+        if (policyUnavailable) {
+            badge.className = 'posture-badge posture-critical';
+            badge.textContent = 'POLICY LOCK POISONED';
+        } else if (data.tool_policy_attached) {
+            badge.className = 'posture-badge posture-healthy';
+            badge.textContent = 'ATTACHED POLICY';
+        } else {
+            badge.className = 'posture-badge posture-degraded';
+            badge.textContent = 'STANDALONE CLI';
+        }
+    }
+    const note = document.getElementById('mcp-connectivity-note');
+    if (note) {
+        note.textContent = policyUnavailable && policyPosture.sanitized_error
+            ? String(policyPosture.sanitized_error)
+            : String(data.connectivity_note || '');
+    }
+    const tools = Array.isArray(data.registered_tools) ? data.registered_tools : [];
+    const toolsCountEl = document.getElementById('mcp-tools-count');
+    if (toolsCountEl) toolsCountEl.textContent = String(tools.length) + ' cataloged';
+    const checkedEl = document.getElementById('mcp-checked-at');
+    if (checkedEl) checkedEl.textContent = formatEpoch(data.checked_at_epoch_secs);
+
+    const auditVerified = data.audit && data.audit.state === 'verified';
+    const decKv = document.getElementById('mcp-decisions-kv');
+    if (decKv && data.decision_counts) {
+        const d = data.decision_counts;
+        if (auditVerified) {
+            decKv.replaceChildren(
+                makeKvRow('Verified Tool Events', String(d.total_verified_tool_events || 0)),
+                makeKvRow('Allowed', String(d.allowed || 0)),
+                makeKvRow('Denied / Blocked', String(d.denied || 0)),
+                makeKvRow('Approval Required / Other', String(d.approval_required || 0) + ' / ' + String(d.other || 0))
+            );
+        } else {
+            const stateLabel = data.audit && data.audit.state ? String(data.audit.state).toUpperCase() : 'UNAVAILABLE';
+            decKv.replaceChildren(
+                makeKvRow('Audit State', stateLabel),
+                makeKvRow('Allowed', 'Suppressed (unverified)'),
+                makeKvRow('Denied / Blocked', 'Suppressed (unverified)'),
+                makeKvRow('Diagnostic', data.audit && data.audit.sanitized_error ? String(data.audit.sanitized_error) : 'No verified ledger')
+            );
+        }
+    }
+
+    const catKv = document.getElementById('mcp-categories-kv');
+    if (catKv && data.category_breakdown) {
+        if (auditVerified) {
+            const c = data.category_breakdown;
+            catKv.replaceChildren(
+                makeKvRow('File Read', String(c.file_read || 0)),
+                makeKvRow('File Write', String(c.file_write || 0)),
+                makeKvRow('Shell Exec', String(c.shell_exec || 0)),
+                makeKvRow('Network Egress / Other', String(c.network_egress || 0) + ' / ' + String(c.other_mcp || 0))
+            );
+        } else {
+            catKv.replaceChildren(
+                makeKvRow('File Read', 'Suppressed (unverified)'),
+                makeKvRow('File Write', 'Suppressed (unverified)'),
+                makeKvRow('Shell Exec', 'Suppressed (unverified)'),
+                makeKvRow('Network Egress / Other', 'Suppressed (unverified)')
+            );
+        }
+    }
+
+    const polKv = document.getElementById('mcp-policy-kv');
+    if (polKv) {
+        const stateText = policyUnavailable
+            ? 'UNAVAILABLE (lock poisoned)'
+            : (policyPosture.policy_state === 'available' ? 'AVAILABLE (attached)' : 'DEFAULT (standalone deny-by-default)');
+        let permText = 'Unavailable (fail-closed)';
+        if (!policyUnavailable && policyPosture.default_capability) {
+            const cap = policyPosture.default_capability;
+            permText = 'read:' + (cap.allow_file_read ? 'allow' : 'deny')
+                + ' • write:' + (cap.allow_file_write ? 'allow' : 'deny')
+                + ' • net:' + (cap.allow_network_egress ? 'allow' : 'deny')
+                + ' • privNet:' + (cap.allow_private_network ? 'allow' : 'deny');
+        }
+        const denies = policyPosture.explicit_deny_counts || {};
+        const overridesText = policyUnavailable
+            ? 'Unavailable'
+            : String(policyPosture.session_capability_count || 0) + '/' + String(policyPosture.max_session_capabilities || 0)
+                + ' overrides • ' + String(denies.domains || 0) + 'd/' + String(denies.programs || 0) + 'p/' + String(denies.paths || 0) + 'path denies';
+        polKv.replaceChildren(
+            makeKvRow('Policy State', stateText),
+            makeKvRow('Default Permissions', permText),
+            makeKvRow('Overrides / Explicit Denies', overridesText),
+            makeKvRow('Engine Audit Failures', String(policyPosture.audit_failure_count || 0) + ' (separate from ledger integrity)')
+        );
+    }
+
+    const toolsMeta = document.getElementById('mcp-tools-meta');
+    const toolsList = document.getElementById('mcp-tools-list');
+    if (toolsMeta) {
+        toolsMeta.textContent = String(tools.length) + ' tools (static metadata, not invocation proof)';
+    }
+    if (toolsList) {
+        if (tools.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'feed-item';
+            empty.textContent = 'No MCP tools registered.';
+            toolsList.replaceChildren(empty);
+        } else {
+            const nodes = tools.map((t) => {
+                const item = document.createElement('div');
+                item.className = 'feed-item';
+                item.textContent = String(t.name || '') + ' [' + String(t.category || '') + '] • ' + (t.auth_required ? 'Auth required' : 'Public') + ' — ' + String(t.purpose || '');
+                return item;
+            });
+            toolsList.replaceChildren(...nodes);
+        }
+    }
+
+    const actMeta = document.getElementById('mcp-activity-meta');
+    const actList = document.getElementById('mcp-activity-list');
+    const events = Array.isArray(data.recent_tool_events) ? data.recent_tool_events : [];
+    if (actMeta) {
+        actMeta.textContent = auditVerified ? (String(events.length) + ' shown') : 'Suppressed';
+    }
+    if (actList) {
+        if (!auditVerified) {
+            const warn = document.createElement('div');
+            warn.className = (data.audit && data.audit.state === 'integrity_failure') ? 'feed-item feed-crit' : 'feed-item feed-warn';
+            warn.textContent = (data.audit && data.audit.sanitized_error) ? String(data.audit.sanitized_error) : 'Audit ledger unverified; tool activity suppressed.';
+            actList.replaceChildren(warn);
+        } else if (events.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'feed-item';
+            empty.textContent = 'No verified MCP or tool authorization events recorded.';
+            actList.replaceChildren(empty);
+        } else {
+            const nodes = events.map((ev) => {
+                const item = document.createElement('div');
+                const decUpper = String(ev.decision || '').toUpperCase();
+                item.className = decUpper.includes('ALLOW') ? 'feed-item feed-ok' : (decUpper.includes('DENY') || decUpper.includes('BLOCK') ? 'feed-item feed-crit' : 'feed-item feed-warn');
+                item.textContent = '#' + String(ev.sequence_number || 0) + ' [' + formatEpoch(ev.timestamp_epoch_secs) + '] ' + String(ev.requester_name || '') + ' (' + String(ev.requester_type || '') + ') • ' + String(ev.category || '') + ' -> ' + String(ev.decision || '');
+                return item;
+            });
+            actList.replaceChildren(...nodes);
+        }
+    }
+}
+
+async function loadMcpOverview() {
+    if (!csrfToken) return;
+    const requestEpoch = authEpoch;
+    const res = await apiRequest('/api/mcp/overview');
+    if (!csrfToken || requestEpoch !== authEpoch) return;
+    if (res.skipped || !res.ok || !res.data) return;
+    renderMcpOverview(res.data);
+}
+
 async function evaluateScanInput(inputId, outputId) {
     const inputEl = document.getElementById(inputId);
     const outputBox = document.getElementById(outputId);
@@ -3485,29 +4157,41 @@ function selectView(tabBtn) {
     const overview = document.getElementById('panel-overview');
     const secrets = document.getElementById('panel-secrets');
     const agents = document.getElementById('panel-agents');
+    const mcp = document.getElementById('panel-mcp');
     const planned = document.getElementById('panel-planned');
     const view = tabBtn.getAttribute('data-view');
     if (view === 'overview') {
         if (overview) overview.style.display = 'block';
         if (secrets) secrets.style.display = 'none';
         if (agents) agents.style.display = 'none';
+        if (mcp) mcp.style.display = 'none';
         if (planned) planned.style.display = 'none';
     } else if (view === 'secrets') {
         if (overview) overview.style.display = 'none';
         if (secrets) secrets.style.display = 'block';
         if (agents) agents.style.display = 'none';
+        if (mcp) mcp.style.display = 'none';
         if (planned) planned.style.display = 'none';
         loadSecretsIntelligence();
     } else if (view === 'agents') {
         if (overview) overview.style.display = 'none';
         if (secrets) secrets.style.display = 'none';
         if (agents) agents.style.display = 'block';
+        if (mcp) mcp.style.display = 'none';
         if (planned) planned.style.display = 'none';
         loadAgentsOverview();
+    } else if (view === 'mcp') {
+        if (overview) overview.style.display = 'none';
+        if (secrets) secrets.style.display = 'none';
+        if (agents) agents.style.display = 'none';
+        if (mcp) mcp.style.display = 'block';
+        if (planned) planned.style.display = 'none';
+        loadMcpOverview();
     } else {
         if (overview) overview.style.display = 'none';
         if (secrets) secrets.style.display = 'none';
         if (agents) agents.style.display = 'none';
+        if (mcp) mcp.style.display = 'none';
         if (planned) {
             planned.setAttribute('aria-labelledby', tabBtn.id);
             const badge = document.getElementById('planned-phase-badge');
@@ -3595,6 +4279,10 @@ window.addEventListener('DOMContentLoaded', () => {
         const agentsPanel = document.getElementById('panel-agents');
         if (agentsPanel && agentsPanel.style.display === 'block') {
             loadAgentsOverview();
+        }
+        const mcpPanel = document.getElementById('panel-mcp');
+        if (mcpPanel && mcpPanel.style.display === 'block') {
+            loadMcpOverview();
         }
     });
     const autoToggle = document.getElementById('auto-refresh-toggle');
