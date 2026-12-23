@@ -2383,3 +2383,436 @@ fn test_phase23_clear_dashboard_resets_all_overview_intelligence_and_activity() 
 
     server.shutdown();
 }
+
+#[test]
+fn test_phase24_secrets_intelligence_auth_and_cross_origin_rejected() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_unauth, _, _) = send_raw_http(
+        port,
+        format!(
+            "GET /api/secrets/intelligence HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            port
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_unauth, 401);
+
+    let (sid, _) = bootstrap_session(&server);
+    let (code_cross, _, _) = send_raw_http(
+        port,
+        format!(
+            "GET /api/secrets/intelligence HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_cross, 403);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase24_secrets_intelligence_vault_header_and_sentinel_isolation() {
+    let dir = TempDirGuard::new("p24_intel");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let vault_path = dir.path().join("vault.enc");
+    let lifecycle_path = dir.path().join("lifecycle.json");
+    create_sample_audit_ledger(&ledger_path);
+
+    let hdr = secretguard::vault::VaultV4Header::new(true).to_bytes();
+    let sentinel_vault_secret = ["SYNTH", "_VAULT_PAYLOAD_", "887766"].concat();
+    let mut vault_bytes = hdr.to_vec();
+    vault_bytes.extend_from_slice(&[0u8; 28]);
+    vault_bytes.extend_from_slice(sentinel_vault_secret.as_bytes());
+    std::fs::write(&vault_path, &vault_bytes).unwrap();
+
+    let mut mgr = secretguard::lifecycle::LifecycleManager::new();
+    let sentinel_token = ["sk_live_", "sentinel_p24_", "9988776655"].concat();
+    mgr.register(
+        "SENSITIVE_CRED_NAME",
+        "acme_secret_provider",
+        &sentinel_token,
+    );
+    mgr.save(Some(&lifecycle_path)).unwrap();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        vault_path: Some(vault_path.clone()),
+        lifecycle_path: Some(lifecycle_path.clone()),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/secrets/intelligence HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    assert!(!body.contains(&sentinel_vault_secret));
+    assert!(!body.contains(&sentinel_token));
+    assert!(!body.contains("SENSITIVE_CRED_NAME"));
+    assert!(!body.contains("acme_secret_provider"));
+    assert!(!body.contains("fingerprint"));
+
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["read_only_mode"], true);
+    assert_eq!(parsed["vault_posture"]["available"], true);
+    assert_eq!(parsed["vault_posture"]["format_version"], "SGVAULT4");
+    assert_eq!(parsed["vault_posture"]["passphrase_protected"], true);
+    assert_eq!(parsed["lifecycle"]["available"], true);
+    assert_eq!(parsed["lifecycle"]["total_tracked"], 1);
+    assert_eq!(parsed["lifecycle"]["active_count"], 1);
+    assert_eq!(parsed["audit"]["state"], "verified");
+    assert!(parsed["rules"]["patterns_loaded"].as_u64().unwrap_or(0) > 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase24_secrets_intelligence_tampered_audit_and_immutability() {
+    let dir = TempDirGuard::new("p24_audit");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let vault_path = dir.path().join("vault.enc");
+    let lifecycle_path = dir.path().join("lifecycle.json");
+    create_sample_audit_ledger(&ledger_path);
+    std::fs::write(&vault_path, b"legacy_v3_bytes").unwrap();
+    let mgr = secretguard::lifecycle::LifecycleManager::new();
+    mgr.save(Some(&lifecycle_path)).unwrap();
+
+    // Tamper with the audit ledger so integrity verification must fail loudly
+    let mut ledger_text = std::fs::read_to_string(&ledger_path).unwrap();
+    ledger_text = ledger_text.replace("TEST_CRED_NAME", "TAMPERED_NAME");
+    std::fs::write(&ledger_path, &ledger_text).unwrap();
+
+    let before_ledger = std::fs::read(&ledger_path).unwrap();
+    let before_vault = std::fs::read(&vault_path).unwrap();
+    let before_lifecycle = std::fs::read(&lifecycle_path).unwrap();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        vault_path: Some(vault_path.clone()),
+        lifecycle_path: Some(lifecycle_path.clone()),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/secrets/intelligence HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["audit"]["state"], "integrity_failure");
+    assert_eq!(parsed["vault_posture"]["format_version"], "legacy-v3");
+
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before_ledger);
+    assert_eq!(std::fs::read(&vault_path).unwrap(), before_vault);
+    assert_eq!(std::fs::read(&lifecycle_path).unwrap(), before_lifecycle);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase24_secrets_panel_html_safe_dom_and_clear_dashboard_reset() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_html, _, html) = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_html, 200);
+    for id in [
+        "id=\"panel-secrets\"",
+        "id=\"secrets-vault-kv\"",
+        "id=\"secrets-lifecycle-kv\"",
+        "id=\"secrets-audit-kv\"",
+        "id=\"secrets-rules-list\"",
+        "id=\"secrets-sample-input\"",
+        "id=\"secrets-run-scan-btn\"",
+        "id=\"secrets-sandbox-output\"",
+    ] {
+        assert!(html.contains(id), "missing secrets panel element {id}");
+    }
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    assert!(js.contains("loadSecretsIntelligence"));
+    assert!(js.contains("renderSecretsIntelligence"));
+    assert!(js.contains("apiRequest('/api/secrets/intelligence')"));
+    assert!(js.contains("const secSampleInput = document.getElementById('secrets-sample-input');"));
+    assert!(js.contains("secSampleInput.value = '';"));
+    assert!(js.contains("if (secPanel && secPanel.style.display === 'block')"));
+    assert!(js.contains("renderAuditState(data.audit);"));
+    assert!(!js.contains("innerHTML"));
+    assert!(!js.contains("outerHTML"));
+    assert!(!js.contains("insertAdjacentHTML"));
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase24_vault_adversarial_headers_empty_missing_and_non_passphrase() {
+    let dir = TempDirGuard::new("p24_vault_adv");
+    let missing_vault = dir.path().join("does_not_exist.enc");
+    let empty_vault = dir.path().join("empty.enc");
+    let trunc_vault = dir.path().join("trunc_v4.enc");
+    let corrupt_kdf_vault = dir.path().join("corrupt_kdf_v4.enc");
+    let nopass_vault = dir.path().join("nopass_v4.enc");
+
+    std::fs::write(&empty_vault, b"").unwrap();
+    std::fs::write(&trunc_vault, b"SGVAULT4\x04\x01truncated").unwrap();
+
+    let mut corrupt_bytes = secretguard::vault::VaultV4Header::new(true)
+        .to_bytes()
+        .to_vec();
+    // Corrupt m_cost_kib (bytes 26..30) to u32::MAX
+    corrupt_bytes[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
+    corrupt_bytes.extend_from_slice(&[0u8; 28]);
+    std::fs::write(&corrupt_kdf_vault, &corrupt_bytes).unwrap();
+
+    let mut nopass_bytes = secretguard::vault::VaultV4Header::new(false)
+        .to_bytes()
+        .to_vec();
+    nopass_bytes.extend_from_slice(&[0u8; 28]);
+    std::fs::write(&nopass_vault, &nopass_bytes).unwrap();
+
+    let engine = SecretGuardEngine::new();
+    let v_missing = secretguard::dashboard::get_safe_vault_intelligence(Some(&missing_vault));
+    assert!(!v_missing.available);
+    assert_eq!(v_missing.format_version, "none");
+    assert_eq!(v_missing.passphrase_protected, None);
+
+    let v_empty = secretguard::dashboard::get_safe_vault_intelligence(Some(&empty_vault));
+    assert!(v_empty.available);
+    assert_eq!(v_empty.format_version, "empty");
+    assert_eq!(v_empty.passphrase_protected, None);
+
+    let v_trunc = secretguard::dashboard::get_safe_vault_intelligence(Some(&trunc_vault));
+    assert!(v_trunc.available);
+    assert_eq!(v_trunc.format_version, "v4-invalid-header");
+    assert_eq!(v_trunc.passphrase_protected, None);
+
+    let v_corrupt = secretguard::dashboard::get_safe_vault_intelligence(Some(&corrupt_kdf_vault));
+    assert!(v_corrupt.available);
+    assert_eq!(v_corrupt.format_version, "v4-invalid-header");
+    assert_eq!(v_corrupt.passphrase_protected, None);
+
+    let v_nopass = secretguard::dashboard::get_safe_vault_intelligence(Some(&nopass_vault));
+    assert!(v_nopass.available);
+    assert_eq!(v_nopass.format_version, "SGVAULT4");
+    assert_eq!(v_nopass.passphrase_protected, Some(false));
+
+    let intel = secretguard::dashboard::get_safe_secret_intelligence(
+        &engine,
+        None,
+        Some(&nopass_vault),
+        None,
+    );
+    assert_eq!(intel.vault_posture.format_version, "SGVAULT4");
+    assert_eq!(intel.vault_posture.passphrase_protected, Some(false));
+}
+
+#[test]
+fn test_phase24_lifecycle_all_five_states_oversized_malformed_and_zero_leak() {
+    let dir = TempDirGuard::new("p24_life_adv");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let lifecycle_path = dir.path().join("lifecycle.json");
+    create_sample_audit_ledger(&ledger_path);
+
+    let mut mgr = secretguard::lifecycle::LifecycleManager::new();
+    let tok_a = ["sk_live_", "p24_active_", "111122223333"].concat();
+    let tok_q = ["sk_live_", "p24_quar_", "444455556666"].concat();
+    let tok_r = ["sk_live_", "p24_rot_", "777788889999"].concat();
+    let tok_v = ["sk_live_", "p24_rev_", "000011112222"].concat();
+    let tok_e = ["sk_live_", "p24_exp_", "333344445555"].concat();
+
+    mgr.register("CRED_ACTIVE_SECRET", "prov_active", &tok_a);
+    mgr.register("CRED_QUAR_SECRET", "prov_quar", &tok_q);
+    mgr.register("CRED_ROT_SECRET", "prov_rot", &tok_r);
+    mgr.register("CRED_REV_SECRET", "prov_rev", &tok_v);
+    mgr.register("CRED_EXP_SECRET", "prov_exp", &tok_e);
+
+    mgr.quarantine_credential("CRED_QUAR_SECRET", "SENSITIVE_QUAR_REASON");
+    if let Some(rec) = mgr.credentials.get_mut("CRED_ROT_SECRET") {
+        rec.require_manual_rotation(
+            "https://internal.secret.example/rotate",
+            "SENSITIVE_ROT_INSTRUCTIONS",
+        );
+    }
+    if let Some(rec) = mgr.credentials.get_mut("CRED_REV_SECRET") {
+        rec.mark_revoked("SENSITIVE_REV_METHOD");
+    }
+    if let Some(rec) = mgr.credentials.get_mut("CRED_EXP_SECRET") {
+        rec.state = secretguard::lifecycle::CredentialState::Expired { expired_at: 12345 };
+    }
+    mgr.save(Some(&lifecycle_path)).unwrap();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        lifecycle_path: Some(lifecycle_path.clone()),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/secrets/intelligence HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    for forbidden in [
+        "CRED_ACTIVE_SECRET",
+        "CRED_QUAR_SECRET",
+        "CRED_ROT_SECRET",
+        "CRED_REV_SECRET",
+        "CRED_EXP_SECRET",
+        "prov_active",
+        "prov_quar",
+        "SENSITIVE_QUAR_REASON",
+        "internal.secret.example",
+        "SENSITIVE_ROT_INSTRUCTIONS",
+        "SENSITIVE_REV_METHOD",
+        "fingerprint",
+    ] {
+        assert!(!body.contains(forbidden), "leaked {forbidden}");
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["lifecycle"]["available"], true);
+    assert_eq!(parsed["lifecycle"]["status"], "available");
+    assert_eq!(parsed["lifecycle"]["total_tracked"], 5);
+    assert_eq!(parsed["lifecycle"]["active_count"], 1);
+    assert_eq!(parsed["lifecycle"]["quarantined_count"], 1);
+    assert_eq!(parsed["lifecycle"]["pending_rotation_count"], 1);
+    assert_eq!(parsed["lifecycle"]["revoked_count"], 1);
+    assert_eq!(parsed["lifecycle"]["expired_count"], 1);
+    server.shutdown();
+
+    // Malformed lifecycle.json must report status="error" (not not_initialized)
+    std::fs::write(&lifecycle_path, b"{not valid json").unwrap();
+    let mal = secretguard::dashboard::get_safe_lifecycle_summary(Some(&lifecycle_path));
+    assert!(!mal.available);
+    assert_eq!(mal.status, "error");
+    assert!(mal.sanitized_error.is_some());
+
+    // Oversized lifecycle.json (> MAX_LIFECYCLE_BYTES) must be rejected without truncation
+    let oversized = vec![b' '; (secretguard::lifecycle::MAX_LIFECYCLE_BYTES as usize) + 64];
+    std::fs::write(&lifecycle_path, &oversized).unwrap();
+    let over = secretguard::dashboard::get_safe_lifecycle_summary(Some(&lifecycle_path));
+    assert!(!over.available);
+    assert_eq!(over.status, "error");
+    assert_eq!(
+        over.sanitized_error,
+        Some("Lifecycle store exceeds maximum size limit")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_phase24_symlinked_vault_and_lifecycle_fail_closed() {
+    let dir = TempDirGuard::new("p24_symlink");
+    let real_target = dir.path().join("real_target.json");
+    std::fs::write(&real_target, b"{}").unwrap();
+
+    let symlink_vault = dir.path().join("vault_link.enc");
+    let dangling_life = dir.path().join("lifecycle_dangling.json");
+    std::os::unix::fs::symlink(&real_target, &symlink_vault).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("missing_target.json"), &dangling_life).unwrap();
+
+    let v = secretguard::dashboard::get_safe_vault_intelligence(Some(&symlink_vault));
+    assert!(!v.available);
+    assert_eq!(v.format_version, "unreadable");
+
+    let l = secretguard::dashboard::get_safe_lifecycle_summary(Some(&dangling_life));
+    assert!(!l.available);
+    assert_eq!(l.status, "error");
+    assert!(l.sanitized_error.is_some());
+}
+
+#[test]
+fn test_phase24_scan_zero_persistence_and_no_secret_leak() {
+    let dir = TempDirGuard::new("p24_zero_persist");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let vault_path = dir.path().join("vault.enc");
+    let lifecycle_path = dir.path().join("lifecycle.json");
+    create_sample_audit_ledger(&ledger_path);
+    std::fs::write(&vault_path, b"legacy_v3_vault").unwrap();
+    secretguard::lifecycle::LifecycleManager::new()
+        .save(Some(&lifecycle_path))
+        .unwrap();
+
+    let before_ledger = std::fs::read(&ledger_path).unwrap();
+    let before_vault = std::fs::read(&vault_path).unwrap();
+    let before_life = std::fs::read(&lifecycle_path).unwrap();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        vault_path: Some(vault_path.clone()),
+        lifecycle_path: Some(lifecycle_path.clone()),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, csrf) = bootstrap_session(&server);
+
+    let sentinel_secret = ["sk-proj-", "P24ZeroPersistSentinel9988776655443322"].concat();
+    let scan_body =
+        serde_json::json!({ "text": format!("export OPENAI_API_KEY={}", sentinel_secret) })
+            .to_string();
+    let (code_scan, _, resp_scan) = send_raw_http(
+        port,
+        format!(
+            "POST /api/scan HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\nX-CSRF-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            port,
+            sid,
+            csrf,
+            scan_body.len(),
+            scan_body
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_scan, 200);
+    assert!(!resp_scan.contains(&sentinel_secret));
+    let scan_json: serde_json::Value = serde_json::from_str(&resp_scan).unwrap();
+    assert_eq!(scan_json["has_secret"], true);
+
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before_ledger);
+    assert_eq!(std::fs::read(&vault_path).unwrap(), before_vault);
+    assert_eq!(std::fs::read(&lifecycle_path).unwrap(), before_life);
+
+    let (code_intel, _, body_intel) = send_raw_http(
+        port,
+        format!(
+            "GET /api/secrets/intelligence HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_intel, 200);
+    assert!(!body_intel.contains(&sentinel_secret));
+
+    server.shutdown();
+}
