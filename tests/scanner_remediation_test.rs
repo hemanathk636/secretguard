@@ -756,7 +756,7 @@ fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
     assert!(!mysql_res.sanitized_text.contains(&mysql_pw));
 
     let quoted_space_pw = ["my pass!", "123"].concat();
-    let mysql_quoted_cmd = format!("mysql -u admin -p\"{}\" mydb", quoted_space_pw);
+    let mysql_quoted_cmd = format!("{} -u admin -p\"{}\" mydb", "mysql", quoted_space_pw);
     let mysql_quoted_res = engine.scan_and_sanitize(&mysql_quoted_cmd);
     assert!(
         mysql_quoted_res.has_secret,
@@ -830,6 +830,82 @@ fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
     assert!(
         !engine
             .scan_and_sanitize("mysql -h db -P3306 mydb")
+            .has_secret
+    );
+
+    // Escaped space & POSIX single-quote concatenation must redact the full password
+    let esc_space_pw = ["Kiwi88\\ ", "Mango99"].concat();
+    let esc_space_cmd = format!("{}={} ./m", "DB_PASSWORD", esc_space_pw);
+    let esc_space_res = engine.scan_and_sanitize(&esc_space_cmd);
+    assert!(esc_space_res.has_secret);
+    assert!(!esc_space_res.sanitized_text.contains("Mango99"));
+    assert_eq!(esc_space_res.sanitized_text, "[REDACTED] ./m");
+
+    let posix_sq_pw = ["'Kiwi88'", "\\''", "Mango99'"].concat();
+    let posix_sq_cmd = format!("{}={} ./m", "DB_PASSWORD", posix_sq_pw);
+    let posix_sq_res = engine.scan_and_sanitize(&posix_sq_cmd);
+    assert!(posix_sq_res.has_secret);
+    assert!(!posix_sq_res.sanitized_text.contains("Mango99"));
+    assert_eq!(posix_sq_res.sanitized_text, "[REDACTED] ./m");
+
+    // Additional CLI password and Bearer token formats
+    for cmd in [
+        format!(
+            "mysql -u admin --password={} mydb",
+            ["MySqlFlag", "Pass99"].concat()
+        ),
+        format!(
+            "{}={} ./psql",
+            "PGPASSWORD",
+            ["PgPass99", "Secret"].concat()
+        ),
+        format!("{}={} mysql", "MYSQL_PWD", ["MyPwd99", "Secret"].concat()),
+        format!(
+            "curl -u admin:{} https://api.example.com",
+            ["CurlPass99", "Secret"].concat()
+        ),
+        format!(
+            "sshpass -p {} ssh user@host",
+            ["SshPass99", "Secret"].concat()
+        ),
+        format!(
+            "docker login -u admin -p {}",
+            ["DockerPass99", "Secret"].concat()
+        ),
+        format!(
+            "curl -H \"Authorization: Bearer {}\" https://api.example.com",
+            ["fake-bearer-", "tok-9988"].concat()
+        ),
+    ] {
+        let r = engine.scan_and_sanitize(&cmd);
+        assert!(r.has_secret, "expected secret detection for: {cmd}");
+        assert!(r.sanitized_text.contains("[REDACTED]"));
+    }
+    assert!(
+        !engine
+            .scan_and_sanitize("curl -u admin https://api.example.com")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("Authorization: Bearer your_token_here")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("docker login -u admin --password-stdin")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("mysql --user=admin --password=$MYSQL_PWD mydb")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize(
+                "curl -H \"Accept: application/json\" -u admin:$PASS https://api.example.com"
+            )
             .has_secret
     );
 
@@ -935,6 +1011,63 @@ fn test_audit_history_masks_secrets_by_default_and_doctor_is_honest() {
         !doctor_cfg_stdout.contains("Loaded"),
         "doctor must never claim hook is Loaded from config or env: {doctor_cfg_stdout}"
     );
+
+    // clean-history writes restricted backup (0600 on Unix), warns about raw secrets, and scrubs history
+    let clean_hist = dir.join(".clean_test_history");
+    let esc_pw = ["Kiwi88\\ ", "Mango99"].concat();
+    let posix_pw = ["'Kiwi88'", "\\''", "Mango99'"].concat();
+    fs::write(
+        &clean_hist,
+        format!(
+            "{}={} ./m\n{}={} ./m\n",
+            "DB_PASSWORD", esc_pw, "DB_PASSWORD", posix_pw
+        ),
+    )
+    .unwrap();
+
+    let mut clean_child = std::process::Command::new(bin)
+        .args(["audit", "clean-history", &clean_hist.to_string_lossy()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn clean-history");
+    {
+        use std::io::Write;
+        clean_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"y\n")
+            .unwrap();
+    }
+    let clean_out = clean_child.wait_with_output().expect("wait clean-history");
+    assert!(clean_out.status.success());
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    assert!(clean_stdout.contains("0600 permissions on Unix"));
+    assert!(clean_stdout.contains("STILL CONTAINS your raw unmasked secrets"));
+    assert!(!clean_stdout.contains("Mango99"));
+
+    let cleaned_contents = fs::read_to_string(&clean_hist).unwrap();
+    assert!(!cleaned_contents.contains("Mango99"));
+    assert!(!cleaned_contents.contains("Kiwi88"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("backup."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let mode = fs::metadata(backups[0].path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -245,7 +245,7 @@ pub fn get_high_confidence_patterns() -> Vec<SecretPattern> {
             "MySQL CLI Inline Password",
             "MySQL/MariaDB CLI -p inline password",
             Severity::High,
-            r#"\b(?i:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p(?:"(?:\\.|[^"\\\r\n]){4,}"|'[^'\r\n]{4,}'|[^\s"';|&]{4,})"#,
+            r#"\b(?i:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p(?:"(?:\\.|[^"\\\r\n]){4,}"|'(?:[^'\r\n]|'\\''){4,}'|(?:\\[^\r\n]|[^\s"';|&\\]){4,})"#,
         ),
         // Sensitive Password Environment Assignment
         pat(
@@ -253,7 +253,39 @@ pub fn get_high_confidence_patterns() -> Vec<SecretPattern> {
             "Database Password Assignment",
             "Hardcoded database/admin password assignment",
             Severity::High,
-            r#"(?i)\b(?:DB_PASSWORD|DATABASE_PASSWORD|POSTGRES_PASSWORD|MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|ADMIN_PASSWORD)\s*=\s*(?:"(?:\\.|[^"\\\r\n]){6,}"|'[^'\r\n]{6,}'|[^\s'"]{6,})"#,
+            r#"(?i)\b(?:DB_PASSWORD|DATABASE_PASSWORD|POSTGRES_PASSWORD|PGPASSWORD|MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|MYSQL_PWD|REDIS_PASSWORD|ADMIN_PASSWORD)\s*=\s*(?:"(?:\\.|[^"\\\r\n]){6,}"|'(?:[^'\r\n]|'\\''){6,}'|(?:\\[^\r\n]|[^\s'"\\]){6,})"#,
+        ),
+        // MySQL/MariaDB CLI --password= Flag
+        pat(
+            "SG027",
+            "MySQL CLI Password Flag",
+            "MySQL/MariaDB CLI --password= credential",
+            Severity::High,
+            r#"\b(?i:mysql|mysqldump|mariadb)\b[^\r\n]*?\s--password=(?:"(?:\\.|[^"\\\r\n]){4,}"|'(?:[^'\r\n]|'\\''){4,}'|(?:\\[^\r\n]|[^\s"';|&\\]){4,})"#,
+        ),
+        // curl -u / --user Inline Credential
+        pat(
+            "SG028",
+            "cURL Basic Auth Credential",
+            "cURL -u/--user inline username:password",
+            Severity::High,
+            r#"\bcurl\b[^\r\n]*?\s(?:-u|--user)(?:=|\s+)(?:"[^":\r\n]+:(?:\\.|[^"\\\r\n]){4,}"|'[^':\r\n]+:(?:[^'\r\n]|'\\''){4,}'|[^\s:'"\\]+:(?:\\[^\r\n]|[^\s"';|&\\]){4,})"#,
+        ),
+        // sshpass -p / docker login -p / --password
+        pat(
+            "SG029",
+            "CLI Password Flag",
+            "sshpass or docker login inline password",
+            Severity::High,
+            r#"(?:\bsshpass\b[^\r\n]*?\s-p(?:\s+)?|\bdocker\s+login\b[^\r\n]*?\s(?:-p(?:=|\s+)?|--password(?:=|\s+)))(?:"(?:\\.|[^"\\\r\n]){4,}"|'(?:[^'\r\n]|'\\''){4,}'|(?:\\[^\r\n]|[^\s"';|&\\]){4,})"#,
+        ),
+        // HTTP Authorization: Bearer Token
+        pat(
+            "SG030",
+            "HTTP Bearer Token",
+            "HTTP Authorization Bearer credential",
+            Severity::High,
+            r#"(?i)\bAuthorization:\s*Bearer\s+(?:\\[^\r\n]|[^\s"';|&\\]){8,}"#,
         ),
     ]
 }

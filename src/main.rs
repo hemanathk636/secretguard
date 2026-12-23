@@ -101,24 +101,18 @@ SUBCOMMANDS:
 fn print_pillar_audit_help() {
     eprintln!(
         r#"SecretGuard Audit — Pillar 3: Repository Auditing & Remediation
-Inspect codebases, scrub git histories, audit Dockerfiles, and generate compliance certificates.
+Inspect shell history, codebases, git histories, and Dockerfiles for exposed secrets.
 
 USAGE:
     secretguard audit <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    scan [PATH] [--json]      High-speed codebase scanner (2.4M lines/sec) with CI/CD metrics
-    immune [contain|status]   Autonomous Self-Healing Engine (Zero-touch Revocation & Rotation <200ms)
-    git [scan|scrub]          Cryptographic Git Time-Machine surgical commit history scrubber
-    history [PATH]            Scan shell history (.zsh_history / .bash_history) for past leaks
-    clean-history [--dry-run] Safely scrub credentials from shell history with atomic backup
-    docker [DOCKERFILE]       Multi-stage Dockerfile and container layer secret X-Ray
-    verify <TOKENS...>        Zero-privilege live key status, privilege & risk inspector
-    blast <KEY> [DIR]         Map dependency footprint and blast radius across cloud services
-    pii "<TEXT>"              Scrub customer PII, credit cards & SSNs before LLM prompting
-    report [DIR]              Generate SOC 2, HIPAA, and GDPR compliance audit certificates
-    proxy [PORT]              Offline Mock API server (mock OpenAI & Stripe responses locally)
-    panic [KEY]               Emergency lockdown kill-switch: revoke keys & purge buffers
+    history [PATH]            Scan shell history (.zsh_history / .bash_history) with masked output
+    clean-history [--dry-run] Scrub credentials from shell history (creates a 0600 backup on Unix)
+    scan [PATH] [--json]      Scan files or directories for exposed secrets
+    git [scan|scrub]          Scan or scrub git commit history
+    docker [DOCKERFILE]       Scan Dockerfiles for hardcoded secrets
+    report [DIR]              Generate an audit findings summary report
 "#
     );
 }
@@ -300,7 +294,22 @@ fn run_clean_history(target_path: Option<&str>, dry_run: bool, engine: &SecretGu
         .as_secs();
     let backup_path = file_path.with_extension(format!("backup.{}", timestamp));
 
-    if let Err(e) = std::fs::copy(&file_path, &backup_path) {
+    let backup_res = (|| -> io::Result<()> {
+        let mut src = File::open(&file_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut dst = opts.open(&backup_path)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = backup_res {
         eprintln!(
             "❌ Failed to create safe backup at {}: {}",
             backup_path.display(),
@@ -309,11 +318,28 @@ fn run_clean_history(target_path: Option<&str>, dry_run: bool, engine: &SecretGu
         eprintln!("Aborting operation to prevent any data loss.");
         process::exit(1);
     }
-    println!("📦 Safe backup created at: {}", backup_path.display());
+    println!(
+        "📦 Backup created (0600 permissions on Unix) at: {}",
+        backup_path.display()
+    );
+    println!(
+        "⚠️  WARNING: This backup STILL CONTAINS your raw unmasked secrets. Once you verify the cleaned history, delete it with:"
+    );
+    #[cfg(unix)]
+    println!("   rm -f \"{}\"", backup_path.display());
+    #[cfg(windows)]
+    println!("   Remove-Item \"{}\"", backup_path.display());
 
     let temp_path = file_path.with_extension(format!("tmp.{}", timestamp));
     let write_result = (|| -> io::Result<()> {
-        let mut tmp_file = File::create(&temp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&temp_path)?;
         for l in sanitized_lines {
             writeln!(tmp_file, "{}", l)?;
         }

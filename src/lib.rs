@@ -349,6 +349,40 @@ fn is_password_placeholder_match(rule_id: &str, matched: &str) -> bool {
             .map(|(i, _)| &matched[i + 2..])
             .unwrap_or(""),
         "SG026" => matched.split_once('=').map(|(_, v)| v).unwrap_or(""),
+        "SG027" => matched
+            .rfind("--password=")
+            .map(|i| &matched[i + "--password=".len()..])
+            .unwrap_or(""),
+        "SG028" => {
+            let arg_slice = matched
+                .rfind("--user")
+                .map(|i| &matched[i + "--user".len()..])
+                .or_else(|| {
+                    matched
+                        .match_indices("-u")
+                        .filter(|&(i, _)| i > 0 && matched.as_bytes()[i - 1].is_ascii_whitespace())
+                        .last()
+                        .map(|(i, _)| &matched[i + 2..])
+                })
+                .unwrap_or(matched);
+            arg_slice.split_once(':').map(|(_, v)| v).unwrap_or("")
+        }
+        "SG029" => {
+            if let Some(pos) = matched.rfind("--password") {
+                matched[pos + "--password".len()..].trim_start_matches('=')
+            } else {
+                matched
+                    .match_indices("-p")
+                    .find(|&(i, _)| i > 0 && matched.as_bytes()[i - 1].is_ascii_whitespace())
+                    .map(|(i, _)| &matched[i + 2..])
+                    .unwrap_or("")
+            }
+        }
+        "SG030" => matched
+            .to_ascii_lowercase()
+            .find("bearer")
+            .map(|i| &matched[i + "bearer".len()..])
+            .unwrap_or(""),
         _ => return false,
     }
     .trim();
