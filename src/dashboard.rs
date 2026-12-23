@@ -49,6 +49,7 @@ pub struct DashboardAuthConfig {
     pub bootstrap_lockout_duration: Duration,
     pub audit_ledger_path: Option<PathBuf>,
     pub vault_path: Option<PathBuf>,
+    pub lifecycle_path: Option<PathBuf>,
 }
 
 impl Default for DashboardAuthConfig {
@@ -63,6 +64,7 @@ impl Default for DashboardAuthConfig {
             bootstrap_lockout_duration: DEFAULT_BOOTSTRAP_LOCKOUT,
             audit_ledger_path: None,
             vault_path: None,
+            lifecycle_path: None,
         }
     }
 }
@@ -126,10 +128,59 @@ pub struct DashboardStatusDTO {
     pub warnings: Vec<&'static str>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct VaultIntelligenceDTO {
+    pub available: bool,
+    pub format_version: &'static str,
+    pub passphrase_protected: Option<bool>,
+    pub master_key_present: bool,
+    pub encryption_scheme: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuleCatalogEntryDTO {
+    pub rule_id: String,
+    pub name: String,
+    pub severity: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuleInventoryDTO {
+    pub patterns_loaded: usize,
+    pub builtin_count: usize,
+    pub custom_count: usize,
+    pub redaction_capabilities: Vec<&'static str>,
+    pub rule_catalog: Vec<RuleCatalogEntryDTO>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LifecycleSummaryDTO {
+    pub available: bool,
+    pub status: &'static str,
+    pub sanitized_error: Option<&'static str>,
+    pub total_tracked: usize,
+    pub active_count: usize,
+    pub quarantined_count: usize,
+    pub pending_rotation_count: usize,
+    pub revoked_count: usize,
+    pub expired_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SecretIntelligenceDTO {
+    pub read_only_mode: bool,
+    pub checked_at_epoch_secs: u64,
+    pub vault_posture: VaultIntelligenceDTO,
+    pub rules: RuleInventoryDTO,
+    pub lifecycle: LifecycleSummaryDTO,
+    pub audit: AuditIntegrityDTO,
+}
+
 #[derive(Clone)]
 struct DashboardDataSources {
     audit_ledger_path: Option<PathBuf>,
     vault_path: Option<PathBuf>,
+    lifecycle_path: Option<PathBuf>,
 }
 
 fn current_epoch_secs() -> u64 {
@@ -280,6 +331,185 @@ pub fn get_safe_vault_status(custom_vault_path: Option<&Path>) -> VaultStatusDTO
     VaultStatusDTO {
         available,
         encryption_scheme: "AES-256-GCM (Argon2id + CSPRNG)",
+    }
+}
+
+/// Bounded, header-only read-only vault posture check.
+/// Reads at most `VAULT_V4_HEADER_LEN + 12 + 16` (66) bytes (v4 header, nonce, and GCM tag);
+/// never reads master-key bytes or decrypts secrets.
+pub fn get_safe_vault_intelligence(custom_vault_path: Option<&Path>) -> VaultIntelligenceDTO {
+    let vault_file_res = match custom_vault_path {
+        Some(p) => crate::vault::open_secure_file_for_read(p),
+        None => match crate::vault::get_vault_path() {
+            Ok(p) => crate::vault::open_secure_file_for_read(&p),
+            Err(e) => Err(e),
+        },
+    };
+
+    let master_key_present = if custom_vault_path.is_some() {
+        false
+    } else {
+        match crate::vault::get_master_key_path() {
+            Ok(p) => matches!(crate::vault::open_secure_file_for_read(&p), Ok(Some(_))),
+            Err(_) => false,
+        }
+    };
+
+    let (available, format_version, passphrase_protected) = match vault_file_res {
+        Ok(Some(mut file)) => {
+            let mut header_buf = [0u8; crate::vault::VAULT_V4_HEADER_LEN + 12 + 16];
+            let mut total_read = 0usize;
+            let mut read_err = false;
+            while total_read < header_buf.len() {
+                match file.read(&mut header_buf[total_read..]) {
+                    Ok(0) => break,
+                    Ok(n) => total_read += n,
+                    Err(_) => {
+                        read_err = true;
+                        break;
+                    }
+                }
+            }
+            if read_err {
+                (true, "unreadable", None)
+            } else if total_read >= crate::vault::VAULT_V4_MAGIC.len()
+                && &header_buf[..crate::vault::VAULT_V4_MAGIC.len()] == crate::vault::VAULT_V4_MAGIC
+            {
+                match crate::vault::VaultV4Header::parse_and_validate(&header_buf[..total_read]) {
+                    Ok(hdr) => (
+                        true,
+                        "SGVAULT4",
+                        Some(hdr.flags == crate::vault::VAULT_V4_FLAG_ARGON2ID),
+                    ),
+                    Err(_) => (true, "v4-invalid-header", None),
+                }
+            } else if total_read > 0 {
+                (true, "legacy-v3", None)
+            } else {
+                (true, "empty", None)
+            }
+        }
+        Ok(None) => (false, "none", None),
+        Err(_) => (false, "unreadable", None),
+    };
+
+    VaultIntelligenceDTO {
+        available,
+        format_version,
+        passphrase_protected,
+        master_key_present,
+        encryption_scheme: "AES-256-GCM (Argon2id + CSPRNG)",
+    }
+}
+
+/// Aggregate-only read-only credential lifecycle summary.
+/// Uses `LifecycleManager::probe_and_load_readonly` directly (without `Path::exists()`)
+/// so symlinks, permission failures, oversized files, and malformed JSON are distinguished from missing files.
+/// Never exposes credential names, provider associations, or fingerprints.
+pub fn get_safe_lifecycle_summary(custom_lifecycle_path: Option<&Path>) -> LifecycleSummaryDTO {
+    let mgr =
+        match crate::lifecycle::LifecycleManager::probe_and_load_readonly(custom_lifecycle_path) {
+            crate::lifecycle::LifecycleReadonlyLoad::NotFound => {
+                return LifecycleSummaryDTO {
+                    available: false,
+                    status: "not_initialized",
+                    sanitized_error: None,
+                    total_tracked: 0,
+                    active_count: 0,
+                    quarantined_count: 0,
+                    pending_rotation_count: 0,
+                    revoked_count: 0,
+                    expired_count: 0,
+                };
+            }
+            crate::lifecycle::LifecycleReadonlyLoad::Error(msg) => {
+                return LifecycleSummaryDTO {
+                    available: false,
+                    status: "error",
+                    sanitized_error: Some(msg),
+                    total_tracked: 0,
+                    active_count: 0,
+                    quarantined_count: 0,
+                    pending_rotation_count: 0,
+                    revoked_count: 0,
+                    expired_count: 0,
+                };
+            }
+            crate::lifecycle::LifecycleReadonlyLoad::Loaded(mgr) => mgr,
+        };
+
+    let mut active_count = 0usize;
+    let mut quarantined_count = 0usize;
+    let mut pending_rotation_count = 0usize;
+    let mut revoked_count = 0usize;
+    let mut expired_count = 0usize;
+
+    for rec in mgr.credentials.values() {
+        match rec.state {
+            crate::lifecycle::CredentialState::Active => active_count += 1,
+            crate::lifecycle::CredentialState::Quarantined { .. } => quarantined_count += 1,
+            crate::lifecycle::CredentialState::PendingManualRotation { .. } => {
+                pending_rotation_count += 1
+            }
+            crate::lifecycle::CredentialState::Revoked { .. } => revoked_count += 1,
+            crate::lifecycle::CredentialState::Expired { .. } => expired_count += 1,
+        }
+    }
+
+    LifecycleSummaryDTO {
+        available: true,
+        status: "available",
+        sanitized_error: None,
+        total_tracked: mgr.credentials.len(),
+        active_count,
+        quarantined_count,
+        pending_rotation_count,
+        revoked_count,
+        expired_count,
+    }
+}
+
+/// Narrowly-scoped read-only Secret Intelligence Center snapshot.
+/// Never decrypts vaults, reads master keys, exposes credential names/providers/fingerprints,
+/// or auto-repairs/initializes the audit ledger.
+pub fn get_safe_secret_intelligence(
+    engine: &SecretGuardEngine,
+    audit_path: Option<&Path>,
+    vault_path: Option<&Path>,
+    lifecycle_path: Option<&Path>,
+) -> SecretIntelligenceDTO {
+    let checked_at = current_epoch_secs();
+    let vault_posture = get_safe_vault_intelligence(vault_path);
+    let lifecycle = get_safe_lifecycle_summary(lifecycle_path);
+    let audit = get_audit_integrity_status(audit_path);
+    let (builtin_count, custom_count, catalog) = engine.pattern_inventory();
+    let rule_catalog = catalog
+        .into_iter()
+        .map(|(rule_id, name, severity)| RuleCatalogEntryDTO {
+            rule_id: rule_id.to_string(),
+            name: name.to_string(),
+            severity,
+        })
+        .collect();
+
+    SecretIntelligenceDTO {
+        read_only_mode: true,
+        checked_at_epoch_secs: checked_at,
+        vault_posture,
+        rules: RuleInventoryDTO {
+            patterns_loaded: builtin_count + custom_count,
+            builtin_count,
+            custom_count,
+            redaction_capabilities: vec![
+                "Structured Patterns",
+                "Multiline PEM",
+                "Ghost Token Virtualization",
+                "Entropy & Encoded Payloads",
+            ],
+            rule_catalog,
+        },
+        lifecycle,
+        audit,
     }
 }
 
@@ -598,6 +828,7 @@ impl DashboardServer {
         let data_sources = DashboardDataSources {
             audit_ledger_path: config.audit_ledger_path.clone(),
             vault_path: config.vault_path.clone(),
+            lifecycle_path: config.lifecycle_path.clone(),
         };
         let bootstrap_token = generate_random_hex_256();
         let auth_state = Arc::new(Mutex::new(AuthState::new(config, &bootstrap_token)));
@@ -1093,6 +1324,41 @@ fn extract_json_content_type(req: &ParsedRequest) -> Result<(), (u16, &'static s
     Ok(())
 }
 
+fn require_authenticated_session(
+    req: &ParsedRequest,
+    auth_state: &Arc<Mutex<AuthState>>,
+    stream: &mut TcpStream,
+) -> bool {
+    let sid = match extract_session_cookie(req) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            write_error_response(stream, 401, "Unauthorized", "Authentication required");
+            return false;
+        }
+        Err((status, reason, msg)) => {
+            write_error_response(stream, status, reason, msg);
+            return false;
+        }
+    };
+    let valid = {
+        let Ok(mut guard) = auth_state.lock() else {
+            write_error_response(
+                stream,
+                503,
+                "Service Unavailable",
+                "Security state unavailable",
+            );
+            return false;
+        };
+        guard.validate_session(&sid, Instant::now()).is_some()
+    };
+    if !valid {
+        write_error_response(stream, 401, "Unauthorized", "Authentication required");
+        return false;
+    }
+    true
+}
+
 fn extract_csrf_header(req: &ParsedRequest) -> Option<&str> {
     let vals = req.headers.get("x-csrf-token")?;
     if vals.len() != 1 {
@@ -1310,31 +1576,7 @@ fn handle_connection(
             }
         }
     } else if req.method == "GET" && req.path == "/api/status" {
-        let sid = match extract_session_cookie(&req) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
-                return;
-            }
-            Err((status, reason, msg)) => {
-                write_error_response(&mut stream, status, reason, msg);
-                return;
-            }
-        };
-        let valid = {
-            let Ok(mut guard) = auth_state.lock() else {
-                write_error_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "Security state unavailable",
-                );
-                return;
-            };
-            guard.validate_session(&sid, Instant::now()).is_some()
-        };
-        if !valid {
-            write_error_response(&mut stream, 401, "Unauthorized", "Authentication required");
+        if !require_authenticated_session(&req, auth_state, &mut stream) {
             return;
         }
 
@@ -1351,6 +1593,37 @@ fn handle_connection(
                     500,
                     "Internal Server Error",
                     "Failed to serialize dashboard status",
+                );
+                return;
+            }
+        };
+
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            json_body.as_bytes(),
+        );
+    } else if req.method == "GET" && req.path == "/api/secrets/intelligence" {
+        if !require_authenticated_session(&req, auth_state, &mut stream) {
+            return;
+        }
+
+        let intel_dto = get_safe_secret_intelligence(
+            engine,
+            data_sources.audit_ledger_path.as_deref(),
+            data_sources.vault_path.as_deref(),
+            data_sources.lifecycle_path.as_deref(),
+        );
+        let json_body = match serde_json::to_string(&intel_dto) {
+            Ok(s) => s,
+            Err(_) => {
+                write_error_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    "Failed to serialize secret intelligence",
                 );
                 return;
             }
@@ -1570,6 +1843,14 @@ const DASHBOARD_HTML: &str = concat!(
         .clean-alert { color: var(--accent); font-weight: bold; }
 
         .planned-panel { display: none; margin-bottom: 24px; }
+        .secrets-panel { display: none; margin-bottom: 24px; }
+        .rule-list { display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow-y: auto; }
+        .rule-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 12px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+        .sev-pill { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); }
+        .sev-critical { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.45); }
+        .sev-high { background: rgba(245,158,11,0.16); color: #fde68a; border-color: rgba(245,158,11,0.45); }
+        .sev-medium { background: rgba(56,189,248,0.14); color: #7dd3fc; border-color: rgba(56,189,248,0.35); }
+        .sev-low { background: rgba(148,163,184,0.14); color: #cbd5e1; }
         .planned-badge { display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); margin-bottom: 12px; }
 
         .qual-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 12px; }
@@ -1610,7 +1891,7 @@ const DASHBOARD_HTML: &str = concat!(
 
         <nav class="cmd-nav" aria-label="Command Center Views" role="tablist">
             <button id="tab-overview" class="nav-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-view="overview">Overview</button>
-            <button id="tab-secrets" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="secrets" data-phase="Phase 24" data-title="Secret Intelligence Center">Secret Intelligence<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-secrets" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-secrets" data-view="secrets" data-phase="Phase 24" data-title="Secret Intelligence Center">Secret Intelligence</button>
             <button id="tab-agents" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="agents" data-phase="Phase 25" data-title="AI Agent Command Center">AI Agents<span class="nav-badge-planned">Planned</span></button>
             <button id="tab-mcp" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="mcp" data-phase="Phase 26" data-title="MCP &amp; Tool Monitoring">MCP &amp; Tools<span class="nav-badge-planned">Planned</span></button>
             <button id="tab-firewall" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="firewall" data-phase="Phase 27" data-title="Firewall &amp; OpenShell Control Center">Firewall &amp; OpenShell<span class="nav-badge-planned">Planned</span></button>
@@ -1769,7 +2050,90 @@ const DASHBOARD_HTML: &str = concat!(
                 </div>
             </section>
 
-            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-secrets">
+            <section id="panel-secrets" class="secrets-panel" role="tabpanel" aria-labelledby="tab-secrets">
+                <div class="posture-hero">
+                    <div class="posture-left">
+                        <span class="posture-badge posture-healthy" id="secrets-mode-badge">READ-ONLY METADATA</span>
+                        <div>
+                            <div style="font-size:14px; font-weight:700;">Secret Intelligence Center</div>
+                            <div style="font-size:12px; color:var(--text-muted);">Header-only vault posture, aggregate lifecycle counts, rule catalog, and in-memory redaction</div>
+                        </div>
+                    </div>
+                    <div class="posture-meta">
+                        <span>Secrets Exposed: <strong>Never</strong></span>
+                        <span>Last Checked: <strong id="secrets-checked-at">--</strong></span>
+                    </div>
+                </div>
+
+                <div class="intel-grid">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Vault Format &amp; Keystore</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Header-Only</span>
+                        </div>
+                        <div class="kv-list" id="secrets-vault-kv">
+                            <div class="kv-row"><span class="kv-label">Vault File</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Format Version</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Passphrase KDF</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Master Key File</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Lifecycle State Summary</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Aggregates Only</span>
+                        </div>
+                        <div class="kv-list" id="secrets-lifecycle-kv">
+                            <div class="kv-row"><span class="kv-label">Tracked Credentials</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Active</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Quarantined</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Rotation / Revoked / Expired</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Audit Ledger Integrity</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Fail-Closed</span>
+                        </div>
+                        <div class="kv-list" id="secrets-audit-kv">
+                            <div class="kv-row"><span class="kv-label">Integrity State</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Verified Records</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Head Sequence</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Diagnostic</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="main-layout">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Detection Rule Catalog</span>
+                            <span style="font-size:11px; color:var(--text-muted);" id="secrets-rules-meta">--</span>
+                        </div>
+                        <div class="rule-list" id="secrets-rules-list">
+                            <div class="rule-row"><span>Awaiting authentication...</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Exposure &amp; Redaction Analyzer</span>
+                            <span style="font-size:12px; color:var(--text-muted);">Zero Persistence</span>
+                        </div>
+                        <div class="sandbox-box">
+                            <textarea id="secrets-sample-input" aria-label="Text to classify and redact" placeholder="Paste text to classify matched rules, redacted output, and Ghost Token replacement..."></textarea>
+                            <button id="secrets-run-scan-btn" type="button">Analyze &amp; Redact</button>
+                            <div class="sandbox-result" id="secrets-sandbox-output" aria-live="polite">
+                                <span style="color:var(--text-muted);">Authenticate via SecretGuard CLI to analyze exposures.</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-agents">
                 <div class="planned-badge" id="planned-phase-badge">Planned / Not Yet Connected</div>
                 <h2 id="planned-panel-title" style="font-size:18px; margin-bottom:8px;">Planned View</h2>
                 <p id="planned-panel-desc" style="font-size:13px; color:var(--text-muted);">This Stage 4 view is planned and not yet connected to a backend endpoint. No fabricated telemetry is displayed.</p>
@@ -1821,6 +2185,10 @@ function syncAutoRefresh() {
     autoRefreshTimer = setInterval(() => {
         if (csrfToken && document.visibilityState === 'visible') {
             loadStatus();
+            const secPanel = document.getElementById('panel-secrets');
+            if (secPanel && secPanel.style.display === 'block') {
+                loadSecretsIntelligence();
+            }
         }
     }, AUTO_REFRESH_INTERVAL_MS);
 }
@@ -1996,6 +2364,52 @@ function clearDashboardData() {
     const outputBox = document.getElementById('sandbox-output');
     if (outputBox) {
         setMutedMessage(outputBox, 'Authenticate via SecretGuard CLI to run scans.', 'var(--text-muted)');
+    }
+    const secChecked = document.getElementById('secrets-checked-at');
+    if (secChecked) secChecked.textContent = '--';
+    const secVault = document.getElementById('secrets-vault-kv');
+    if (secVault) {
+        secVault.replaceChildren(
+            makeKvRow('Vault File', '--'),
+            makeKvRow('Format Version', '--'),
+            makeKvRow('Passphrase KDF', '--'),
+            makeKvRow('Master Key File', '--')
+        );
+    }
+    const secLife = document.getElementById('secrets-lifecycle-kv');
+    if (secLife) {
+        secLife.replaceChildren(
+            makeKvRow('Tracked Credentials', '--'),
+            makeKvRow('Active', '--'),
+            makeKvRow('Quarantined', '--'),
+            makeKvRow('Rotation / Revoked / Expired', '--')
+        );
+    }
+    const secAudit = document.getElementById('secrets-audit-kv');
+    if (secAudit) {
+        secAudit.replaceChildren(
+            makeKvRow('Integrity State', '--'),
+            makeKvRow('Verified Records', '--'),
+            makeKvRow('Head Sequence', '--'),
+            makeKvRow('Diagnostic', '--')
+        );
+    }
+    const secRulesMeta = document.getElementById('secrets-rules-meta');
+    if (secRulesMeta) secRulesMeta.textContent = '--';
+    const secRulesList = document.getElementById('secrets-rules-list');
+    if (secRulesList) {
+        const row = document.createElement('div');
+        row.className = 'rule-row';
+        const span = document.createElement('span');
+        span.textContent = 'Awaiting authentication...';
+        row.appendChild(span);
+        secRulesList.replaceChildren(row);
+    }
+    const secSampleInput = document.getElementById('secrets-sample-input');
+    if (secSampleInput) secSampleInput.value = '';
+    const secOutputBox = document.getElementById('secrets-sandbox-output');
+    if (secOutputBox) {
+        setMutedMessage(secOutputBox, 'Authenticate via SecretGuard CLI to analyze exposures.', 'var(--text-muted)');
     }
 }
 
@@ -2279,9 +2693,92 @@ function setMutedMessage(outputBox, text, color) {
     outputBox.replaceChildren(span);
 }
 
-async function runTestScan() {
-    const input = document.getElementById('sample-input').value;
-    const outputBox = document.getElementById('sandbox-output');
+function renderSecretsIntelligence(data) {
+    const checked = document.getElementById('secrets-checked-at');
+    if (checked) checked.textContent = formatEpoch(data.checked_at_epoch_secs);
+
+    const vaultKv = document.getElementById('secrets-vault-kv');
+    if (vaultKv && data.vault_posture) {
+        const v = data.vault_posture;
+        const kdf = v.passphrase_protected === true ? 'Argon2id (passphrase)' : (v.passphrase_protected === false ? 'Key-bound (no passphrase)' : '--');
+        vaultKv.replaceChildren(
+            makeKvRow('Vault File', v.available ? 'Present (header-only)' : 'Not configured'),
+            makeKvRow('Format Version', String(v.format_version || 'none')),
+            makeKvRow('Passphrase KDF', kdf),
+            makeKvRow('Master Key File', v.master_key_present ? 'Present (unread)' : 'Not detected')
+        );
+    }
+
+    const lifeKv = document.getElementById('secrets-lifecycle-kv');
+    if (lifeKv && data.lifecycle) {
+        const l = data.lifecycle;
+        const other = String(l.pending_rotation_count || 0) + ' / ' + String(l.revoked_count || 0) + ' / ' + String(l.expired_count || 0);
+        const trackedLabel = l.status === 'error'
+            ? ('Error: ' + String(l.sanitized_error || 'Validation failed'))
+            : (l.available ? String(l.total_tracked || 0) : 'Not initialized');
+        lifeKv.replaceChildren(
+            makeKvRow('Tracked Credentials', trackedLabel),
+            makeKvRow('Active', String(l.active_count || 0)),
+            makeKvRow('Quarantined', String(l.quarantined_count || 0)),
+            makeKvRow('Rotation / Revoked / Expired', other)
+        );
+    }
+
+    const auditKv = document.getElementById('secrets-audit-kv');
+    if (auditKv && data.audit) {
+        renderAuditState(data.audit);
+        const a = data.audit;
+        const stateText = String(a.state || 'unavailable').toUpperCase();
+        const recText = a.record_count !== null && a.record_count !== undefined ? String(a.record_count) : '--';
+        const seqText = a.head_sequence !== null && a.head_sequence !== undefined ? String(a.head_sequence) : '--';
+        const diagText = a.sanitized_error ? String(a.sanitized_error) : (a.state === 'verified' ? 'HMAC hash-chain verified' : 'No diagnostic');
+        auditKv.replaceChildren(
+            makeKvRow('Integrity State', stateText),
+            makeKvRow('Verified Records', recText),
+            makeKvRow('Head Sequence', seqText),
+            makeKvRow('Diagnostic', diagText)
+        );
+    }
+
+    const rulesMeta = document.getElementById('secrets-rules-meta');
+    const rulesList = document.getElementById('secrets-rules-list');
+    if (data.rules) {
+        if (rulesMeta) {
+            rulesMeta.textContent = String(data.rules.patterns_loaded || 0) + ' rules (' + String(data.rules.builtin_count || 0) + ' builtin, ' + String(data.rules.custom_count || 0) + ' custom)';
+        }
+        if (rulesList && Array.isArray(data.rules.rule_catalog)) {
+            const rows = data.rules.rule_catalog.map((r) => {
+                const row = document.createElement('div');
+                row.className = 'rule-row';
+                const left = document.createElement('span');
+                left.textContent = String(r.rule_id || '') + ' — ' + String(r.name || '');
+                const sev = document.createElement('span');
+                const sevLower = String(r.severity || 'low').toLowerCase();
+                sev.className = 'sev-pill sev-' + (['critical', 'high', 'medium', 'low'].includes(sevLower) ? sevLower : 'low');
+                sev.textContent = sevLower.toUpperCase();
+                row.appendChild(left);
+                row.appendChild(sev);
+                return row;
+            });
+            rulesList.replaceChildren(...rows);
+        }
+    }
+}
+
+async function loadSecretsIntelligence() {
+    if (!csrfToken) return;
+    const requestEpoch = authEpoch;
+    const res = await apiRequest('/api/secrets/intelligence');
+    if (!csrfToken || requestEpoch !== authEpoch) return;
+    if (res.skipped || !res.ok || !res.data) return;
+    renderSecretsIntelligence(res.data);
+}
+
+async function evaluateScanInput(inputId, outputId) {
+    const inputEl = document.getElementById(inputId);
+    const outputBox = document.getElementById(outputId);
+    if (!inputEl || !outputBox) return;
+    const input = inputEl.value;
     if (!csrfToken) {
         setMutedMessage(outputBox, 'Authentication required.', 'var(--danger)');
         return;
@@ -2356,19 +2853,31 @@ async function runTestScan() {
     }
 }
 
+async function runTestScan() {
+    await evaluateScanInput('sample-input', 'sandbox-output');
+}
+
 function selectView(tabBtn) {
     const tabs = document.querySelectorAll('.nav-tab');
     for (const t of tabs) {
         t.setAttribute('aria-selected', t === tabBtn ? 'true' : 'false');
     }
     const overview = document.getElementById('panel-overview');
+    const secrets = document.getElementById('panel-secrets');
     const planned = document.getElementById('panel-planned');
     const view = tabBtn.getAttribute('data-view');
     if (view === 'overview') {
         if (overview) overview.style.display = 'block';
+        if (secrets) secrets.style.display = 'none';
         if (planned) planned.style.display = 'none';
+    } else if (view === 'secrets') {
+        if (overview) overview.style.display = 'none';
+        if (secrets) secrets.style.display = 'block';
+        if (planned) planned.style.display = 'none';
+        loadSecretsIntelligence();
     } else {
         if (overview) overview.style.display = 'none';
+        if (secrets) secrets.style.display = 'none';
         if (planned) {
             planned.setAttribute('aria-labelledby', tabBtn.id);
             const badge = document.getElementById('planned-phase-badge');
@@ -2442,10 +2951,18 @@ window.addEventListener('DOMContentLoaded', () => {
     performBootstrapOrSessionCheck();
     const btn = document.getElementById('run-scan-btn');
     if (btn) btn.addEventListener('click', runTestScan);
+    const secBtn = document.getElementById('secrets-run-scan-btn');
+    if (secBtn) secBtn.addEventListener('click', () => evaluateScanInput('secrets-sample-input', 'secrets-sandbox-output'));
     const logoutBtn = document.getElementById('logout-btn');
     if (logoutBtn) logoutBtn.addEventListener('click', performLogout);
     const refreshBtn = document.getElementById('refresh-btn');
-    if (refreshBtn) refreshBtn.addEventListener('click', loadStatus);
+    if (refreshBtn) refreshBtn.addEventListener('click', () => {
+        loadStatus();
+        const secPanel = document.getElementById('panel-secrets');
+        if (secPanel && secPanel.style.display === 'block') {
+            loadSecretsIntelligence();
+        }
+    });
     const autoToggle = document.getElementById('auto-refresh-toggle');
     if (autoToggle) autoToggle.addEventListener('change', syncAutoRefresh);
     document.addEventListener('visibilitychange', syncAutoRefresh);

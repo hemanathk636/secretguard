@@ -366,6 +366,28 @@ impl SecretGuardEngine {
         self.builtin_patterns.len() + self.custom_patterns.len()
     }
 
+    /// Returns `(builtin_count, custom_count, catalog)` with borrowed `(rule_id, name, severity)`
+    /// without exposing pattern regexes or sensitive configuration paths.
+    pub fn pattern_inventory(&self) -> (usize, usize, Vec<(&str, &str, &'static str)>) {
+        let catalog = self
+            .all_patterns()
+            .map(|p| {
+                let sev = match p.severity {
+                    Severity::Critical => "critical",
+                    Severity::High => "high",
+                    Severity::Medium => "medium",
+                    Severity::Low => "low",
+                };
+                (p.rule_id, p.name.as_ref(), sev)
+            })
+            .collect();
+        (
+            self.builtin_patterns.len(),
+            self.custom_patterns.len(),
+            catalog,
+        )
+    }
+
     fn all_patterns(&self) -> impl Iterator<Item = &SecretPattern> {
         self.builtin_patterns
             .iter()

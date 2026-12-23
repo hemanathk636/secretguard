@@ -131,6 +131,31 @@ pub struct LifecycleManager {
     pub credentials: HashMap<String, CredentialRecord>,
 }
 
+pub const MAX_LIFECYCLE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum LifecycleReadonlyLoad {
+    NotFound,
+    Loaded(LifecycleManager),
+    Error(&'static str),
+}
+
+fn read_lifecycle_file_bounded(file: fs::File) -> Result<LifecycleManager, &'static str> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    file.take(MAX_LIFECYCLE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "Failed to read lifecycle store")?;
+    if buf.len() > MAX_LIFECYCLE_BYTES as usize {
+        return Err("Lifecycle store exceeds maximum size limit");
+    }
+    let data = std::str::from_utf8(&buf).map_err(|_| "Lifecycle store is not valid UTF-8")?;
+    if data.trim().is_empty() {
+        return Ok(LifecycleManager::new());
+    }
+    serde_json::from_str(data).map_err(|_| "Lifecycle store is malformed")
+}
+
 impl LifecycleManager {
     pub fn new() -> Self {
         Self {
@@ -195,21 +220,34 @@ impl LifecycleManager {
         base.join("lifecycle.json")
     }
 
+    /// Read-only probe that uses `open_secure_file_for_read` directly without `Path::exists()`,
+    /// distinguishing missing files from symlinks, permission errors, oversized files, or malformed JSON.
+    pub fn probe_and_load_readonly(custom_path: Option<&Path>) -> LifecycleReadonlyLoad {
+        let path = custom_path
+            .map(PathBuf::from)
+            .unwrap_or_else(Self::get_default_path);
+        match crate::vault::open_secure_file_for_read(&path) {
+            Ok(Some(file)) => match read_lifecycle_file_bounded(file) {
+                Ok(mgr) => LifecycleReadonlyLoad::Loaded(mgr),
+                Err(msg) => LifecycleReadonlyLoad::Error(msg),
+            },
+            Ok(None) => LifecycleReadonlyLoad::NotFound,
+            Err(_) => {
+                LifecycleReadonlyLoad::Error("Lifecycle store failed security or I/O validation")
+            }
+        }
+    }
+
     pub fn load(custom_path: Option<&Path>) -> Result<Self, std::io::Error> {
         let path = custom_path
             .map(PathBuf::from)
             .unwrap_or_else(Self::get_default_path);
-        let path = crate::vault::resolve_canonical_security_path(&path).unwrap_or(path);
-        if let Some(mut file) = crate::vault::open_secure_file_for_read(&path)
+        let path = crate::vault::resolve_canonical_security_path(&path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        if let Some(file) = crate::vault::open_secure_file_for_read(&path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?
         {
-            use std::io::Read;
-            let mut data = String::new();
-            file.read_to_string(&mut data)?;
-            if data.trim().is_empty() {
-                return Ok(Self::new());
-            }
-            serde_json::from_str(&data)
+            read_lifecycle_file_bounded(file)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         } else {
             Ok(Self::new())
