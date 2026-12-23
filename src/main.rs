@@ -12,46 +12,43 @@ fn print_usage() {
         concat!(
             "SecretGuard (v",
             env!("CARGO_PKG_VERSION"),
-            r#") — Sub-millisecond Terminal Secret & Privacy Guard
-The Autonomous Developer Security & AI Agent Firewall Platform
+            r#") — Local Secret Scanner & Interactive Shell Guard
 
 USAGE:
-    secretguard <PILLAR> [SUBCOMMAND]
     secretguard <COMMAND> [OPTIONS]
+    secretguard <PILLAR> [SUBCOMMAND]
+
+CORE COMMANDS (Start Here):
+    audit history [PATH]      Scan shell history for leaked keys (secrets masked by default)
+    hook <SHELL>              Attach interactive shell hook (zsh, bash, powershell)
+    scan [PATH] [--json]      Scan files or directories for exposed secrets
+    check <TEXT>              Check a command or string for secrets before running it
+    doctor                    Report which protections are actually installed and verified
 
 THE 3 SECURITY PILLARS:
   🛡️ 1. shield     [Ambient Shield & Runtime Defense]
-     Live terminal line hook, Ghost Tokens, in-flight TLS swapper, screen cloaker & clipboard guard.
+     Interactive shell hooks, output cloaking (wrap), and clipboard/screen guards.
      Run 'secretguard shield --help' for all runtime defense commands.
 
   🔐 2. vault      [Zero-Knowledge Keystore & Team Mesh]
-     Hardware keystore (AES-256-GCM), serverless P2P team sync & decoy honeytokens.
-     Run 'secretguard vault --help' for all keystore and mesh commands.
+     Encrypted local keystore (AES-256-GCM / Argon2id) and process secret injection.
+     Run 'secretguard vault --help' for all keystore commands.
 
   ⚡ 3. audit      [Repository Auditing & Remediation]
-     Codebase scanner, Immune self-healing engine, git time-machine & compliance certificates.
+     Codebase scanner, history audit, git scrubber, and Dockerfile inspection.
      Run 'secretguard audit --help' for all scanning and remediation commands.
 
-POPULAR SHORTCUTS (Fast Direct Access):
-    init                      10-Second Setup Wizard: activates all 3 pillars automatically
-    completions <SHELL>       Generate native shell tab autocompletions (zsh, bash, fish, pwsh)
-    ghost [virtualize|inspect] Zero-Knowledge LLM Context Virtualization (Ghost Tokens)
-    immune [contain|status]   Autonomous Self-Healing Key Revocation & Rotation (<200ms)
-    hook <SHELL>              Fast alias for 'shield hook' (Attach to zsh, bash, pwsh)
-    scan [PATH] [--json]      Fast alias for 'audit scan' (Scan codebase at 2.4M lines/sec)
-    vault [SUBCOMMAND]        Fast alias for 'vault <cmd>' (init, set, get, run)
-    mesh [SUBCOMMAND]         Fast alias for 'vault mesh' (P2P team sync)
-    time-machine [SUBCOMMAND] Fast alias for 'audit git' (Surgical git history scrubber)
-    docker [DOCKERFILE]       Fast alias for 'audit docker' (Container image layer X-Ray)
-    verify <TOKENS...>        Fast alias for 'audit verify' (Key privilege & scope inspector)
-    panic [KEY]               Fast alias for 'audit panic' (Emergency lockdown kill-switch)
-    doctor                    Runs instant diagnostics, latency benchmarks & health checks
-    dashboard [--port 3737]   Launch live in-memory web security dashboard & sandbox
+ADDITIONAL COMMANDS:
+    init                      Interactive setup helper
+    completions <SHELL>       Generate shell tab autocompletions (zsh, bash, fish, pwsh)
+    dashboard [--port 3737]   Launch local authenticated Security Command Center
+    mcp-server                Start stdio MCP server for AI coding agents
+    protect-agent [DIR]       Check and protect .claude/ / agent config files in .gitignore
     config [init|show|path]   Manage secretguard.toml, custom regexes & whitelists
-    broker [status|test-auth]  Zero-Trust Local Security Broker & Process Identity Plane
-    policy [list|check|eval]   Operation-Aware Authorization Policy Engine (Domain & Method Scopes)
-    audit-ledger [verify|tail] Tamper-Evident SHA-256 Hash-Chained Audit Ledger
-    security-test [--json]     Run adversarial attack simulations verifying zero-trust perimeter
+    broker [status|test-auth] Local security broker & process identity diagnostics
+    policy [list|check|eval]  Operation-aware authorization policy engine
+    audit-ledger [verify|tail] Tamper-evident SHA-256 hash-chained audit ledger
+    security-test [--json]    Run adversarial self-tests against the security perimeter
 "#
         )
     );
@@ -173,10 +170,9 @@ fn run_audit(target_path: Option<&str>, engine: &SecretGuardEngine) {
                 if res.has_secret {
                     leaks += 1;
                     println!(
-                        "⚠️  [Line {}] Detected {:?}\n   Original: {}\n   Redacted: {}\n",
+                        "⚠️  [Line {}] Detected {:?}\n   Redacted: {}\n",
                         total_lines,
                         res.matched_rules,
-                        line_buf.trim(),
                         res.sanitized_text.trim()
                     );
                 }
@@ -249,10 +245,9 @@ fn run_clean_history(target_path: Option<&str>, dry_run: bool, engine: &SecretGu
                 if res.has_secret {
                     leaks_found += 1;
                     println!(
-                        "⚠️  [Line {}] Found {:?}\n   Before: {}\n   After:  {}\n",
+                        "⚠️  [Line {}] Found {:?}\n   After:  {}\n",
                         idx + 1,
                         res.matched_rules,
-                        line.trim(),
                         res.sanitized_text.trim()
                     );
                     sanitized_lines.push(res.sanitized_text);
@@ -363,47 +358,56 @@ fn run_doctor(engine: &SecretGuardEngine) {
     let elapsed_micros = elapsed.as_secs_f64() * 1_000_000.0;
 
     if res.has_secret {
-        println!("✓ Dual-Tier Engine: Active (RegexSet + Shannon Entropy H >= 3.6)");
+        println!("✓ Detection Engine: Active (RegexSet + Shannon Entropy H >= 3.6)");
+        let latency_ms = elapsed.as_secs_f64() * 1000.0;
+        let latency_label = if elapsed_micros < 1000.0 {
+            "Sub-millisecond verified"
+        } else {
+            "Measured latency (above 1.0 ms)"
+        };
         println!(
-            "✓ Live Latency:     {:.2} µs ({:.3} ms) — Sub-millisecond verified",
-            elapsed_micros,
-            elapsed.as_secs_f64() * 1000.0
+            "✓ Live Latency:     {:.2} µs ({:.3} ms) — {}",
+            elapsed_micros, latency_ms, latency_label
         );
     } else {
         println!("⚠️  Detection Engine: Test key evaluation failed");
     }
 
-    // 2. Shell Integration Detection
+    // 2. Shell Integration Detection (config file presence only; runtime trap is not probed)
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
 
     let zshrc = Path::new(&home).join(".zshrc");
     let bashrc = Path::new(&home).join(".bashrc");
-    let mut shell_found = false;
+    let mut configured_rc: Option<&str> = None;
 
     if zshrc.exists() {
         if let Ok(content) = std::fs::read_to_string(&zshrc) {
             if content.contains("secretguard hook") {
-                println!("✓ Shell Hook (Zsh): Installed in ~/.zshrc");
-                shell_found = true;
+                configured_rc = Some("~/.zshrc");
             } else {
-                println!("ℹ️  Shell Hook (Zsh): ~/.zshrc detected (run: eval \"$(secretguard hook zsh)\")");
+                println!("ℹ️  Shell Config (Zsh):  ~/.zshrc found without hook (run: eval \"$(secretguard hook zsh)\")");
             }
         }
     }
-    if !shell_found && bashrc.exists() {
+    if configured_rc.is_none() && bashrc.exists() {
         if let Ok(content) = std::fs::read_to_string(&bashrc) {
             if content.contains("secretguard hook") {
-                println!("✓ Shell Hook (Bash): Installed in ~/.bashrc");
-                shell_found = true;
+                configured_rc = Some("~/.bashrc");
             } else {
-                println!("ℹ️  Shell Hook (Bash): ~/.bashrc detected (run: eval \"$(secretguard hook bash)\")");
+                println!("ℹ️  Shell Config (Bash): ~/.bashrc found without hook (run: eval \"$(secretguard hook bash)\")");
             }
         }
     }
-    if !shell_found && !zshrc.exists() && !bashrc.exists() {
-        println!("✓ Shell Support:   Ready (Zsh, Bash, PowerShell supported)");
+
+    if let Some(rc_file) = configured_rc {
+        println!(
+            "ℹ️  Shell Hook:       Configured in {} (cannot verify whether current shell has it loaded; non-interactive 'bash -c' and subprocesses are not intercepted)",
+            rc_file
+        );
+    } else {
+        println!("ℹ️  Shell Hook:       Not configured in ~/.zshrc or ~/.bashrc (run: secretguard hook bash|zsh|powershell)");
     }
 
     // 3. Shell History Status
@@ -438,19 +442,23 @@ fn run_doctor(engine: &SecretGuardEngine) {
                     println!("⚠️  AI Agent Shield:  .claude/ exists but is NOT in .gitignore (run: secretguard protect-agent)");
                 }
             }
+        } else {
+            println!("⚠️  AI Agent Shield:  .claude/ exists and NO .gitignore was found (run: secretguard protect-agent)");
         }
     } else {
-        println!("✓ AI Agent Shield:  Active (Claude Code, Cursor, MCP configurations checked)");
+        println!("ℹ️  AI Agent Shield:  No .claude/ directory found in current workspace (run: secretguard protect-agent)");
     }
 
     // 5. Git Pre-Commit Hook Status
     let git_dir = pwd.join(".git");
+    let mut precommit_active = false;
     if git_dir.exists() {
         let pre_commit = git_dir.join("hooks").join("pre-commit");
         if pre_commit.exists() {
             if let Ok(c) = std::fs::read_to_string(&pre_commit) {
                 if c.contains("secretguard") {
-                    println!("✓ Git Pre-Commit:   Active (.git/hooks/pre-commit shields commits in <0.02ms)");
+                    println!("✓ Git Pre-Commit:   Active (.git/hooks/pre-commit uses SecretGuard)");
+                    precommit_active = true;
                 } else {
                     println!("ℹ️  Git Pre-Commit:   Installed but not running SecretGuard (run: secretguard install-pre-commit)");
                 }
@@ -468,12 +476,20 @@ fn run_doctor(engine: &SecretGuardEngine) {
         println!("ℹ️  P2P Team Mesh:    Standby (run: secretguard mesh init <PROJ> <USER> <PWD>)");
     }
 
-    // 7. Binary Footprint & Telemetry
-    println!("✓ Binary Footprint: ~1.8 MB (Optimized native Rust with LTO & strip)");
-    println!("✓ Privacy Status:   100% Offline (Zero cloud telemetry, zero remote network calls)");
-    println!("✓ Platform Suite:   25+ Advanced Security & AI Agent Defense Modules active");
+    // 7. Honest Overall Posture Summary
+    println!("✓ Privacy Status:   Local-first CLI (scanner/doctor make zero remote network calls)");
     println!("────────────────────────────────────────────────────");
-    println!("✨ Status: SecretGuard is 100% operational and protecting your workstation!\n");
+    if let Some(rc_file) = configured_rc {
+        if precommit_active {
+            println!("ℹ️  Status: Detection engine ready; shell hook is configured in {} (live shell trap not probed) and git pre-commit hook is installed.\n", rc_file);
+        } else {
+            println!("ℹ️  Status: Detection engine ready; shell hook is configured in {} (live shell trap not probed; non-interactive 'bash -c' and subprocesses are not intercepted).\n", rc_file);
+        }
+    } else if precommit_active {
+        println!("ℹ️  Status: Detection engine ready and git pre-commit hook is installed, but NO interactive shell hook is configured.\n");
+    } else {
+        println!("ℹ️  Status: Detection engine ready, but NO interactive shell hook is configured. Attach one with 'secretguard hook bash|zsh|powershell'.\n");
+    }
 }
 
 fn run_protect_agent(target_dir: Option<&str>, engine: &SecretGuardEngine) {

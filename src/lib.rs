@@ -328,6 +328,41 @@ pub fn strip_ansi_escapes(s: &str) -> String {
     out
 }
 
+fn is_shell_var_reference(val: &str) -> bool {
+    let Some(rest) = val.strip_prefix('$') else {
+        return false;
+    };
+    if let Some(braced) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return !braced.is_empty()
+            && braced
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_password_placeholder_match(rule_id: &str, matched: &str) -> bool {
+    let raw_val = match rule_id {
+        "SG025" => matched
+            .match_indices("-p")
+            .find(|&(i, _)| i > 0 && matched.as_bytes()[i - 1].is_ascii_whitespace())
+            .map(|(i, _)| &matched[i + 2..])
+            .unwrap_or(""),
+        "SG026" => matched.split_once('=').map(|(_, v)| v).unwrap_or(""),
+        _ => return false,
+    }
+    .trim();
+    let is_single_quoted = raw_val.starts_with('\'') && raw_val.ends_with('\'');
+    let unquoted = raw_val.trim_matches(|c| c == '"' || c == '\'');
+    if !is_single_quoted && is_shell_var_reference(unquoted) {
+        return true;
+    }
+    if is_single_quoted && unquoted.starts_with("${") {
+        return false;
+    }
+    entropy::is_placeholder_value(unquoted)
+}
+
 impl SecretGuardEngine {
     pub fn new() -> Self {
         let cfg = config::SecretGuardConfig::load();
@@ -421,7 +456,10 @@ impl SecretGuardEngine {
                 None => p
                     .regex
                     .find_iter(sanitized.as_ref())
-                    .filter(|m| !self.is_token_whitelisted(m.as_str()))
+                    .filter(|m| {
+                        !self.is_token_whitelisted(m.as_str())
+                            && !is_password_placeholder_match(p.rule_id, m.as_str())
+                    })
                     .map(|m| {
                         let s = m.as_str().to_string();
                         (m.start(), m.end(), s.clone(), s)
@@ -437,6 +475,8 @@ impl SecretGuardEngine {
                         let orig_matched = sanitized.get(orig_start..orig_end)?;
                         if self.is_token_whitelisted(norm_matched)
                             || self.is_token_whitelisted(orig_matched)
+                            || is_password_placeholder_match(p.rule_id, norm_matched)
+                            || is_password_placeholder_match(p.rule_id, orig_matched)
                         {
                             None
                         } else {

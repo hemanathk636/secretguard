@@ -741,3 +741,200 @@ fn test_sg_p5_06_secondary_nul_plus_ansi_not_misclassified_as_binary() {
         "genuine binary data with NUL and unrelated control bytes must remain binary"
     );
 }
+
+#[test]
+fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
+    let engine = SecretGuardEngine::new();
+
+    let mysql_pw = ["Sup3r", "S3cret!"].concat();
+    let mysql_cmd = format!("mysql -u admin -p{} mydb", mysql_pw);
+    let mysql_res = engine.scan_and_sanitize(&mysql_cmd);
+    assert!(
+        mysql_res.has_secret,
+        "mysql -p inline password must be detected"
+    );
+    assert!(!mysql_res.sanitized_text.contains(&mysql_pw));
+
+    let quoted_space_pw = ["my pass!", "123"].concat();
+    let mysql_quoted_cmd = format!("mysql -u admin -p\"{}\" mydb", quoted_space_pw);
+    let mysql_quoted_res = engine.scan_and_sanitize(&mysql_quoted_cmd);
+    assert!(
+        mysql_quoted_res.has_secret,
+        "mysql -p quoted password with space and ! must be detected"
+    );
+    assert!(!mysql_quoted_res.sanitized_text.contains(&quoted_space_pw));
+
+    let db_pw = ["hunter2", "horse"].concat();
+    let env_cmd = format!("{}={} ./migrate", "DB_PASSWORD", db_pw);
+    let env_res = engine.scan_and_sanitize(&env_cmd);
+    assert!(
+        env_res.has_secret,
+        "DB_PASSWORD assignment must be detected"
+    );
+    assert!(!env_res.sanitized_text.contains(&db_pw));
+
+    let env_quoted_cmd = format!("{}=\"{}\" ./migrate", "DB_PASSWORD", quoted_space_pw);
+    let env_quoted_res = engine.scan_and_sanitize(&env_quoted_cmd);
+    assert!(
+        env_quoted_res.has_secret,
+        "quoted DB_PASSWORD with space and ! must be detected"
+    );
+    assert!(!env_quoted_res.sanitized_text.contains(&quoted_space_pw));
+
+    // Passwords containing '$' (unquoted, double-quoted, and single-quoted) must be redacted completely with no suffix leaked
+    let dollar_pw = ["Sup3rS$", "ecretTail"].concat();
+    let dollar_env = format!("{}={} ./migrate", "DB_PASSWORD", dollar_pw);
+    let dollar_env_res = engine.scan_and_sanitize(&dollar_env);
+    assert!(dollar_env_res.has_secret);
+    assert!(!dollar_env_res.sanitized_text.contains("ecretTail"));
+    assert_eq!(dollar_env_res.sanitized_text, "[REDACTED] ./migrate");
+
+    let mysql_dollar_pw = ["Abcd$", "xyz99"].concat();
+    let mysql_dollar_cmd = format!("mysql -u a -p{} db", mysql_dollar_pw);
+    let mysql_dollar_res = engine.scan_and_sanitize(&mysql_dollar_cmd);
+    assert!(mysql_dollar_res.has_secret);
+    assert!(!mysql_dollar_res.sanitized_text.contains("xyz99"));
+    assert_eq!(mysql_dollar_res.sanitized_text, "[REDACTED] db");
+
+    let sq_pw = ["pa$$word-", "long-1"].concat();
+    let sq_env = format!("{}='{}' ./migrate", "DB_PASSWORD", sq_pw);
+    let sq_env_res = engine.scan_and_sanitize(&sq_env);
+    assert!(sq_env_res.has_secret);
+    assert!(!sq_env_res.sanitized_text.contains("long-1"));
+
+    let mysql_sq_pw = ["My$ecret", "99"].concat();
+    let mysql_sq_cmd = format!("mysql -u a -p'{}' db", mysql_sq_pw);
+    let mysql_sq_res = engine.scan_and_sanitize(&mysql_sq_cmd);
+    assert!(mysql_sq_res.has_secret);
+    assert!(!mysql_sq_res.sanitized_text.contains("99"));
+
+    // Password containing '-p' followed by placeholder must not bypass redaction
+    let tricky_pw = ["Sup3r-p", "changeme"].concat();
+    let tricky_cmd = format!("mysql -u admin -p{} mydb", tricky_pw);
+    let tricky_res = engine.scan_and_sanitize(&tricky_cmd);
+    assert!(tricky_res.has_secret);
+    assert!(!tricky_res.sanitized_text.contains("Sup3r"));
+
+    // Escaped quote inside double-quoted password must redact the full password
+    let esc_pw = ["abcdef\\\"", "ghijkl"].concat();
+    let esc_env = format!("{}=\"{}\" ./migrate", "DB_PASSWORD", esc_pw);
+    let esc_res = engine.scan_and_sanitize(&esc_env);
+    assert!(esc_res.has_secret);
+    assert!(!esc_res.sanitized_text.contains("ghijkl"));
+
+    // Single-quoted '${VAR}' does not expand in shell and must be flagged
+    let sq_var_env = format!("{}='${{MY_SECRET}}' ./migrate", "DB_PASSWORD");
+    assert!(engine.scan_and_sanitize(&sq_var_env).has_secret);
+
+    // Uppercase '-P3306' (MySQL port flag) must not be flagged as a password
+    assert!(
+        !engine
+            .scan_and_sanitize("mysql -h db -P3306 mydb")
+            .has_secret
+    );
+
+    // Interactive prompt flag (-p without inline password), $VAR / ${VAR}, and placeholders must not false-flag
+    assert!(!engine.scan_and_sanitize("mysql -u root -p mydb").has_secret);
+    assert!(
+        !engine
+            .scan_and_sanitize("mysql -u root -p$MYSQL_PWD mydb")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=$MY_SECRET ./migrate")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=${MY_SECRET} ./migrate")
+            .has_secret
+    );
+    assert!(!engine.scan_and_sanitize("DB_PASSWORD=changeme").has_secret);
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=your_password_here")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=placeholder123")
+            .has_secret
+    );
+}
+
+#[test]
+fn test_audit_history_masks_secrets_by_default_and_doctor_is_honest() {
+    let dir = temp_dir("audit_history_mask");
+    let hist_path = dir.join(".bash_history");
+    let secret = ["sk-proj-", "MaskAuditHistory99887766554433221100"].concat();
+    fs::write(&hist_path, format!("export OPENAI_API_KEY={}\n", secret)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_secretguard");
+    let audit_out = std::process::Command::new(bin)
+        .args(["audit", "history", &hist_path.to_string_lossy()])
+        .output()
+        .expect("run secretguard audit history");
+    assert!(audit_out.status.success());
+    let audit_stdout = String::from_utf8_lossy(&audit_out.stdout);
+    assert!(
+        audit_stdout.contains("Redacted:"),
+        "audit history must show redacted preview: {audit_stdout}"
+    );
+    assert!(
+        !audit_stdout.contains("Original:"),
+        "audit history must not print Original: line by default: {audit_stdout}"
+    );
+    assert!(
+        !audit_stdout.contains(&secret),
+        "audit history must never print raw secret on stdout"
+    );
+
+    let clean_home = dir.join("clean_home");
+    fs::create_dir_all(&clean_home).unwrap();
+    let doctor_out = std::process::Command::new(bin)
+        .arg("doctor")
+        .env("HOME", &clean_home)
+        .env("USERPROFILE", &clean_home)
+        .output()
+        .expect("run secretguard doctor");
+    assert!(doctor_out.status.success());
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(
+        !doctor_stdout.contains("100% operational"),
+        "doctor must not claim 100% operational when no hook is installed: {doctor_stdout}"
+    );
+    assert!(
+        !doctor_stdout.contains("Loaded"),
+        "doctor must not claim hook is Loaded: {doctor_stdout}"
+    );
+    assert!(
+        doctor_stdout.contains("NO interactive shell hook is configured"),
+        "doctor must report missing shell hook plainly: {doctor_stdout}"
+    );
+
+    // Hook configured in ~/.bashrc -> doctor reports Configured only (never Loaded)
+    fs::write(
+        clean_home.join(".bashrc"),
+        "eval \"$(secretguard hook bash)\"\n",
+    )
+    .unwrap();
+    let doctor_cfg_only = std::process::Command::new(bin)
+        .arg("doctor")
+        .env("HOME", &clean_home)
+        .env("USERPROFILE", &clean_home)
+        .output()
+        .expect("run secretguard doctor config-only");
+    assert!(doctor_cfg_only.status.success());
+    let doctor_cfg_stdout = String::from_utf8_lossy(&doctor_cfg_only.stdout);
+    assert!(
+        doctor_cfg_stdout.contains("Configured in ~/.bashrc"),
+        "doctor must report Configured in ~/.bashrc: {doctor_cfg_stdout}"
+    );
+    assert!(
+        !doctor_cfg_stdout.contains("Loaded"),
+        "doctor must never claim hook is Loaded from config or env: {doctor_cfg_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
