@@ -224,18 +224,23 @@ Measured across a **synthetic test suite of 1,000 commands** (500 synthetic cred
 SecretGuard provides a **cooperative, provider-independent security control plane** for AI coding agents and MCP clients (see [ARCHITECTURE.md](ARCHITECTURE.md), [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)):
 
 - **Protocol-Level Mediation (Not an OS Sandbox):** SecretGuard enforces deny-first tool authorization (`ToolAuthorizationEngine`), workspace-bound filesystem traversal (`workspace_fs`), session lifecycle/sequence replay protection (`AgentSessionManager`), and mandatory audit-before-exec in firewall wrapper mode. It **complements** native AI provider sandboxing rather than replacing OS-level containment; native agent tools outside the MCP/wrapper path can bypass mediation unless separately restricted.
-- **Dashboard Status:** The authenticated local dashboard backend (Phase 7: single-use bootstrap token, `HttpOnly; SameSite=Strict` cookies, fixed-digest CSRF validation, `/api/status`, `/api/scan`) is implemented. The full **Futuristic Security Command Center UI** is planned for Stage 4 (Phases 22–32).
+- **Detection & Shell Hook Limits:** Secret detection is pattern- and entropy-based and is **not exhaustive** across all possible password or token formats. Interactive shell hooks protect your interactive terminal only and do not intercept non-interactive `bash -c` or agent-spawned subprocesses.
+- **Dashboard Status:** The authenticated local dashboard backend (Phase 7) and Stage 4 Command Center UI through Phase 26 (Overview, Secret Intelligence, AI Agents, and MCP & Tools) are implemented. Phases 27–32 are upcoming.
 
 ---
 
 ## Release Notes
 
-### `v1.0.2` (Latest Published Stable Release — 2026-12-20)
+### `v1.0.3` (Latest Published Stable Release — 2026-12-23)
+- **Trust & CLI Polish:** Masks secrets by default in `audit history` and `clean-history` (`Original:`/`Before:` removed), creates `clean-history` backups with `0600` permissions on Unix and an explicit raw-secret warning, makes `secretguard doctor` honest about configured-vs-loaded hooks and measured latency, and trims top-level/--help `audit` menus.
+- **Expanded Password & Header Rules (`SG025`–`SG030`):** Detects inline MySQL CLI (`-p`/`--password=`), `DB_PASSWORD`/`PGPASSWORD`/`MYSQL_PWD` (including `$`, escaped spaces, and POSIX `'\''` quotes), cURL `-u` Basic Auth, `sshpass -p`, `docker login -p`, and `Authorization: Bearer` tokens while ignoring `$VAR`/`${VAR}`, `--password-stdin`, and placeholders.
+- **Stage 4 Security Command Center (Phases 22–26):** Adds the authenticated local web UI for Overview, Secret Intelligence, AI Agents, and MCP & Tool Monitoring (`GET /api/secrets/intelligence`, `/api/agents/overview`, `/api/mcp/overview`), plus Linux `O_PATH` Landlock directory anchoring and read-only audit probing.
+
+### `v1.0.2` (Previous Stable Release — 2026-12-20)
 - Replaces 6 stale hardcoded `v1.0.0` user-visible string occurrences across 5 source files (`src/main.rs` `--version`/`-V`/`version` and `--help`, `src/firewall.rs`, `src/init.rs`, `src/vault.rs`, and `src/dashboard.rs` HTML footer) with compile-time `env!("CARGO_PKG_VERSION")`.
 - Preserves `rust-version = "1.78"` MSRV compatibility across all targets by pinning `base64ct` to `1.6.0` in `Cargo.lock` and replacing `std::iter::repeat_n` in `tests/mcp_test.rs` with `std::iter::repeat(b'x').take(...)`.
 - Adds `tests/version_consistency_test.rs` (5 integration tests covering `--version`/`-V`/`version`, `--help`, `agent-firewall` & `init` banners, `DashboardStatusDTO.version` + HTTP `GET /` HTML footer, and MCP `serverInfo.version`) plus RAII `Drop` environment/temp-directory isolation across `tests/firewall_test.rs` and `tests/mcp_test.rs`.
 - Published release artifacts (`v1.0.2`, 12 assets) are immutable and verified across Windows 11 (`x86_64` MSVC), WSL2 Ubuntu (`x86_64` Linux), macOS Apple Silicon (`aarch64`), and macOS Intel (`x86_64`).
-- **Post-`v1.0.2` `main` fixes (unreleased):** Subsequent commits on `main` (including `1162eadd`) add Linux `O_PATH` parent-directory anchoring for Landlock compatibility, `AuditLedger::probe_and_load_readonly` read-only posture probing, `AuditKernelLock` error propagation, and MCP test reliability improvements. Published `v1.0.2` binaries predate those `main` fixes and are distinct from post-release `main` builds.
 
 ### `v1.0.1` (Previous Stable Release — 2026-12-18)
 - Configures the production air-gapped Ed25519 Minisign trust root (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) with fail-closed dual-layer verification (`minisign` + GitHub OIDC SLSA provenance) across `install.sh`, `install.ps1`, `scripts/release_trust.json`, and `.github/workflows/release.yml`.
