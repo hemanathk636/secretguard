@@ -10,8 +10,9 @@ We actively maintain and provide security patches for the following versions:
 
 | Version | Supported          | Security Status |
 | ------- | ------------------ | --------------- |
-| 1.0.2   | :white_check_mark: | Active (Latest Published Stable Release — 2026-12-20; immutable artifacts) |
-| `main` (post-`v1.0.2`) | :white_check_mark: | Development baseline (includes `1162eadd` Linux `O_PATH` Landlock fix & read-only audit probing) |
+| 1.0.3   | :white_check_mark: | Active (Latest Published Stable Release — 2026-12-23; immutable artifacts) |
+| 1.0.2   | :white_check_mark: | Previous Stable Release — 2026-12-20 (immutable artifacts) |
+| `main`  | :white_check_mark: | Development baseline |
 | 0.3.x   | :white_check_mark: | Critical Security Fixes Only |
 | < 0.3.0 | :x:                | Unsupported (Please upgrade) |
 

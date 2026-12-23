@@ -5,9 +5,21 @@ All notable changes to SecretGuard are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.3] - 2026-12-23
 
-_Pending `v1.0.2` release (`Cargo.toml` / `Cargo.lock` bumped to `1.0.2`; tag `v1.0.2` not yet created)._
+### Added
+- **Stage 4 Security Command Center (Phases 22–26):** Responsive authenticated dashboard shell (`src/dashboard.rs`), Live Security Overview, Secret Intelligence Center (`GET /api/secrets/intelligence` with bounded header-only vault inspection & aggregate lifecycle posture), AI Agent Command Center (`GET /api/agents/overview`), and MCP & Tool Monitoring (`GET /api/mcp/overview`).
+- **Additional Credential Patterns (`SG025`–`SG030`):** Added high-confidence rules for MySQL/MariaDB password flags, `DB_PASSWORD`/`PGPASSWORD`/`MYSQL_PWD`/database env assignments (including escaped spaces, `$`, and POSIX `'...'\\''...'` quoting), cURL `-u` Basic Auth, `sshpass`, `docker login`, and `Authorization: Bearer` tokens, while filtering `$VAR`/`${VAR}` references, `docker login --password-stdin`, and placeholders.
+
+### Changed
+- **Honest `secretguard doctor` & Core-First `--help`:** `doctor` reports configured rc files without claiming live trap loading or `100% operational`, gates `Sub-millisecond verified` on `< 1000.0 µs`, and top-level `--help` / `audit --help` lead with core commands without exaggerated claims.
+
+### Security
+- **Zero Raw Secret Output in History Commands:** Removed `Original:` from `audit history` and `Before:` from `clean-history` so secrets are masked (`Redacted:` / `After:`) by default.
+- **Restricted History Backups (`0o600`):** `audit clean-history` creates `.backup.<ts>` and `.tmp.<ts>` atomically via `OpenOptions::create_new(true)` with `mode(0o600)` on Unix and warns that the backup still contains raw secrets.
+- **Post-`v1.0.2` Hardening:** Includes Linux `O_PATH` parent-directory anchoring for Landlock compatibility, `AuditLedger::probe_and_load_readonly`, and `AuditKernelLock` error propagation.
+
+## [1.0.2] - 2026-12-20
 
 ### Fixed
 - Replaced 6 stale hardcoded `v1.0.0` user-visible string occurrences across 5 source files (`src/main.rs` `--version`/`-V`/`version` and `--help`, `src/firewall.rs`, `src/init.rs`, `src/vault.rs`, and `src/dashboard.rs` HTML footer) with compile-time `env!("CARGO_PKG_VERSION")`.
