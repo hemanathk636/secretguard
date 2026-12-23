@@ -808,6 +808,31 @@ fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
     assert!(mysql_sq_res.has_secret);
     assert!(!mysql_sq_res.sanitized_text.contains("99"));
 
+    // Password containing '-p' followed by placeholder must not bypass redaction
+    let tricky_pw = ["Sup3r-p", "changeme"].concat();
+    let tricky_cmd = format!("mysql -u admin -p{} mydb", tricky_pw);
+    let tricky_res = engine.scan_and_sanitize(&tricky_cmd);
+    assert!(tricky_res.has_secret);
+    assert!(!tricky_res.sanitized_text.contains("Sup3r"));
+
+    // Escaped quote inside double-quoted password must redact the full password
+    let esc_pw = ["abcdef\\\"", "ghijkl"].concat();
+    let esc_env = format!("{}=\"{}\" ./migrate", "DB_PASSWORD", esc_pw);
+    let esc_res = engine.scan_and_sanitize(&esc_env);
+    assert!(esc_res.has_secret);
+    assert!(!esc_res.sanitized_text.contains("ghijkl"));
+
+    // Single-quoted '${VAR}' does not expand in shell and must be flagged
+    let sq_var_env = format!("{}='${{MY_SECRET}}' ./migrate", "DB_PASSWORD");
+    assert!(engine.scan_and_sanitize(&sq_var_env).has_secret);
+
+    // Uppercase '-P3306' (MySQL port flag) must not be flagged as a password
+    assert!(
+        !engine
+            .scan_and_sanitize("mysql -h db -P3306 mydb")
+            .has_secret
+    );
+
     // Interactive prompt flag (-p without inline password), $VAR / ${VAR}, and placeholders must not false-flag
     assert!(!engine.scan_and_sanitize("mysql -u root -p mydb").has_secret);
     assert!(

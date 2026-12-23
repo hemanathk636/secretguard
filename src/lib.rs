@@ -343,15 +343,24 @@ fn is_shell_var_reference(val: &str) -> bool {
 
 fn is_password_placeholder_match(rule_id: &str, matched: &str) -> bool {
     let raw_val = match rule_id {
-        "SG025" => matched.rsplit("-p").next().unwrap_or(""),
+        "SG025" => matched
+            .match_indices("-p")
+            .find(|&(i, _)| i > 0 && matched.as_bytes()[i - 1].is_ascii_whitespace())
+            .map(|(i, _)| &matched[i + 2..])
+            .unwrap_or(""),
         "SG026" => matched.split_once('=').map(|(_, v)| v).unwrap_or(""),
         _ => return false,
     }
     .trim();
     let is_single_quoted = raw_val.starts_with('\'') && raw_val.ends_with('\'');
     let unquoted = raw_val.trim_matches(|c| c == '"' || c == '\'');
-    (!is_single_quoted && is_shell_var_reference(unquoted))
-        || entropy::is_placeholder_value(unquoted)
+    if !is_single_quoted && is_shell_var_reference(unquoted) {
+        return true;
+    }
+    if is_single_quoted && unquoted.starts_with("${") {
+        return false;
+    }
+    entropy::is_placeholder_value(unquoted)
 }
 
 impl SecretGuardEngine {
