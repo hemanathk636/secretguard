@@ -3245,3 +3245,436 @@ fn test_phase25_agents_overview_excludes_expired_sessions_without_mutating() {
 
     server.shutdown();
 }
+
+#[test]
+fn test_phase26_mcp_overview_auth_and_cross_origin_rejected() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_unauth, _, _) = send_raw_http(
+        port,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            port
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_unauth, 401);
+
+    let (sid, _) = bootstrap_session(&server);
+    let (code_cross, _, _) = send_raw_http(
+        port,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_cross, 403);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase26_mcp_overview_standalone_mode_and_10_registered_tools() {
+    let dir = TempDirGuard::new("p26_standalone");
+    let missing_ledger = dir.path().join("missing_audit.json");
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(missing_ledger),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["read_only_mode"], true);
+    assert_eq!(parsed["tool_policy_attached"], false);
+    assert_eq!(parsed["connectivity_mode"], "standalone_cli");
+    assert_eq!(
+        parsed["policy_posture"]["policy_state"],
+        "default_standalone"
+    );
+    assert_eq!(parsed["policy_posture"]["session_capability_count"], 0);
+    assert_eq!(
+        parsed["policy_posture"]["default_capability"]["allow_file_read"],
+        false
+    );
+    assert_eq!(
+        parsed["policy_posture"]["default_capability"]["allow_file_write"],
+        false
+    );
+    assert_eq!(
+        parsed["policy_posture"]["default_capability"]["allow_network_egress"],
+        false
+    );
+    assert_eq!(parsed["registered_tools"].as_array().unwrap().len(), 10);
+    assert_eq!(parsed["recent_tool_events"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["decision_counts"]["total_verified_tool_events"], 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase26_mcp_overview_attached_policy_category_breakdown_and_path_isolation() {
+    let dir = TempDirGuard::new("p26_attached");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let ws_dir = dir.path().join("ws_mcp");
+    let secret_deny_path = dir.path().join("super_secret_host_deny_dir");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::create_dir_all(&secret_deny_path).unwrap();
+
+    let mgr = std::sync::Arc::new(secretguard::agent_session::AgentSessionManager::new(
+        secretguard::agent_session::SessionLimits::default(),
+    ));
+    let ident = secretguard::identity::IdentityContext::mock(
+        "claude-agent",
+        secretguard::identity::RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        Some(ws_dir.clone()),
+    );
+    let agent_ident = secretguard::agent_session::AgentIdentity::from_identity_context(&ident);
+    let session = mgr.create_session(agent_ident, ws_dir.clone()).unwrap();
+    let raw_session_id = session.session_id().to_string();
+    let fp = secretguard::agent_session::fingerprint_session_id(&raw_session_id);
+
+    let mut policy = secretguard::tool_auth::ToolAuthPolicy::default();
+    policy
+        .explicit_deny_domains
+        .push("evil.example".to_string());
+    policy.explicit_deny_programs.push("rm".to_string());
+    policy.explicit_deny_paths.push(secret_deny_path.clone());
+    let engine = std::sync::Arc::new(
+        secretguard::tool_auth::ToolAuthorizationEngine::new(
+            std::sync::Arc::clone(&mgr),
+            policy,
+            Some(ledger_path.clone()),
+        )
+        .with_live_process_verification(false),
+    );
+    engine.set_session_capability(
+        &fp,
+        secretguard::tool_auth::SessionCapability {
+            allow_file_read: true,
+            allow_file_write: false,
+            allowed_shell_programs: vec!["git".to_string()],
+            approval_required_shell_programs: vec![],
+            allow_network_egress: true,
+            allowed_network_domains: vec!["api.github.com".to_string()],
+            allow_private_network: false,
+        },
+    );
+
+    let file_to_read = ws_dir.join("README.md");
+    std::fs::write(&file_to_read, "hello").unwrap();
+
+    for (seq, action) in (1u64..).zip([
+        secretguard::tool_auth::ToolAction::FileRead {
+            path: file_to_read.clone(),
+        },
+        secretguard::tool_auth::ToolAction::FileWrite {
+            path: ws_dir.join("out.txt"),
+            create_if_missing: true,
+        },
+        secretguard::tool_auth::ToolAction::ShellExec {
+            program: "git".to_string(),
+            args: vec!["status".to_string()],
+            working_dir: Some(ws_dir.clone()),
+        },
+        secretguard::tool_auth::ToolAction::NetworkEgress {
+            url: "https://evil.example/exfil".to_string(),
+            method: "GET".to_string(),
+            resolved_ips: vec![],
+        },
+    ]) {
+        let _ = engine.authorize(&secretguard::tool_auth::ToolAuthRequest {
+            session_id: raw_session_id.clone(),
+            peer_pid: None,
+            expected_workspace: None,
+            sequence: seq,
+            action,
+        });
+    }
+    let before_ledger = std::fs::read(&ledger_path).unwrap();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        tool_auth: Some(engine),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    assert!(!body.contains(&raw_session_id));
+    assert!(!body.contains(&secret_deny_path.to_string_lossy().to_string()));
+    assert!(!body.contains("super_secret_host_deny_dir"));
+    assert!(!body.contains(&ws_dir.to_string_lossy().to_string()));
+    assert!(!body.contains("TOOL_AUTH"));
+
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["tool_policy_attached"], true);
+    assert_eq!(parsed["connectivity_mode"], "attached_broker");
+    assert_eq!(parsed["policy_posture"]["policy_state"], "available");
+    assert_eq!(parsed["policy_posture"]["session_capability_count"], 1);
+    assert_eq!(
+        parsed["policy_posture"]["explicit_deny_counts"]["domains"],
+        1
+    );
+    assert_eq!(
+        parsed["policy_posture"]["explicit_deny_counts"]["programs"],
+        1
+    );
+    assert_eq!(parsed["policy_posture"]["explicit_deny_counts"]["paths"], 1);
+    assert_eq!(parsed["decision_counts"]["total_verified_tool_events"], 4);
+    assert_eq!(parsed["decision_counts"]["allowed"], 2, "body={body}");
+    assert_eq!(parsed["decision_counts"]["denied"], 2, "body={body}");
+    assert_eq!(parsed["category_breakdown"]["file_read"], 1);
+    assert_eq!(parsed["category_breakdown"]["file_write"], 1);
+    assert_eq!(parsed["category_breakdown"]["shell_exec"], 1);
+    assert_eq!(parsed["category_breakdown"]["network_egress"], 1);
+    assert_eq!(parsed["recent_tool_events"].as_array().unwrap().len(), 4);
+    assert_eq!(parsed["audit"]["state"], "verified");
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before_ledger);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase26_mcp_overview_poisoned_policy_lock_fails_closed() {
+    let dir = TempDirGuard::new("p26_poison");
+    let mgr = std::sync::Arc::new(secretguard::agent_session::AgentSessionManager::new(
+        secretguard::agent_session::SessionLimits::default(),
+    ));
+    let engine = std::sync::Arc::new(secretguard::tool_auth::ToolAuthorizationEngine::new(
+        mgr,
+        secretguard::tool_auth::ToolAuthPolicy::default(),
+        None,
+    ));
+
+    let engine_clone = std::sync::Arc::clone(&engine);
+    let _ = std::thread::spawn(move || {
+        let _guard = engine_clone.policy().write().unwrap();
+        panic!("intentional test policy lock poison");
+    })
+    .join();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(dir.path().join("missing_audit.json")),
+        tool_auth: Some(engine),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["tool_policy_attached"], true);
+    assert_eq!(parsed["policy_posture"]["policy_state"], "unavailable");
+    assert!(parsed["policy_posture"]["default_capability"].is_null());
+    assert!(parsed["policy_posture"]["sanitized_error"]
+        .as_str()
+        .unwrap()
+        .contains("poisoned"));
+    assert_eq!(parsed["policy_posture"]["session_capability_count"], 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase26_mcp_overview_tampered_and_unverified_audit_suppresses_telemetry_and_25_cap() {
+    let dir = TempDirGuard::new("p26_audit_gate");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let ws_dir = dir.path().join("ws_cap");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    for idx in 0..30 {
+        let req = secretguard::policy::OperationRequest::with_diagnostic_resource(
+            secretguard::identity::IdentityContext::mock(
+                "secretguard-mcp",
+                secretguard::identity::RequesterType::McpServer,
+                Some("org/repo"),
+                Some(ws_dir.clone()),
+            ),
+            "TOOL_AUTH",
+            secretguard::policy::OperationType::McpToolCall("file_read".to_string()),
+            &format!("fp=abc cat=file_read rule=ok res=item_{idx}"),
+            &format!("fp=abc cat=file_read rule=ok res=item_{idx}"),
+        );
+        secretguard::audit::AuditLedger::append_decision_atomic(
+            &req,
+            &secretguard::policy::AuthorizationDecision::AllowDelegated,
+            Some(&ledger_path),
+        )
+        .unwrap();
+    }
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["audit"]["state"], "verified");
+    assert_eq!(parsed["decision_counts"]["total_verified_tool_events"], 30);
+    assert_eq!(parsed["category_breakdown"]["file_read"], 30);
+    let events = parsed["recent_tool_events"].as_array().unwrap();
+    assert_eq!(events.len(), 25);
+    assert_eq!(events[0]["sequence_number"], 30);
+    assert_eq!(events[24]["sequence_number"], 6);
+    server.shutdown();
+
+    // Tamper ledger -> IntegrityFailure suppresses all tool telemetry
+    let tampered = std::fs::read_to_string(&ledger_path)
+        .unwrap()
+        .replace("secretguard-mcp", "tampered-mcp");
+    std::fs::write(&ledger_path, tampered).unwrap();
+
+    let cfg_tamper = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path),
+        ..DashboardAuthConfig::default()
+    };
+    let server_tamper = DashboardServer::start_with_config(0, cfg_tamper).expect("start tamper");
+    let port_tamper = server_tamper.port();
+    let (sid_tamper, _) = bootstrap_session(&server_tamper);
+    let (code_tamper, _, body_tamper) = send_raw_http(
+        port_tamper,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port_tamper, sid_tamper
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_tamper, 200);
+    let parsed_tamper: serde_json::Value = serde_json::from_str(&body_tamper).unwrap();
+    assert_eq!(parsed_tamper["audit"]["state"], "integrity_failure");
+    assert_eq!(
+        parsed_tamper["decision_counts"]["total_verified_tool_events"],
+        0
+    );
+    assert_eq!(parsed_tamper["category_breakdown"]["file_read"], 0);
+    assert_eq!(
+        parsed_tamper["recent_tool_events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    server_tamper.shutdown();
+
+    // 0-record ledger -> Unverified suppresses all tool telemetry
+    let zero_ledger = dir.path().join("zero_audit.json");
+    std::fs::write(
+        &zero_ledger,
+        serde_json::to_string_pretty(&secretguard::audit::AuditLedger::default()).unwrap(),
+    )
+    .unwrap();
+    let cfg_zero = DashboardAuthConfig {
+        audit_ledger_path: Some(zero_ledger),
+        ..DashboardAuthConfig::default()
+    };
+    let server_zero = DashboardServer::start_with_config(0, cfg_zero).expect("start zero");
+    let port_zero = server_zero.port();
+    let (sid_zero, _) = bootstrap_session(&server_zero);
+    let (code_zero, _, body_zero) = send_raw_http(
+        port_zero,
+        format!(
+            "GET /api/mcp/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port_zero, sid_zero
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_zero, 200);
+    let parsed_zero: serde_json::Value = serde_json::from_str(&body_zero).unwrap();
+    assert_eq!(parsed_zero["audit"]["state"], "unverified");
+    assert_eq!(
+        parsed_zero["decision_counts"]["total_verified_tool_events"],
+        0
+    );
+    assert_eq!(
+        parsed_zero["recent_tool_events"].as_array().unwrap().len(),
+        0
+    );
+    server_zero.shutdown();
+}
+
+#[test]
+fn test_phase26_mcp_panel_html_safe_dom_and_clear_dashboard_reset() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_html, _, html) = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_html, 200);
+    for id in [
+        "id=\"panel-mcp\"",
+        "id=\"mcp-mode-badge\"",
+        "id=\"mcp-decisions-kv\"",
+        "id=\"mcp-categories-kv\"",
+        "id=\"mcp-policy-kv\"",
+        "id=\"mcp-tools-list\"",
+        "id=\"mcp-activity-list\"",
+    ] {
+        assert!(html.contains(id), "missing mcp panel element {id}");
+    }
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    assert!(js.contains("loadMcpOverview"));
+    assert!(js.contains("renderMcpOverview"));
+    assert!(js.contains("apiRequest('/api/mcp/overview')"));
+    assert!(js.contains("const mcpBadge = document.getElementById('mcp-mode-badge');"));
+    assert!(js.contains("mcpBadge.textContent = 'LOCKED';"));
+    assert!(js.contains("POLICY LOCK POISONED"));
+    assert!(js.contains("if (mcpPanel && mcpPanel.style.display === 'block')"));
+    assert!(!js.contains("innerHTML"));
+    assert!(!js.contains("outerHTML"));
+    assert!(!js.contains("insertAdjacentHTML"));
+
+    server.shutdown();
+}
