@@ -611,7 +611,12 @@ fn test_phase17_2_openshell_placeholders_and_real_secret_detection() {
         }),
         to,
     );
-    assert_eq!(mcp_mix["result"]["isError"], false);
+    assert_eq!(
+        mcp_mix["result"]["isError"],
+        false,
+        "scan_path returned isError=true: {}",
+        mcp.redact_diagnostic(&mcp_mix.to_string())
+    );
     let mcp_mix_json: Value =
         serde_json::from_str(mcp_mix["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(mcp_mix_json["leaks_found"].as_u64().unwrap_or(0) >= 2);

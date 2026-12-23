@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
 /// Per-connection IPC read/write timeout in seconds to prevent slow-client blocking DoS
 const IPC_IO_TIMEOUT_SECS: u64 = 5;
+pub const IPC_AUTH_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 /// Fixed worker pool thread count shared across every IPC listener
 const IPC_WORKER_POOL_SIZE: usize = 16;
 /// Fixed bounded queue capacity for pending accepted IPC connections
@@ -1601,11 +1602,12 @@ fn exchange_ipc_message<S: Read + Write + DeadlineRead>(
         .map_err(|e| format!("Invalid IPC response: {}", e))
 }
 
-/// Client helper: sends an authenticated IPC message across loopback TCP socket
-/// with bounded connect/write/read timeouts and bounded response framing.
-pub fn send_ipc_request(port: u16, msg: &IpcMessage) -> Result<IpcMessage, String> {
+fn send_ipc_request_with_timeout(
+    port: u16,
+    msg: &IpcMessage,
+    timeout: Duration,
+) -> Result<IpcMessage, String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("Failed to connect to SecretGuard IPC service: {}", e))?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -1613,10 +1615,18 @@ pub fn send_ipc_request(port: u16, msg: &IpcMessage) -> Result<IpcMessage, Strin
     exchange_ipc_message(&mut stream, msg, timeout)
 }
 
+/// Client helper: sends an authenticated IPC message across loopback TCP socket
+/// with bounded connect/write/read timeouts and bounded response framing.
+pub fn send_ipc_request(port: u16, msg: &IpcMessage) -> Result<IpcMessage, String> {
+    send_ipc_request_with_timeout(port, msg, Duration::from_secs(IPC_IO_TIMEOUT_SECS))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-/// Client helper: sends an authenticated IPC message across a Unix domain socket
-/// after verifying the target is a real socket owned by the current user and not a symlink.
-pub fn send_ipc_request_uds(socket_path: &Path, msg: &IpcMessage) -> Result<IpcMessage, String> {
+fn send_ipc_request_uds_with_timeout(
+    socket_path: &Path,
+    msg: &IpcMessage,
+    timeout: Duration,
+) -> Result<IpcMessage, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
 
@@ -1629,7 +1639,6 @@ pub fn send_ipc_request_uds(socket_path: &Path, msg: &IpcMessage) -> Result<IpcM
         );
     }
 
-    let timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("Failed to connect to SecretGuard UDS IPC service: {}", e))?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -1637,17 +1646,56 @@ pub fn send_ipc_request_uds(socket_path: &Path, msg: &IpcMessage) -> Result<IpcM
     exchange_ipc_message(&mut stream, msg, timeout)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Client helper: sends an authenticated IPC message across a Unix domain socket
+/// after verifying the target is a real socket owned by the current user and not a symlink.
+pub fn send_ipc_request_uds(socket_path: &Path, msg: &IpcMessage) -> Result<IpcMessage, String> {
+    send_ipc_request_uds_with_timeout(socket_path, msg, Duration::from_secs(IPC_IO_TIMEOUT_SECS))
+}
+
+fn send_ipc_request_transport_with_timeout(
+    transport: &IpcTransport,
+    msg: &IpcMessage,
+    timeout: Duration,
+) -> Result<IpcMessage, String> {
+    match transport {
+        IpcTransport::Tcp(port) => send_ipc_request_with_timeout(*port, msg, timeout),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        IpcTransport::Uds(path) => send_ipc_request_uds_with_timeout(path, msg, timeout),
+        IpcTransport::Disabled => Err("SecretGuard IPC transport is not configured".to_string()),
+    }
+}
+
 /// Sends an authenticated IPC message over the configured `IpcTransport`, failing closed if disabled.
 pub fn send_ipc_request_transport(
     transport: &IpcTransport,
     msg: &IpcMessage,
 ) -> Result<IpcMessage, String> {
-    match transport {
-        IpcTransport::Tcp(port) => send_ipc_request(*port, msg),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        IpcTransport::Uds(path) => send_ipc_request_uds(path, msg),
-        IpcTransport::Disabled => Err("SecretGuard IPC transport is not configured".to_string()),
+    send_ipc_request_transport_with_timeout(
+        transport,
+        msg,
+        Duration::from_secs(IPC_IO_TIMEOUT_SECS),
+    )
+}
+
+/// Sends an initial `IpcMessage::Authenticate` handshake using the dedicated
+/// `IPC_AUTH_HANDSHAKE_TIMEOUT_SECS` (15s) without altering `IPC_IO_TIMEOUT_SECS` (5s)
+/// for normal IPC/authorization requests. Fails closed for any non-`Authenticate` message.
+pub fn send_ipc_auth_handshake(
+    transport: &IpcTransport,
+    msg: &IpcMessage,
+) -> Result<IpcMessage, String> {
+    if !matches!(msg, IpcMessage::Authenticate { .. }) {
+        return Err(
+            "Security Fail-Closed: send_ipc_auth_handshake only accepts Authenticate messages."
+                .to_string(),
+        );
     }
+    send_ipc_request_transport_with_timeout(
+        transport,
+        msg,
+        Duration::from_secs(IPC_AUTH_HANDSHAKE_TIMEOUT_SECS),
+    )
 }
 
 fn session_to_identity(session: &AuthenticatedSession) -> IdentityContext {
@@ -2615,5 +2663,41 @@ mod tests {
             std::os::unix::fs::symlink(&target, &token_path).unwrap();
             assert!(IpcServer::get_or_create_token().is_err());
         }
+    }
+
+    #[test]
+    fn test_auth_handshake_timeout_does_not_alter_normal_ipc_timeout() {
+        assert_eq!(IPC_IO_TIMEOUT_SECS, 5);
+        assert_eq!(IPC_AUTH_HANDSHAKE_TIMEOUT_SECS, 15);
+
+        // Non-Authenticate messages must fail closed in send_ipc_auth_handshake
+        let non_auth = IpcMessage::AuthorizeRequest {
+            session_id: "sess_1".to_string(),
+            credential_name: "GITHUB_TOKEN".to_string(),
+            operation: "git:fetch".to_string(),
+            target_resource: "https://api.github.com".to_string(),
+            sequence: Some(1),
+        };
+        let err = send_ipc_auth_handshake(&IpcTransport::Disabled, &non_auth).unwrap_err();
+        assert!(err.contains("only accepts Authenticate"));
+
+        // Normal send_ipc_request_transport must still enforce IPC_IO_TIMEOUT_SECS (5s)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalled listener");
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_secs(7));
+        });
+
+        let started = Instant::now();
+        let res = send_ipc_request_transport(&IpcTransport::Tcp(port), &non_auth);
+        let elapsed = started.elapsed();
+        assert!(res.is_err());
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(10),
+            "normal IPC timeout should remain ~5s (not 15s), elapsed: {:?}",
+            elapsed
+        );
+        let _ = server_handle.join();
     }
 }
