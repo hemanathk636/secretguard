@@ -127,8 +127,7 @@ impl McpGatewayState {
             pid: my_pid,
         };
 
-        let session_id = match crate::ipc::send_ipc_request_transport(&broker_transport, &auth_msg)
-        {
+        let session_id = match crate::ipc::send_ipc_auth_handshake(&broker_transport, &auth_msg) {
             Ok(crate::ipc::IpcMessage::AuthenticateResponse {
                 authenticated,
                 session_id,
