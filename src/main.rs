@@ -373,15 +373,10 @@ fn run_doctor(engine: &SecretGuardEngine) {
         println!("⚠️  Detection Engine: Test key evaluation failed");
     }
 
-    // 2. Shell Integration Detection (config vs live loaded session)
+    // 2. Shell Integration Detection (config file presence only; runtime trap is not probed)
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-
-    let shell_loaded = env::var("SECRETGUARD_HOOK_ACTIVE")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
 
     let zshrc = Path::new(&home).join(".zshrc");
     let bashrc = Path::new(&home).join(".bashrc");
@@ -406,18 +401,13 @@ fn run_doctor(engine: &SecretGuardEngine) {
         }
     }
 
-    if let Some(ref active_shell) = shell_loaded {
+    if let Some(rc_file) = configured_rc {
         println!(
-            "✓ Shell Hook:       Loaded in current shell ({})",
-            active_shell
-        );
-    } else if let Some(rc_file) = configured_rc {
-        println!(
-            "⚠️  Shell Hook:       Configured in {} (NOT loaded in current shell — run: source {} or open a new shell)",
-            rc_file, rc_file
+            "ℹ️  Shell Hook:       Configured in {} (cannot verify whether current shell has it loaded; non-interactive 'bash -c' and subprocesses are not intercepted)",
+            rc_file
         );
     } else {
-        println!("ℹ️  Shell Hook:       Not configured or loaded (run: secretguard hook bash|zsh|powershell)");
+        println!("ℹ️  Shell Hook:       Not configured in ~/.zshrc or ~/.bashrc (run: secretguard hook bash|zsh|powershell)");
     }
 
     // 3. Shell History Status
@@ -489,14 +479,16 @@ fn run_doctor(engine: &SecretGuardEngine) {
     // 7. Honest Overall Posture Summary
     println!("✓ Privacy Status:   Local-first CLI (scanner/doctor make zero remote network calls)");
     println!("────────────────────────────────────────────────────");
-    if shell_loaded.is_some() && precommit_active {
-        println!("✓ Status: Detection engine ready; interactive shell hook is loaded in this shell and git pre-commit hook is installed.\n");
-    } else if shell_loaded.is_some() {
-        println!("✓ Status: Detection engine ready; interactive shell hook is loaded in this shell (non-interactive 'bash -c' and subprocesses are not intercepted).\n");
-    } else if let Some(rc_file) = configured_rc {
-        println!("⚠️  Status: Detection engine ready; shell hook is configured in {} but NOT loaded in this shell (reload shell to activate).\n", rc_file);
+    if let Some(rc_file) = configured_rc {
+        if precommit_active {
+            println!("ℹ️  Status: Detection engine ready; shell hook is configured in {} (live shell trap not probed) and git pre-commit hook is installed.\n", rc_file);
+        } else {
+            println!("ℹ️  Status: Detection engine ready; shell hook is configured in {} (live shell trap not probed; non-interactive 'bash -c' and subprocesses are not intercepted).\n", rc_file);
+        }
+    } else if precommit_active {
+        println!("ℹ️  Status: Detection engine ready and git pre-commit hook is installed, but NO interactive shell hook is configured.\n");
     } else {
-        println!("ℹ️  Status: Detection engine ready, but NO interactive shell hook is loaded. Attach one with 'secretguard hook bash|zsh|powershell'.\n");
+        println!("ℹ️  Status: Detection engine ready, but NO interactive shell hook is configured. Attach one with 'secretguard hook bash|zsh|powershell'.\n");
     }
 }
 
@@ -742,7 +734,6 @@ fn print_hook(shell: &str) {
         "zsh" => print!(
             "{}",
             r#"# SecretGuard Zsh Hook
-export SECRETGUARD_HOOK_ACTIVE="zsh"
 zshaddhistory() {
     emulate -L zsh
     local raw_cmd="${1%%$'\n'}"
@@ -767,7 +758,6 @@ zshaddhistory() {
             "{}",
             r#"# SecretGuard Native Bash Pre-Execution Hook (DEBUG Trap with extdebug)
 # Add to ~/.bashrc: eval "$(secretguard hook bash)"
-export SECRETGUARD_HOOK_ACTIVE="bash"
 export HISTCONTROL=ignorespace:erasedups
 _secretguard_bash_preexec() {
     local cmd="$BASH_COMMAND"
@@ -825,7 +815,6 @@ $env.config.hooks.pre_execution = ($env.config.hooks.pre_execution | default [] 
 # Add to $PROFILE: secretguard hook pwsh | Out-String | Invoke-Expression
 # Limitation: Excludes secrets from PSReadLine history; does not prevent visibility in Start-Transcript, process listings, or .ps1 script files.
 if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
-    $env:SECRETGUARD_HOOK_ACTIVE = "powershell"
     Set-PSReadLineOption -AddToHistoryHandler {
         param([string]$line)
         if ([string]::IsNullOrWhiteSpace($line)) { return $true }

@@ -781,7 +781,34 @@ fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
     );
     assert!(!env_quoted_res.sanitized_text.contains(&quoted_space_pw));
 
-    // Interactive prompt flag (-p without inline password), $VAR, and placeholders must not false-flag
+    // Passwords containing '$' (unquoted, double-quoted, and single-quoted) must be redacted completely with no suffix leaked
+    let dollar_pw = ["Sup3rS$", "ecretTail"].concat();
+    let dollar_env = format!("{}={} ./migrate", "DB_PASSWORD", dollar_pw);
+    let dollar_env_res = engine.scan_and_sanitize(&dollar_env);
+    assert!(dollar_env_res.has_secret);
+    assert!(!dollar_env_res.sanitized_text.contains("ecretTail"));
+    assert_eq!(dollar_env_res.sanitized_text, "[REDACTED] ./migrate");
+
+    let mysql_dollar_pw = ["Abcd$", "xyz99"].concat();
+    let mysql_dollar_cmd = format!("mysql -u a -p{} db", mysql_dollar_pw);
+    let mysql_dollar_res = engine.scan_and_sanitize(&mysql_dollar_cmd);
+    assert!(mysql_dollar_res.has_secret);
+    assert!(!mysql_dollar_res.sanitized_text.contains("xyz99"));
+    assert_eq!(mysql_dollar_res.sanitized_text, "[REDACTED] db");
+
+    let sq_pw = ["pa$$word-", "long-1"].concat();
+    let sq_env = format!("{}='{}' ./migrate", "DB_PASSWORD", sq_pw);
+    let sq_env_res = engine.scan_and_sanitize(&sq_env);
+    assert!(sq_env_res.has_secret);
+    assert!(!sq_env_res.sanitized_text.contains("long-1"));
+
+    let mysql_sq_pw = ["My$ecret", "99"].concat();
+    let mysql_sq_cmd = format!("mysql -u a -p'{}' db", mysql_sq_pw);
+    let mysql_sq_res = engine.scan_and_sanitize(&mysql_sq_cmd);
+    assert!(mysql_sq_res.has_secret);
+    assert!(!mysql_sq_res.sanitized_text.contains("99"));
+
+    // Interactive prompt flag (-p without inline password), $VAR / ${VAR}, and placeholders must not false-flag
     assert!(!engine.scan_and_sanitize("mysql -u root -p mydb").has_secret);
     assert!(
         !engine
@@ -791,6 +818,11 @@ fn test_cli_inline_and_env_password_detection_without_flag_false_positives() {
     assert!(
         !engine
             .scan_and_sanitize("DB_PASSWORD=$MY_SECRET ./migrate")
+            .has_secret
+    );
+    assert!(
+        !engine
+            .scan_and_sanitize("DB_PASSWORD=${MY_SECRET} ./migrate")
             .has_secret
     );
     assert!(!engine.scan_and_sanitize("DB_PASSWORD=changeme").has_secret);
@@ -839,7 +871,6 @@ fn test_audit_history_masks_secrets_by_default_and_doctor_is_honest() {
         .arg("doctor")
         .env("HOME", &clean_home)
         .env("USERPROFILE", &clean_home)
-        .env_remove("SECRETGUARD_HOOK_ACTIVE")
         .output()
         .expect("run secretguard doctor");
     assert!(doctor_out.status.success());
@@ -849,11 +880,15 @@ fn test_audit_history_masks_secrets_by_default_and_doctor_is_honest() {
         "doctor must not claim 100% operational when no hook is installed: {doctor_stdout}"
     );
     assert!(
-        doctor_stdout.contains("NO interactive shell hook is loaded"),
+        !doctor_stdout.contains("Loaded"),
+        "doctor must not claim hook is Loaded: {doctor_stdout}"
+    );
+    assert!(
+        doctor_stdout.contains("NO interactive shell hook is configured"),
         "doctor must report missing shell hook plainly: {doctor_stdout}"
     );
 
-    // Hook configured in ~/.bashrc, but NOT loaded in current shell
+    // Hook configured in ~/.bashrc -> doctor reports Configured only (never Loaded)
     fs::write(
         clean_home.join(".bashrc"),
         "eval \"$(secretguard hook bash)\"\n",
@@ -863,29 +898,17 @@ fn test_audit_history_masks_secrets_by_default_and_doctor_is_honest() {
         .arg("doctor")
         .env("HOME", &clean_home)
         .env("USERPROFILE", &clean_home)
-        .env_remove("SECRETGUARD_HOOK_ACTIVE")
         .output()
         .expect("run secretguard doctor config-only");
     assert!(doctor_cfg_only.status.success());
     let doctor_cfg_stdout = String::from_utf8_lossy(&doctor_cfg_only.stdout);
     assert!(
-        doctor_cfg_stdout.contains("NOT loaded in current shell"),
-        "doctor must not claim hook is active when only configured in rc file: {doctor_cfg_stdout}"
+        doctor_cfg_stdout.contains("Configured in ~/.bashrc"),
+        "doctor must report Configured in ~/.bashrc: {doctor_cfg_stdout}"
     );
-
-    // Hook loaded in current shell
-    let doctor_loaded = std::process::Command::new(bin)
-        .arg("doctor")
-        .env("HOME", &clean_home)
-        .env("USERPROFILE", &clean_home)
-        .env("SECRETGUARD_HOOK_ACTIVE", "bash")
-        .output()
-        .expect("run secretguard doctor loaded");
-    assert!(doctor_loaded.status.success());
-    let doctor_loaded_stdout = String::from_utf8_lossy(&doctor_loaded.stdout);
     assert!(
-        doctor_loaded_stdout.contains("Loaded in current shell (bash)"),
-        "doctor must report loaded hook when active: {doctor_loaded_stdout}"
+        !doctor_cfg_stdout.contains("Loaded"),
+        "doctor must never claim hook is Loaded from config or env: {doctor_cfg_stdout}"
     );
 
     let _ = fs::remove_dir_all(&dir);

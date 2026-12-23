@@ -245,7 +245,7 @@ pub fn get_high_confidence_patterns() -> Vec<SecretPattern> {
             "MySQL CLI Inline Password",
             "MySQL/MariaDB CLI -p inline password",
             Severity::High,
-            r#"(?i)\b(?:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p(?:"[^"\r\n$]{4,}"|'[^'\r\n$]{4,}'|[^\s"';|&$]{4,})"#,
+            r#"(?i)\b(?:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"';|&]{4,})"#,
         ),
         // Sensitive Password Environment Assignment
         pat(
@@ -253,7 +253,7 @@ pub fn get_high_confidence_patterns() -> Vec<SecretPattern> {
             "Database Password Assignment",
             "Hardcoded database/admin password assignment",
             Severity::High,
-            r#"(?i)\b(?:DB_PASSWORD|DATABASE_PASSWORD|POSTGRES_PASSWORD|MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|ADMIN_PASSWORD)\s*=\s*(?:"[^"\r\n$]{6,}"|'[^'\r\n$]{6,}'|[^\s'"$]{6,})"#,
+            r#"(?i)\b(?:DB_PASSWORD|DATABASE_PASSWORD|POSTGRES_PASSWORD|MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|ADMIN_PASSWORD)\s*=\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s'"]{6,})"#,
         ),
     ]
 }

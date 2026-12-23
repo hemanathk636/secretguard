@@ -328,14 +328,30 @@ pub fn strip_ansi_escapes(s: &str) -> String {
     out
 }
 
+fn is_shell_var_reference(val: &str) -> bool {
+    let Some(rest) = val.strip_prefix('$') else {
+        return false;
+    };
+    if let Some(braced) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return !braced.is_empty()
+            && braced
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn is_password_placeholder_match(rule_id: &str, matched: &str) -> bool {
     let raw_val = match rule_id {
         "SG025" => matched.rsplit("-p").next().unwrap_or(""),
         "SG026" => matched.split_once('=').map(|(_, v)| v).unwrap_or(""),
         _ => return false,
-    };
-    let unquoted = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
-    entropy::is_placeholder_value(unquoted)
+    }
+    .trim();
+    let is_single_quoted = raw_val.starts_with('\'') && raw_val.ends_with('\'');
+    let unquoted = raw_val.trim_matches(|c| c == '"' || c == '\'');
+    (!is_single_quoted && is_shell_var_reference(unquoted))
+        || entropy::is_placeholder_value(unquoted)
 }
 
 impl SecretGuardEngine {
