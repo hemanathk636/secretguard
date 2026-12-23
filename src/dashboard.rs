@@ -38,7 +38,7 @@ const SECURITY_HEADERS: &str = concat!(
     "Connection: close\r\n",
 );
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DashboardAuthConfig {
     pub bootstrap_ttl: Duration,
     pub session_idle_timeout: Duration,
@@ -50,6 +50,22 @@ pub struct DashboardAuthConfig {
     pub audit_ledger_path: Option<PathBuf>,
     pub vault_path: Option<PathBuf>,
     pub lifecycle_path: Option<PathBuf>,
+    pub agent_sessions: Option<Arc<crate::agent_session::AgentSessionManager>>,
+}
+
+impl std::fmt::Debug for DashboardAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardAuthConfig")
+            .field("bootstrap_ttl", &self.bootstrap_ttl)
+            .field("session_idle_timeout", &self.session_idle_timeout)
+            .field("session_abs_lifetime", &self.session_abs_lifetime)
+            .field("max_sessions", &self.max_sessions)
+            .field("audit_ledger_path", &self.audit_ledger_path)
+            .field("vault_path", &self.vault_path)
+            .field("lifecycle_path", &self.lifecycle_path)
+            .field("agent_sessions_attached", &self.agent_sessions.is_some())
+            .finish()
+    }
 }
 
 impl Default for DashboardAuthConfig {
@@ -65,6 +81,7 @@ impl Default for DashboardAuthConfig {
             audit_ledger_path: None,
             vault_path: None,
             lifecycle_path: None,
+            agent_sessions: None,
         }
     }
 }
@@ -176,11 +193,84 @@ pub struct SecretIntelligenceDTO {
     pub audit: AuditIntegrityDTO,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentSessionLimitsDTO {
+    pub max_active_sessions: usize,
+    pub idle_ttl_secs: u64,
+    pub max_lifetime_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentSessionViewDTO {
+    pub session_fingerprint: String,
+    pub pid: u32,
+    pub executable_name: String,
+    pub requester_type: &'static str,
+    pub trust_tier: &'static str,
+    pub workspace_label: String,
+    pub created_at_epoch: u64,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct AgentDecisionCountsDTO {
+    pub total_verified_events: usize,
+    pub allowed: usize,
+    pub denied: usize,
+    pub approval_required: usize,
+    pub other: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct RequesterBreakdownDTO {
+    pub human_interactive: usize,
+    pub approved_ide: usize,
+    pub autonomous_agent: usize,
+    pub mcp_server: usize,
+    pub build_or_script: usize,
+    pub unknown_process: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentActivityEventDTO {
+    pub sequence_number: u64,
+    pub timestamp_epoch_secs: u64,
+    pub requester_type: &'static str,
+    pub requester_name: String,
+    pub operation: String,
+    pub decision: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TrustTierInfoDTO {
+    pub tier: &'static str,
+    pub score_range: &'static str,
+    pub scope: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentCommandCenterDTO {
+    pub read_only_mode: bool,
+    pub checked_at_epoch_secs: u64,
+    pub live_sessions_attached: bool,
+    pub connectivity_mode: &'static str,
+    pub connectivity_note: &'static str,
+    pub session_limits: AgentSessionLimitsDTO,
+    pub active_session_count: usize,
+    pub sessions: Vec<AgentSessionViewDTO>,
+    pub decision_counts: AgentDecisionCountsDTO,
+    pub requester_breakdown: RequesterBreakdownDTO,
+    pub recent_activity: Vec<AgentActivityEventDTO>,
+    pub trust_tiers: Vec<TrustTierInfoDTO>,
+    pub audit: AuditIntegrityDTO,
+}
+
 #[derive(Clone)]
 struct DashboardDataSources {
     audit_ledger_path: Option<PathBuf>,
     vault_path: Option<PathBuf>,
     lifecycle_path: Option<PathBuf>,
+    agent_sessions: Option<Arc<crate::agent_session::AgentSessionManager>>,
 }
 
 fn current_epoch_secs() -> u64 {
@@ -190,52 +280,67 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Narrowly-scoped read-only audit integrity inspection.
-/// Never auto-initializes, repairs, or mutates ledger or HMAC key files.
-pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityDTO {
+fn probe_verified_audit_ledger(
+    custom_path: Option<&Path>,
+) -> (AuditIntegrityDTO, Option<Vec<crate::audit::AuditRecord>>) {
     let checked_at = current_epoch_secs();
 
     match crate::audit::AuditLedger::probe_and_load_readonly(custom_path) {
-        crate::audit::AuditReadonlyLoad::PathUnreadable => AuditIntegrityDTO {
-            state: AuditIntegrityState::Unavailable,
-            ledger_available: false,
-            verified_at_epoch_secs: checked_at,
-            record_count: None,
-            head_sequence: None,
-            external_integrity_anchor: false,
-            sanitized_error: Some("Audit ledger path unreadable"),
-        },
-        crate::audit::AuditReadonlyLoad::NotInitialized => AuditIntegrityDTO {
-            state: AuditIntegrityState::Unavailable,
-            ledger_available: false,
-            verified_at_epoch_secs: checked_at,
-            record_count: None,
-            head_sequence: None,
-            external_integrity_anchor: false,
-            sanitized_error: Some("Audit ledger not initialized"),
-        },
+        crate::audit::AuditReadonlyLoad::PathUnreadable => (
+            AuditIntegrityDTO {
+                state: AuditIntegrityState::Unavailable,
+                ledger_available: false,
+                verified_at_epoch_secs: checked_at,
+                record_count: None,
+                head_sequence: None,
+                external_integrity_anchor: false,
+                sanitized_error: Some("Audit ledger path unreadable"),
+            },
+            None,
+        ),
+        crate::audit::AuditReadonlyLoad::NotInitialized => (
+            AuditIntegrityDTO {
+                state: AuditIntegrityState::Unavailable,
+                ledger_available: false,
+                verified_at_epoch_secs: checked_at,
+                record_count: None,
+                head_sequence: None,
+                external_integrity_anchor: false,
+                sanitized_error: Some("Audit ledger not initialized"),
+            },
+            None,
+        ),
         crate::audit::AuditReadonlyLoad::Loaded(ledger) => {
             if ledger.records.is_empty() {
-                return AuditIntegrityDTO {
-                    state: AuditIntegrityState::Unverified,
-                    ledger_available: true,
-                    verified_at_epoch_secs: checked_at,
-                    record_count: Some(0),
-                    head_sequence: None,
-                    external_integrity_anchor: false,
-                    sanitized_error: Some("Audit ledger contains zero records"),
-                };
+                return (
+                    AuditIntegrityDTO {
+                        state: AuditIntegrityState::Unverified,
+                        ledger_available: true,
+                        verified_at_epoch_secs: checked_at,
+                        record_count: Some(0),
+                        head_sequence: None,
+                        external_integrity_anchor: false,
+                        sanitized_error: Some("Audit ledger contains zero records"),
+                    },
+                    None,
+                );
             }
             match ledger.verify_integrity() {
-                Ok(count) => AuditIntegrityDTO {
-                    state: AuditIntegrityState::Verified,
-                    ledger_available: true,
-                    verified_at_epoch_secs: checked_at,
-                    record_count: Some(count),
-                    head_sequence: ledger.records.last().map(|r| r.sequence_number),
-                    external_integrity_anchor: false,
-                    sanitized_error: None,
-                },
+                Ok(count) => {
+                    let head_seq = ledger.records.last().map(|r| r.sequence_number);
+                    (
+                        AuditIntegrityDTO {
+                            state: AuditIntegrityState::Verified,
+                            ledger_available: true,
+                            verified_at_epoch_secs: checked_at,
+                            record_count: Some(count),
+                            head_sequence: head_seq,
+                            external_integrity_anchor: false,
+                            sanitized_error: None,
+                        },
+                        Some(ledger.records),
+                    )
+                }
                 Err(err) => {
                     let msg = match err {
                         crate::audit::AuditIntegrityError::EmptyLedger => {
@@ -260,15 +365,18 @@ pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityD
                             "Audit truncation or checkpoint mismatch detected"
                         }
                     };
-                    AuditIntegrityDTO {
-                        state: AuditIntegrityState::IntegrityFailure,
-                        ledger_available: true,
-                        verified_at_epoch_secs: checked_at,
-                        record_count: None,
-                        head_sequence: None,
-                        external_integrity_anchor: false,
-                        sanitized_error: Some(msg),
-                    }
+                    (
+                        AuditIntegrityDTO {
+                            state: AuditIntegrityState::IntegrityFailure,
+                            ledger_available: true,
+                            verified_at_epoch_secs: checked_at,
+                            record_count: None,
+                            head_sequence: None,
+                            external_integrity_anchor: false,
+                            sanitized_error: Some(msg),
+                        },
+                        None,
+                    )
                 }
             }
         }
@@ -281,25 +389,34 @@ pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityD
                 || err.contains("checkpoint")
                 || err.contains("HMAC")
                 || err.contains("Corrupt");
-            AuditIntegrityDTO {
-                state: if is_integrity {
-                    AuditIntegrityState::IntegrityFailure
-                } else {
-                    AuditIntegrityState::Unavailable
+            (
+                AuditIntegrityDTO {
+                    state: if is_integrity {
+                        AuditIntegrityState::IntegrityFailure
+                    } else {
+                        AuditIntegrityState::Unavailable
+                    },
+                    ledger_available: ledger_exists,
+                    verified_at_epoch_secs: checked_at,
+                    record_count: None,
+                    head_sequence: None,
+                    external_integrity_anchor: false,
+                    sanitized_error: Some(if is_integrity {
+                        "Audit integrity verification failed"
+                    } else {
+                        "Audit ledger unavailable"
+                    }),
                 },
-                ledger_available: ledger_exists,
-                verified_at_epoch_secs: checked_at,
-                record_count: None,
-                head_sequence: None,
-                external_integrity_anchor: false,
-                sanitized_error: Some(if is_integrity {
-                    "Audit integrity verification failed"
-                } else {
-                    "Audit ledger unavailable"
-                }),
-            }
+                None,
+            )
         }
     }
+}
+
+/// Narrowly-scoped read-only audit integrity inspection.
+/// Never auto-initializes, repairs, or mutates ledger or HMAC key files.
+pub fn get_audit_integrity_status(custom_path: Option<&Path>) -> AuditIntegrityDTO {
+    probe_verified_audit_ledger(custom_path).0
 }
 
 /// Narrowly-scoped read-only policy summary without exposing raw rule paths or credentials.
@@ -509,6 +626,188 @@ pub fn get_safe_secret_intelligence(
             rule_catalog,
         },
         lifecycle,
+        audit,
+    }
+}
+
+fn requester_type_label(rt: crate::identity::RequesterType) -> &'static str {
+    match rt {
+        crate::identity::RequesterType::HumanInteractive => "human_interactive",
+        crate::identity::RequesterType::ApprovedIde => "approved_ide",
+        crate::identity::RequesterType::AutonomousAgent => "autonomous_agent",
+        crate::identity::RequesterType::McpServer => "mcp_server",
+        crate::identity::RequesterType::BuildOrScript => "build_or_script",
+        crate::identity::RequesterType::UnknownProcess => "unknown_process",
+    }
+}
+
+fn trust_tier_label(tier: crate::identity::TrustTier) -> &'static str {
+    match tier {
+        crate::identity::TrustTier::Tier3Privileged => "Tier3Privileged",
+        crate::identity::TrustTier::Tier2StandardAgent => "Tier2StandardAgent",
+        crate::identity::TrustTier::Tier1Restricted => "Tier1Restricted",
+        crate::identity::TrustTier::Tier0Blocked => "Tier0Blocked",
+    }
+}
+
+/// Narrowly-scoped read-only AI Agent Command Center telemetry.
+/// Never exposes raw `session_id`, `credential_name`, raw `target_resource`, or full host paths.
+pub fn get_safe_agent_command_center(
+    audit_path: Option<&Path>,
+    agent_sessions: Option<&crate::agent_session::AgentSessionManager>,
+) -> AgentCommandCenterDTO {
+    const MAX_RECENT_AGENT_EVENTS: usize = 25;
+    let checked_at = current_epoch_secs();
+
+    let (
+        live_sessions_attached,
+        connectivity_mode,
+        connectivity_note,
+        session_limits,
+        active_session_count,
+        sessions,
+    ) = if let Some(mgr) = agent_sessions {
+        let limits = mgr.limits();
+        let summaries = mgr.active_session_summaries();
+        let active_count = summaries.len();
+        let session_views = summaries
+            .into_iter()
+            .map(|s| {
+                let workspace_label = s
+                    .workspace_scope
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("workspace")
+                    .to_string();
+                AgentSessionViewDTO {
+                    session_fingerprint: s.session_fingerprint,
+                    pid: s.pid,
+                    executable_name: s.executable_name,
+                    requester_type: requester_type_label(s.requester_type),
+                    trust_tier: trust_tier_label(s.trust_tier),
+                    workspace_label,
+                    created_at_epoch: s.created_at_epoch,
+                    is_active: s.is_active,
+                }
+            })
+            .collect();
+        (
+            true,
+            "attached_broker",
+            "Live in-memory broker session telemetry attached.",
+            AgentSessionLimitsDTO {
+                max_active_sessions: limits.max_active_sessions,
+                idle_ttl_secs: limits.idle_ttl.as_secs(),
+                max_lifetime_secs: limits.max_lifetime.as_secs(),
+            },
+            active_count,
+            session_views,
+        )
+    } else {
+        let defaults = crate::agent_session::SessionLimits::default();
+        (
+            false,
+            "standalone_cli",
+            "Standalone CLI dashboard: MCP brokers run per-process; no live broker attached.",
+            AgentSessionLimitsDTO {
+                max_active_sessions: defaults.max_active_sessions,
+                idle_ttl_secs: defaults.idle_ttl.as_secs(),
+                max_lifetime_secs: defaults.max_lifetime.as_secs(),
+            },
+            0,
+            Vec::new(),
+        )
+    };
+
+    let (audit, verified_records) = probe_verified_audit_ledger(audit_path);
+    let mut decision_counts = AgentDecisionCountsDTO::default();
+    let mut requester_breakdown = RequesterBreakdownDTO::default();
+    let mut recent_activity = Vec::new();
+
+    if let Some(records) = verified_records {
+        decision_counts.total_verified_events = records.len();
+        for rec in &records {
+            let dec_upper = rec.decision.to_ascii_uppercase();
+            if dec_upper.contains("ALLOW") {
+                decision_counts.allowed += 1;
+            } else if dec_upper.contains("APPROVAL") {
+                decision_counts.approval_required += 1;
+            } else if dec_upper.contains("DENY") || dec_upper.contains("BLOCK") {
+                decision_counts.denied += 1;
+            } else {
+                decision_counts.other += 1;
+            }
+
+            match rec.requester_type {
+                crate::identity::RequesterType::HumanInteractive => {
+                    requester_breakdown.human_interactive += 1
+                }
+                crate::identity::RequesterType::ApprovedIde => {
+                    requester_breakdown.approved_ide += 1
+                }
+                crate::identity::RequesterType::AutonomousAgent => {
+                    requester_breakdown.autonomous_agent += 1
+                }
+                crate::identity::RequesterType::McpServer => requester_breakdown.mcp_server += 1,
+                crate::identity::RequesterType::BuildOrScript => {
+                    requester_breakdown.build_or_script += 1
+                }
+                crate::identity::RequesterType::UnknownProcess => {
+                    requester_breakdown.unknown_process += 1
+                }
+            }
+        }
+
+        recent_activity = records
+            .iter()
+            .rev()
+            .take(MAX_RECENT_AGENT_EVENTS)
+            .map(|rec| AgentActivityEventDTO {
+                sequence_number: rec.sequence_number,
+                timestamp_epoch_secs: rec.timestamp_epoch_secs,
+                requester_type: requester_type_label(rec.requester_type),
+                requester_name: rec.requester_name.clone(),
+                operation: rec.operation.clone(),
+                decision: rec.decision.clone(),
+            })
+            .collect();
+    }
+
+    AgentCommandCenterDTO {
+        read_only_mode: true,
+        checked_at_epoch_secs: checked_at,
+        live_sessions_attached,
+        connectivity_mode,
+        connectivity_note,
+        session_limits,
+        active_session_count,
+        sessions,
+        decision_counts,
+        requester_breakdown,
+        recent_activity,
+        trust_tiers: vec![
+            TrustTierInfoDTO {
+                tier: "Tier3Privileged",
+                score_range: "80-100",
+                scope: "Human developer or verified interactive console",
+            },
+            TrustTierInfoDTO {
+                tier: "Tier2StandardAgent",
+                score_range: "50-79",
+                scope: "Approved IDE or autonomous AI agent under policy rules",
+            },
+            TrustTierInfoDTO {
+                tier: "Tier1Restricted",
+                score_range: "20-49",
+                scope: "MCP server or build/script worker (read-only/restricted)",
+            },
+            TrustTierInfoDTO {
+                tier: "Tier0Blocked",
+                score_range: "0-19",
+                scope: "Untrusted or unverified process (all access denied)",
+            },
+        ],
         audit,
     }
 }
@@ -829,6 +1128,7 @@ impl DashboardServer {
             audit_ledger_path: config.audit_ledger_path.clone(),
             vault_path: config.vault_path.clone(),
             lifecycle_path: config.lifecycle_path.clone(),
+            agent_sessions: config.agent_sessions.clone(),
         };
         let bootstrap_token = generate_random_hex_256();
         let auth_state = Arc::new(Mutex::new(AuthState::new(config, &bootstrap_token)));
@@ -1636,6 +1936,35 @@ fn handle_connection(
             "application/json; charset=utf-8",
             json_body.as_bytes(),
         );
+    } else if req.method == "GET" && req.path == "/api/agents/overview" {
+        if !require_authenticated_session(&req, auth_state, &mut stream) {
+            return;
+        }
+
+        let agent_dto = get_safe_agent_command_center(
+            data_sources.audit_ledger_path.as_deref(),
+            data_sources.agent_sessions.as_deref(),
+        );
+        let json_body = match serde_json::to_string(&agent_dto) {
+            Ok(s) => s,
+            Err(_) => {
+                write_error_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    "Failed to serialize agent command center",
+                );
+                return;
+            }
+        };
+
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            json_body.as_bytes(),
+        );
     } else if req.method == "POST" && req.path == "/api/scan" {
         let sid = match extract_session_cookie(&req) {
             Ok(Some(s)) => s,
@@ -1892,7 +2221,7 @@ const DASHBOARD_HTML: &str = concat!(
         <nav class="cmd-nav" aria-label="Command Center Views" role="tablist">
             <button id="tab-overview" class="nav-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-view="overview">Overview</button>
             <button id="tab-secrets" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-secrets" data-view="secrets" data-phase="Phase 24" data-title="Secret Intelligence Center">Secret Intelligence</button>
-            <button id="tab-agents" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="agents" data-phase="Phase 25" data-title="AI Agent Command Center">AI Agents<span class="nav-badge-planned">Planned</span></button>
+            <button id="tab-agents" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-agents" data-view="agents" data-phase="Phase 25" data-title="AI Agent Command Center">AI Agents</button>
             <button id="tab-mcp" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="mcp" data-phase="Phase 26" data-title="MCP &amp; Tool Monitoring">MCP &amp; Tools<span class="nav-badge-planned">Planned</span></button>
             <button id="tab-firewall" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="firewall" data-phase="Phase 27" data-title="Firewall &amp; OpenShell Control Center">Firewall &amp; OpenShell<span class="nav-badge-planned">Planned</span></button>
             <button id="tab-audit" class="nav-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-planned" data-view="audit" data-phase="Phase 28" data-title="Audit &amp; Investigation Center">Audit &amp; Investigation<span class="nav-badge-planned">Planned</span></button>
@@ -2133,7 +2462,86 @@ const DASHBOARD_HTML: &str = concat!(
                 </div>
             </section>
 
-            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-agents">
+            <section id="panel-agents" class="secrets-panel" role="tabpanel" aria-labelledby="tab-agents">
+                <div class="posture-hero">
+                    <div class="posture-left">
+                        <span class="posture-badge" id="agents-mode-badge">AUTHENTICATING</span>
+                        <div>
+                            <div style="font-size:14px; font-weight:700;">AI Agent Command Center</div>
+                            <div style="font-size:12px; color:var(--text-muted);" id="agents-connectivity-note">Awaiting authenticated broker and audit telemetry...</div>
+                        </div>
+                    </div>
+                    <div class="posture-meta">
+                        <span>Active Sessions: <strong id="agents-active-count">--</strong></span>
+                        <span>Last Checked: <strong id="agents-checked-at">--</strong></span>
+                    </div>
+                </div>
+
+                <div class="intel-grid">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Security Decision Intelligence</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Verified Audit Only</span>
+                        </div>
+                        <div class="kv-list" id="agents-decisions-kv">
+                            <div class="kv-row"><span class="kv-label">Verified Events</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Allowed</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Denied / Blocked</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Approval Required</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Requester &amp; Identity Breakdown</span>
+                            <span style="font-size:11px; color:var(--text-muted);">OS-Verified Classes</span>
+                        </div>
+                        <div class="kv-list" id="agents-requesters-kv">
+                            <div class="kv-row"><span class="kv-label">Autonomous Agents</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">MCP Servers</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Approved IDEs</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Human / Build / Unknown</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Trust Tiers &amp; Session Limits</span>
+                            <span style="font-size:11px; color:var(--text-muted);">Least Privilege</span>
+                        </div>
+                        <div class="kv-list" id="agents-tiers-kv">
+                            <div class="kv-row"><span class="kv-label">Tier3Privileged</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Tier2StandardAgent</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Tier1Restricted</span><span class="kv-value">--</span></div>
+                            <div class="kv-row"><span class="kv-label">Session Limits</span><span class="kv-value">--</span></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="main-layout">
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Agent Fleet &amp; Live Sessions</span>
+                            <span style="font-size:11px; color:var(--text-muted);" id="agents-fleet-meta">--</span>
+                        </div>
+                        <div class="feed-list" id="agents-fleet-list">
+                            <div class="feed-item">Awaiting authentication...</div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="section-header">
+                            <span>Agent Activity Timeline</span>
+                            <span style="font-size:11px; color:var(--text-muted);" id="agents-activity-meta">Latest 25 Verified</span>
+                        </div>
+                        <div class="feed-list" id="agents-activity-list">
+                            <div class="feed-item">Awaiting authentication...</div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="panel-planned" class="card planned-panel" role="tabpanel" aria-labelledby="tab-mcp">
                 <div class="planned-badge" id="planned-phase-badge">Planned / Not Yet Connected</div>
                 <h2 id="planned-panel-title" style="font-size:18px; margin-bottom:8px;">Planned View</h2>
                 <p id="planned-panel-desc" style="font-size:13px; color:var(--text-muted);">This Stage 4 view is planned and not yet connected to a backend endpoint. No fabricated telemetry is displayed.</p>
@@ -2188,6 +2596,10 @@ function syncAutoRefresh() {
             const secPanel = document.getElementById('panel-secrets');
             if (secPanel && secPanel.style.display === 'block') {
                 loadSecretsIntelligence();
+            }
+            const agentsPanel = document.getElementById('panel-agents');
+            if (agentsPanel && agentsPanel.style.display === 'block') {
+                loadAgentsOverview();
             }
         }
     }, AUTO_REFRESH_INTERVAL_MS);
@@ -2410,6 +2822,62 @@ function clearDashboardData() {
     const secOutputBox = document.getElementById('secrets-sandbox-output');
     if (secOutputBox) {
         setMutedMessage(secOutputBox, 'Authenticate via SecretGuard CLI to analyze exposures.', 'var(--text-muted)');
+    }
+    const agentsBadge = document.getElementById('agents-mode-badge');
+    if (agentsBadge) {
+        agentsBadge.className = 'posture-badge';
+        agentsBadge.textContent = 'LOCKED';
+    }
+    const agentsNote = document.getElementById('agents-connectivity-note');
+    if (agentsNote) agentsNote.textContent = 'Awaiting authenticated broker and audit telemetry...';
+    const agentsActive = document.getElementById('agents-active-count');
+    if (agentsActive) agentsActive.textContent = '--';
+    const agentsChecked = document.getElementById('agents-checked-at');
+    if (agentsChecked) agentsChecked.textContent = '--';
+    const agentsDec = document.getElementById('agents-decisions-kv');
+    if (agentsDec) {
+        agentsDec.replaceChildren(
+            makeKvRow('Verified Events', '--'),
+            makeKvRow('Allowed', '--'),
+            makeKvRow('Denied / Blocked', '--'),
+            makeKvRow('Approval Required', '--')
+        );
+    }
+    const agentsReq = document.getElementById('agents-requesters-kv');
+    if (agentsReq) {
+        agentsReq.replaceChildren(
+            makeKvRow('Autonomous Agents', '--'),
+            makeKvRow('MCP Servers', '--'),
+            makeKvRow('Approved IDEs', '--'),
+            makeKvRow('Human / Build / Unknown', '--')
+        );
+    }
+    const agentsTiers = document.getElementById('agents-tiers-kv');
+    if (agentsTiers) {
+        agentsTiers.replaceChildren(
+            makeKvRow('Tier3Privileged', '--'),
+            makeKvRow('Tier2StandardAgent', '--'),
+            makeKvRow('Tier1Restricted', '--'),
+            makeKvRow('Session Limits', '--')
+        );
+    }
+    const agentsFleetMeta = document.getElementById('agents-fleet-meta');
+    if (agentsFleetMeta) agentsFleetMeta.textContent = '--';
+    const agentsFleetList = document.getElementById('agents-fleet-list');
+    if (agentsFleetList) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.textContent = 'Awaiting authentication...';
+        agentsFleetList.replaceChildren(item);
+    }
+    const agentsActMeta = document.getElementById('agents-activity-meta');
+    if (agentsActMeta) agentsActMeta.textContent = 'Latest 25 Verified';
+    const agentsActList = document.getElementById('agents-activity-list');
+    if (agentsActList) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.textContent = 'Awaiting authentication...';
+        agentsActList.replaceChildren(item);
     }
 }
 
@@ -2774,6 +3242,158 @@ async function loadSecretsIntelligence() {
     renderSecretsIntelligence(res.data);
 }
 
+function renderAgentsOverview(data) {
+    if (!data) return;
+    const badge = document.getElementById('agents-mode-badge');
+    const note = document.getElementById('agents-connectivity-note');
+    const active = document.getElementById('agents-active-count');
+    const checked = document.getElementById('agents-checked-at');
+
+    if (badge) {
+        if (data.live_sessions_attached) {
+            badge.className = 'posture-badge posture-healthy';
+            badge.textContent = 'ATTACHED BROKER';
+        } else {
+            badge.className = 'posture-badge posture-degraded';
+            badge.textContent = 'STANDALONE CLI';
+        }
+    }
+    if (note && data.connectivity_note) {
+        note.textContent = String(data.connectivity_note);
+    }
+    if (active) {
+        active.textContent = data.live_sessions_attached ? String(data.active_session_count || 0) : 'Not Attached';
+    }
+    if (checked) {
+        checked.textContent = formatEpoch(data.checked_at_epoch_secs);
+    }
+
+    if (data.audit) {
+        renderAuditState(data.audit);
+    }
+
+    const auditVerified = data.audit && data.audit.state === 'verified';
+    const decKv = document.getElementById('agents-decisions-kv');
+    if (decKv && data.decision_counts) {
+        const d = data.decision_counts;
+        if (auditVerified) {
+            decKv.replaceChildren(
+                makeKvRow('Verified Events', String(d.total_verified_events || 0)),
+                makeKvRow('Allowed', String(d.allowed || 0)),
+                makeKvRow('Denied / Blocked', String(d.denied || 0)),
+                makeKvRow('Approval Required / Other', String(d.approval_required || 0) + ' / ' + String(d.other || 0))
+            );
+        } else {
+            const stateLabel = data.audit && data.audit.state ? String(data.audit.state).toUpperCase() : 'UNAVAILABLE';
+            decKv.replaceChildren(
+                makeKvRow('Audit State', stateLabel),
+                makeKvRow('Allowed', 'Suppressed (unverified)'),
+                makeKvRow('Denied / Blocked', 'Suppressed (unverified)'),
+                makeKvRow('Diagnostic', data.audit && data.audit.sanitized_error ? String(data.audit.sanitized_error) : 'No verified ledger')
+            );
+        }
+    }
+
+    const reqKv = document.getElementById('agents-requesters-kv');
+    if (reqKv && data.requester_breakdown) {
+        if (auditVerified) {
+            const r = data.requester_breakdown;
+            const other = String(r.human_interactive || 0) + ' / ' + String(r.build_or_script || 0) + ' / ' + String(r.unknown_process || 0);
+            reqKv.replaceChildren(
+                makeKvRow('Autonomous Agents', String(r.autonomous_agent || 0)),
+                makeKvRow('MCP Servers', String(r.mcp_server || 0)),
+                makeKvRow('Approved IDEs', String(r.approved_ide || 0)),
+                makeKvRow('Human / Build / Unknown', other)
+            );
+        } else {
+            reqKv.replaceChildren(
+                makeKvRow('Autonomous Agents', 'Suppressed (unverified)'),
+                makeKvRow('MCP Servers', 'Suppressed (unverified)'),
+                makeKvRow('Approved IDEs', 'Suppressed (unverified)'),
+                makeKvRow('Human / Build / Unknown', 'Suppressed (unverified)')
+            );
+        }
+    }
+
+    const tiersKv = document.getElementById('agents-tiers-kv');
+    if (tiersKv && data.session_limits) {
+        const lim = data.session_limits;
+        const limitsText = String(lim.max_active_sessions || 0) + ' max • ' + String(lim.idle_ttl_secs || 0) + 's idle';
+        tiersKv.replaceChildren(
+            makeKvRow('Tier3Privileged', '80-100 (Human console)'),
+            makeKvRow('Tier2StandardAgent', '50-79 (Approved IDE / Agent)'),
+            makeKvRow('Tier1Restricted', '20-49 (MCP / Build worker)'),
+            makeKvRow('Session Limits', limitsText)
+        );
+    }
+
+    const fleetMeta = document.getElementById('agents-fleet-meta');
+    const fleetList = document.getElementById('agents-fleet-list');
+    if (fleetMeta) {
+        fleetMeta.textContent = data.live_sessions_attached ? (String(data.active_session_count || 0) + ' active') : 'Standalone mode';
+    }
+    if (fleetList) {
+        const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+        if (!data.live_sessions_attached) {
+            const info = document.createElement('div');
+            info.className = 'feed-item';
+            info.textContent = 'No live broker attached in standalone CLI mode. Each MCP server isolates sessions per process.';
+            fleetList.replaceChildren(info);
+        } else if (sessions.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'feed-item';
+            empty.textContent = 'Broker attached — zero active agent sessions.';
+            fleetList.replaceChildren(empty);
+        } else {
+            const nodes = sessions.map((s) => {
+                const item = document.createElement('div');
+                item.className = s.is_active ? 'feed-item feed-ok' : 'feed-item feed-warn';
+                item.textContent = String(s.executable_name || 'agent') + ' (PID ' + String(s.pid || 0) + ') • ' + String(s.requester_type || '') + ' • ' + String(s.trust_tier || '') + ' • ws:' + String(s.workspace_label || 'workspace') + ' • fp:' + String(s.session_fingerprint || '').slice(0, 12);
+                return item;
+            });
+            fleetList.replaceChildren(...nodes);
+        }
+    }
+
+    const actMeta = document.getElementById('agents-activity-meta');
+    const actList = document.getElementById('agents-activity-list');
+    const events = Array.isArray(data.recent_activity) ? data.recent_activity : [];
+    if (actMeta) {
+        actMeta.textContent = auditVerified ? (String(events.length) + ' shown') : 'Suppressed';
+    }
+    if (actList) {
+        if (!auditVerified) {
+            const warn = document.createElement('div');
+            warn.className = (data.audit && data.audit.state === 'integrity_failure') ? 'feed-item feed-crit' : 'feed-item feed-warn';
+            warn.textContent = (data.audit && data.audit.sanitized_error) ? String(data.audit.sanitized_error) : 'Audit ledger unverified; agent activity suppressed.';
+            actList.replaceChildren(warn);
+        } else if (events.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'feed-item';
+            empty.textContent = 'No verified agent/tool decisions recorded.';
+            actList.replaceChildren(empty);
+        } else {
+            const nodes = events.map((ev) => {
+                const item = document.createElement('div');
+                const decUpper = String(ev.decision || '').toUpperCase();
+                item.className = decUpper.includes('ALLOW') ? 'feed-item feed-ok' : (decUpper.includes('DENY') || decUpper.includes('BLOCK') ? 'feed-item feed-crit' : 'feed-item feed-warn');
+                item.textContent = '#' + String(ev.sequence_number || 0) + ' [' + formatEpoch(ev.timestamp_epoch_secs) + '] ' + String(ev.requester_name || '') + ' (' + String(ev.requester_type || '') + ') • ' + String(ev.operation || '') + ' -> ' + String(ev.decision || '');
+                return item;
+            });
+            actList.replaceChildren(...nodes);
+        }
+    }
+}
+
+async function loadAgentsOverview() {
+    if (!csrfToken) return;
+    const requestEpoch = authEpoch;
+    const res = await apiRequest('/api/agents/overview');
+    if (!csrfToken || requestEpoch !== authEpoch) return;
+    if (res.skipped || !res.ok || !res.data) return;
+    renderAgentsOverview(res.data);
+}
+
 async function evaluateScanInput(inputId, outputId) {
     const inputEl = document.getElementById(inputId);
     const outputBox = document.getElementById(outputId);
@@ -2864,20 +3484,30 @@ function selectView(tabBtn) {
     }
     const overview = document.getElementById('panel-overview');
     const secrets = document.getElementById('panel-secrets');
+    const agents = document.getElementById('panel-agents');
     const planned = document.getElementById('panel-planned');
     const view = tabBtn.getAttribute('data-view');
     if (view === 'overview') {
         if (overview) overview.style.display = 'block';
         if (secrets) secrets.style.display = 'none';
+        if (agents) agents.style.display = 'none';
         if (planned) planned.style.display = 'none';
     } else if (view === 'secrets') {
         if (overview) overview.style.display = 'none';
         if (secrets) secrets.style.display = 'block';
+        if (agents) agents.style.display = 'none';
         if (planned) planned.style.display = 'none';
         loadSecretsIntelligence();
+    } else if (view === 'agents') {
+        if (overview) overview.style.display = 'none';
+        if (secrets) secrets.style.display = 'none';
+        if (agents) agents.style.display = 'block';
+        if (planned) planned.style.display = 'none';
+        loadAgentsOverview();
     } else {
         if (overview) overview.style.display = 'none';
         if (secrets) secrets.style.display = 'none';
+        if (agents) agents.style.display = 'none';
         if (planned) {
             planned.setAttribute('aria-labelledby', tabBtn.id);
             const badge = document.getElementById('planned-phase-badge');
@@ -2961,6 +3591,10 @@ window.addEventListener('DOMContentLoaded', () => {
         const secPanel = document.getElementById('panel-secrets');
         if (secPanel && secPanel.style.display === 'block') {
             loadSecretsIntelligence();
+        }
+        const agentsPanel = document.getElementById('panel-agents');
+        if (agentsPanel && agentsPanel.style.display === 'block') {
+            loadAgentsOverview();
         }
     });
     const autoToggle = document.getElementById('auto-refresh-toggle');

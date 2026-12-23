@@ -2816,3 +2816,432 @@ fn test_phase24_scan_zero_persistence_and_no_secret_leak() {
 
     server.shutdown();
 }
+
+#[test]
+fn test_phase25_agents_overview_auth_and_cross_origin_rejected() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_unauth, _, _) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            port
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_unauth, 401);
+
+    let (sid, _) = bootstrap_session(&server);
+    let (code_cross, _, _) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_cross, 403);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase25_agents_overview_standalone_mode_no_fabricated_sessions() {
+    let dir = TempDirGuard::new("p25_standalone");
+    let missing_ledger = dir.path().join("missing_audit.json");
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(missing_ledger),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["read_only_mode"], true);
+    assert_eq!(parsed["live_sessions_attached"], false);
+    assert_eq!(parsed["connectivity_mode"], "standalone_cli");
+    assert_eq!(parsed["active_session_count"], 0);
+    assert_eq!(parsed["sessions"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["recent_activity"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["decision_counts"]["total_verified_events"], 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase25_agents_overview_attached_sessions_and_audit_privacy() {
+    let dir = TempDirGuard::new("p25_attached");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let ws_dir = dir.path().join("secret_proj_alpha");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // Populate verified audit ledger with multiple requester types & decisions
+    let req_allow = secretguard::policy::OperationRequest::new(
+        secretguard::identity::IdentityContext::mock(
+            "claude-code",
+            secretguard::identity::RequesterType::AutonomousAgent,
+            Some("org/repo"),
+            Some(ws_dir.clone()),
+        ),
+        "SENSITIVE_CRED_ALPHA",
+        secretguard::policy::OperationType::HttpGet,
+        "https://private.internal.example/repo",
+    );
+    secretguard::audit::AuditLedger::append_decision_atomic(
+        &req_allow,
+        &secretguard::policy::AuthorizationDecision::AllowDelegated,
+        Some(&ledger_path),
+    )
+    .unwrap();
+
+    let req_deny = secretguard::policy::OperationRequest::new(
+        secretguard::identity::IdentityContext::mock(
+            "secretguard-mcp",
+            secretguard::identity::RequesterType::McpServer,
+            Some("org/repo"),
+            Some(ws_dir.clone()),
+        ),
+        "SENSITIVE_CRED_BETA",
+        secretguard::policy::OperationType::HttpPost,
+        "https://blocked.example/exfil",
+    );
+    secretguard::audit::AuditLedger::append_decision_atomic(
+        &req_deny,
+        &secretguard::policy::AuthorizationDecision::Deny {
+            reason: "blocked".to_string(),
+        },
+        Some(&ledger_path),
+    )
+    .unwrap();
+
+    let req_appr = secretguard::policy::OperationRequest::new(
+        secretguard::identity::IdentityContext::mock(
+            "cursor",
+            secretguard::identity::RequesterType::ApprovedIde,
+            Some("org/repo"),
+            Some(ws_dir.clone()),
+        ),
+        "SENSITIVE_CRED_GAMMA",
+        secretguard::policy::OperationType::GitPush,
+        "https://github.com/org/repo",
+    );
+    secretguard::audit::AuditLedger::append_decision_atomic(
+        &req_appr,
+        &secretguard::policy::AuthorizationDecision::RequireHumanApproval {
+            prompt: "confirm".to_string(),
+            risk_level: "High".to_string(),
+        },
+        Some(&ledger_path),
+    )
+    .unwrap();
+    let before_ledger = std::fs::read(&ledger_path).unwrap();
+
+    let mgr = std::sync::Arc::new(secretguard::agent_session::AgentSessionManager::new(
+        secretguard::agent_session::SessionLimits::default(),
+    ));
+    let ident = secretguard::identity::IdentityContext::mock(
+        "claude-agent",
+        secretguard::identity::RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        Some(ws_dir.clone()),
+    );
+    let agent_ident = secretguard::agent_session::AgentIdentity::from_identity_context(&ident);
+    let session = mgr.create_session(agent_ident, ws_dir.clone()).unwrap();
+    let raw_session_id = session.session_id().to_string();
+    let expected_fp = secretguard::agent_session::fingerprint_session_id(&raw_session_id);
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        agent_sessions: Some(mgr),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    assert!(!body.contains(&raw_session_id));
+    assert!(!body.contains(&ws_dir.to_string_lossy().to_string()));
+    assert!(!body.contains("SENSITIVE_CRED_ALPHA"));
+    assert!(!body.contains("SENSITIVE_CRED_BETA"));
+    assert!(!body.contains("SENSITIVE_CRED_GAMMA"));
+    assert!(!body.contains("private.internal.example"));
+    assert!(!body.contains("blocked.example"));
+
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["live_sessions_attached"], true);
+    assert_eq!(parsed["connectivity_mode"], "attached_broker");
+    assert_eq!(parsed["active_session_count"], 1);
+    assert_eq!(parsed["sessions"][0]["session_fingerprint"], expected_fp);
+    assert_eq!(
+        parsed["sessions"][0]["workspace_label"],
+        "secret_proj_alpha"
+    );
+    assert_eq!(parsed["sessions"][0]["requester_type"], "autonomous_agent");
+    assert_eq!(parsed["sessions"][0]["trust_tier"], "Tier2StandardAgent");
+    assert_eq!(parsed["decision_counts"]["total_verified_events"], 3);
+    assert_eq!(parsed["decision_counts"]["allowed"], 1);
+    assert_eq!(parsed["decision_counts"]["denied"], 1);
+    assert_eq!(parsed["decision_counts"]["approval_required"], 1);
+    assert_eq!(parsed["requester_breakdown"]["autonomous_agent"], 1);
+    assert_eq!(parsed["requester_breakdown"]["mcp_server"], 1);
+    assert_eq!(parsed["requester_breakdown"]["approved_ide"], 1);
+    assert_eq!(parsed["recent_activity"].as_array().unwrap().len(), 3);
+    assert_eq!(parsed["audit"]["state"], "verified");
+
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before_ledger);
+    server.shutdown();
+}
+
+#[test]
+fn test_phase25_agents_overview_tampered_audit_suppresses_telemetry() {
+    let dir = TempDirGuard::new("p25_tamper");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    create_sample_audit_ledger(&ledger_path);
+
+    let mut ledger_text = std::fs::read_to_string(&ledger_path).unwrap();
+    ledger_text = ledger_text.replace("TEST_CRED_NAME", "TAMPERED_CRED");
+    std::fs::write(&ledger_path, &ledger_text).unwrap();
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["audit"]["state"], "integrity_failure");
+    assert_eq!(parsed["recent_activity"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["decision_counts"]["total_verified_events"], 0);
+    assert_eq!(parsed["requester_breakdown"]["human_interactive"], 0);
+    assert_eq!(parsed["requester_breakdown"]["approved_ide"], 0);
+    assert_eq!(parsed["requester_breakdown"]["autonomous_agent"], 0);
+    assert_eq!(parsed["requester_breakdown"]["mcp_server"], 0);
+    assert_eq!(parsed["requester_breakdown"]["build_or_script"], 0);
+    assert_eq!(parsed["requester_breakdown"]["unknown_process"], 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase25_agents_panel_html_safe_dom_and_clear_dashboard_reset() {
+    let server = DashboardServer::start(0).expect("Failed to start server");
+    let port = server.port();
+
+    let (code_html, _, html) = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_html, 200);
+    for id in [
+        "id=\"panel-agents\"",
+        "id=\"agents-mode-badge\"",
+        "id=\"agents-decisions-kv\"",
+        "id=\"agents-requesters-kv\"",
+        "id=\"agents-tiers-kv\"",
+        "id=\"agents-fleet-list\"",
+        "id=\"agents-activity-list\"",
+    ] {
+        assert!(html.contains(id), "missing agents panel element {id}");
+    }
+
+    let (code_js, _, js) = send_raw_http(
+        port,
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port).as_bytes(),
+    );
+    assert_eq!(code_js, 200);
+    assert!(js.contains("loadAgentsOverview"));
+    assert!(js.contains("renderAgentsOverview"));
+    assert!(js.contains("apiRequest('/api/agents/overview')"));
+    assert!(js.contains("const agentsBadge = document.getElementById('agents-mode-badge');"));
+    assert!(js.contains("agentsBadge.textContent = 'LOCKED';"));
+    assert!(js.contains("Suppressed (unverified)"));
+    assert!(js.contains("if (agentsPanel && agentsPanel.style.display === 'block')"));
+    assert!(!js.contains("innerHTML"));
+    assert!(!js.contains("outerHTML"));
+    assert!(!js.contains("insertAdjacentHTML"));
+
+    server.shutdown();
+}
+
+#[test]
+fn test_phase25_agents_overview_activity_bounded_newest_first_and_unverified_zero_record_suppressed(
+) {
+    let dir = TempDirGuard::new("p25_bounded");
+    let ledger_path = dir.path().join("audit_ledger.json");
+    let ws_dir = dir.path().join("ws_bounded");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // Append 30 verified audit events (> MAX_RECENT_AGENT_EVENTS = 25)
+    for idx in 0..30 {
+        let req = secretguard::policy::OperationRequest::new(
+            secretguard::identity::IdentityContext::mock(
+                "claude-code",
+                secretguard::identity::RequesterType::AutonomousAgent,
+                Some("org/repo"),
+                Some(ws_dir.clone()),
+            ),
+            &format!("CRED_{idx}"),
+            secretguard::policy::OperationType::HttpGet,
+            &format!("https://internal.example/{idx}"),
+        );
+        secretguard::audit::AuditLedger::append_decision_atomic(
+            &req,
+            &secretguard::policy::AuthorizationDecision::AllowDelegated,
+            Some(&ledger_path),
+        )
+        .unwrap();
+    }
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(ledger_path.clone()),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["audit"]["state"], "verified");
+    assert_eq!(parsed["decision_counts"]["total_verified_events"], 30);
+    let events = parsed["recent_activity"].as_array().unwrap();
+    assert_eq!(events.len(), 25);
+    assert_eq!(events[0]["sequence_number"], 30);
+    assert_eq!(events[24]["sequence_number"], 6);
+    for pair in events.windows(2) {
+        let prev = pair[0]["sequence_number"].as_u64().unwrap();
+        let next = pair[1]["sequence_number"].as_u64().unwrap();
+        assert!(
+            prev > next,
+            "expected newest-first ordering: {prev} > {next}"
+        );
+    }
+    server.shutdown();
+
+    // 0-record ledger -> Unverified state suppresses all telemetry
+    let zero_ledger_path = dir.path().join("zero_audit_ledger.json");
+    let empty_ledger = secretguard::audit::AuditLedger::default();
+    std::fs::write(
+        &zero_ledger_path,
+        serde_json::to_string_pretty(&empty_ledger).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_zero = DashboardAuthConfig {
+        audit_ledger_path: Some(zero_ledger_path),
+        ..DashboardAuthConfig::default()
+    };
+    let server_zero = DashboardServer::start_with_config(0, cfg_zero).expect("start server_zero");
+    let port_zero = server_zero.port();
+    let (sid_zero, _) = bootstrap_session(&server_zero);
+
+    let (code_zero, _, body_zero) = send_raw_http(
+        port_zero,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port_zero, sid_zero
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code_zero, 200);
+    let parsed_zero: serde_json::Value = serde_json::from_str(&body_zero).unwrap();
+    assert_eq!(parsed_zero["audit"]["state"], "unverified");
+    assert_eq!(parsed_zero["recent_activity"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed_zero["decision_counts"]["total_verified_events"], 0);
+    assert_eq!(parsed_zero["requester_breakdown"]["autonomous_agent"], 0);
+    assert_eq!(parsed_zero["requester_breakdown"]["mcp_server"], 0);
+    server_zero.shutdown();
+}
+
+#[test]
+fn test_phase25_agents_overview_excludes_expired_sessions_without_mutating() {
+    let dir = TempDirGuard::new("p25_expired");
+    let ws_dir = dir.path().join("ws_expired");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let limits = secretguard::agent_session::SessionLimits {
+        max_active_sessions: 8,
+        idle_ttl: std::time::Duration::from_millis(25),
+        max_lifetime: std::time::Duration::from_millis(25),
+        ..secretguard::agent_session::SessionLimits::default()
+    };
+    let mgr = std::sync::Arc::new(secretguard::agent_session::AgentSessionManager::new(limits));
+    let ident = secretguard::identity::IdentityContext::mock(
+        "claude-agent",
+        secretguard::identity::RequesterType::AutonomousAgent,
+        Some("org/repo"),
+        Some(ws_dir.clone()),
+    );
+    let agent_ident = secretguard::agent_session::AgentIdentity::from_identity_context(&ident);
+    let _session = mgr.create_session(agent_ident, ws_dir).unwrap();
+    assert_eq!(mgr.active_session_count(), 1);
+
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let cfg = DashboardAuthConfig {
+        audit_ledger_path: Some(dir.path().join("missing_audit.json")),
+        agent_sessions: Some(std::sync::Arc::clone(&mgr)),
+        ..DashboardAuthConfig::default()
+    };
+    let server = DashboardServer::start_with_config(0, cfg).expect("start server");
+    let port = server.port();
+    let (sid, _) = bootstrap_session(&server);
+
+    let (code, _, body) = send_raw_http(
+        port,
+        format!(
+            "GET /api/agents/overview HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: sg_session={}\r\n\r\n",
+            port, sid
+        )
+        .as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["live_sessions_attached"], true);
+    assert_eq!(parsed["active_session_count"], 0);
+    assert_eq!(parsed["sessions"].as_array().unwrap().len(), 0);
+    // Read-only telemetry endpoint did not mutate the underlying session store
+    assert_eq!(mgr.active_session_count(), 1);
+
+    server.shutdown();
+}
