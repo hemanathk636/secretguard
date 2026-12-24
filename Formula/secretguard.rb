@@ -1,21 +1,21 @@
 class Secretguard < Formula
-  desc "Sub-millisecond terminal secret and privacy guard for developers and AI agents"
+  desc "Local terminal secret and privacy guard for developers and AI agents"
   homepage "https://github.com/hemanathk636/secretguard"
-  version "1.0.2"
+  version "1.0.3"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/hemanathk636/secretguard/releases/download/v1.0.2/secretguard-aarch64-apple-darwin.tar.gz"
-      sha256 "b989e680391607fbdd8f875eb424904f495983a333eddf6378badc2887697bd3"
+      url "https://github.com/hemanathk636/secretguard/releases/download/v1.0.3/secretguard-aarch64-apple-darwin.tar.gz"
+      sha256 "681f66d1af98528e919c73a70858ff77bbb6e9361b63a7dbb0c13234c8828af1"
     else
-      url "https://github.com/hemanathk636/secretguard/releases/download/v1.0.2/secretguard-x86_64-apple-darwin.tar.gz"
-      sha256 "4173dedb62ac21b74deb83ea2d2c03350766ba2e8db69074ebb6aaa50ab6182b"
+      url "https://github.com/hemanathk636/secretguard/releases/download/v1.0.3/secretguard-x86_64-apple-darwin.tar.gz"
+      sha256 "98774194ec37aa5e8f34460e351a198af1c3996a4ad0eb2f7d8c22582c27853d"
     end
   end
 
   on_linux do
-    url "https://github.com/hemanathk636/secretguard/releases/download/v1.0.2/secretguard-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "716fc08d2beed5e85de5921e114902b35efd56fd6eaa2e917ab1681af439de15"
+    url "https://github.com/hemanathk636/secretguard/releases/download/v1.0.3/secretguard-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "a1e2d259e56517ab4de9d8bc294ca02483e99b26eef10871cccb4848cf450dbb"
   end
 
   def install

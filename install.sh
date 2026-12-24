@@ -114,11 +114,15 @@ fi
 
 if ! command -v minisign >/dev/null 2>&1; then
   echo "❌ Security Error: 'minisign' CLI is required for mandatory signature verification. Failing closed." >&2
+  echo "   Install prerequisites: brew install minisign gh  (or apt/dnf equivalents on Linux)" >&2
+  echo "   Verify and install from GitHub Releases or use: brew install hemanathk636/tap/secretguard" >&2
   exit 1
 fi
 
 if ! command -v gh >/dev/null 2>&1; then
   echo "❌ Security Error: GitHub CLI ('gh') is required for mandatory OIDC SLSA provenance verification. Failing closed." >&2
+  echo "   Install prerequisites: brew install minisign gh  (or https://cli.github.com/)" >&2
+  echo "   Verify and install from GitHub Releases or use: brew install hemanathk636/tap/secretguard" >&2
   exit 1
 fi
 

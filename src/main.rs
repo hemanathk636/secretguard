@@ -63,7 +63,7 @@ USAGE:
     secretguard shield <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    hook <SHELL>              Install sub-millisecond pre-exec hook (zsh | bash | fish | nu | pwsh)
+    hook <SHELL>              Install interactive pre-exec hook (zsh | bash | fish | nu | pwsh)
     dashboard [--port 3737]   Launch live in-memory web security dashboard & sandbox
     ghost [virtualize|inspect] Zero-Knowledge LLM Context Virtualization (Polymorphic Ghost Tokens)
     tun [start|swap]          Zero-knowledge TLS secret swapper (replaces mock tokens in-flight)
@@ -387,7 +387,7 @@ fn run_doctor(engine: &SecretGuardEngine) {
         println!("✓ Detection Engine: Active (RegexSet + Shannon Entropy H >= 3.6)");
         let latency_ms = elapsed.as_secs_f64() * 1000.0;
         let latency_label = if elapsed_micros < 1000.0 {
-            "Sub-millisecond verified"
+            "Below 1.0 ms (this run)"
         } else {
             "Measured latency (above 1.0 ms)"
         };
@@ -961,7 +961,7 @@ fn main() {
     }
     if subcommand == "--version" || subcommand == "-V" || subcommand == "version" {
         println!(
-            "SecretGuard v{} (sub-millisecond terminal secret interceptor & AI firewall)",
+            "SecretGuard v{} (local terminal secret interceptor & AI firewall)",
             env!("CARGO_PKG_VERSION")
         );
         process::exit(0);
