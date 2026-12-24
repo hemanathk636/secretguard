@@ -63,7 +63,7 @@ USAGE:
     secretguard shield <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    hook <SHELL>              Install sub-millisecond pre-exec hook (zsh | bash | fish | nu | pwsh)
+    hook <SHELL>              Install interactive pre-exec hook (zsh | bash | fish | nu | pwsh)
     dashboard [--port 3737]   Launch live in-memory web security dashboard & sandbox
     ghost [virtualize|inspect] Zero-Knowledge LLM Context Virtualization (Polymorphic Ghost Tokens)
     tun [start|swap]          Zero-knowledge TLS secret swapper (replaces mock tokens in-flight)
@@ -86,9 +86,9 @@ USAGE:
     secretguard vault <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    init                      Initialize local AES-256-GCM + Argon2id encrypted vault
-    set <KEY> [VALUE]         Store an encrypted secret in hardware-isolated keystore
+    set <KEY> [VALUE]         Store an encrypted secret (auto-initializes vault if needed)
     get <KEY>                 Retrieve a decrypted secret on demand
+    delete <KEY> | rm <KEY>   Remove a stored secret from the encrypted vault
     run <KEYS...> -- <CMD...> Launch child process with decrypted secrets piped into memory
     import-env [PATH]         Import existing .env file into encrypted vault and remove plaintext
     list                      List all stored secret keys without revealing plaintext values
@@ -387,7 +387,7 @@ fn run_doctor(engine: &SecretGuardEngine) {
         println!("✓ Detection Engine: Active (RegexSet + Shannon Entropy H >= 3.6)");
         let latency_ms = elapsed.as_secs_f64() * 1000.0;
         let latency_label = if elapsed_micros < 1000.0 {
-            "Sub-millisecond verified"
+            "Below 1.0 ms (this run)"
         } else {
             "Measured latency (above 1.0 ms)"
         };
@@ -876,13 +876,36 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
     }
 }
 
+fn parse_wrap_args(raw: &[String]) -> Option<(&str, &[String])> {
+    let trimmed = match raw.first().map(String::as_str) {
+        Some("--") => &raw[1..],
+        _ => raw,
+    };
+    let (cmd, args) = trimmed.split_first()?;
+    if cmd.is_empty() {
+        return None;
+    }
+    Some((cmd.as_str(), args))
+}
+
 fn run_wrapped_command(child_cmd: &str, child_args: &[String], engine: &SecretGuardEngine) {
-    let mut child = Command::new(child_cmd)
+    let mut child = match Command::new(child_cmd)
         .args(child_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("Failed to start child process");
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("❌ Failed to start command '{}': {}", child_cmd, e);
+            let exit_code = if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            process::exit(exit_code);
+        }
+    };
 
     let stdout_opt = child.stdout.take();
     let stderr_opt = child.stderr.take();
@@ -912,8 +935,13 @@ fn run_wrapped_command(child_cmd: &str, child_args: &[String], engine: &SecretGu
     }
 
     let _ = stderr_thread.join();
-    let status = child.wait().expect("Child process wasn't running");
-    process::exit(status.code().unwrap_or(0));
+    match child.wait() {
+        Ok(status) => process::exit(status.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("❌ Failed while waiting for command '{}': {}", child_cmd, e);
+            process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -933,7 +961,7 @@ fn main() {
     }
     if subcommand == "--version" || subcommand == "-V" || subcommand == "version" {
         println!(
-            "SecretGuard v{} (sub-millisecond terminal secret interceptor & AI firewall)",
+            "SecretGuard v{} (local terminal secret interceptor & AI firewall)",
             env!("CARGO_PKG_VERSION")
         );
         process::exit(0);
@@ -979,12 +1007,10 @@ fn main() {
                     secretguard::swapper::SecretSwapper::run_cli(&target_args);
                 }
                 "wrap" => {
-                    if args.len() < 4 {
-                        eprintln!("Usage: secretguard shield wrap <command> [args...]");
+                    let Some((child_cmd, child_args)) = parse_wrap_args(&args[3..]) else {
+                        eprintln!("Usage: secretguard shield wrap [--] <command> [args...]");
                         process::exit(2);
-                    }
-                    let child_cmd = &args[3];
-                    let child_args = &args[4..];
+                    };
                     run_wrapped_command(child_cmd, child_args, &engine);
                 }
                 "screen" => {
@@ -1272,12 +1298,10 @@ fn main() {
             print_hook(shell);
         }
         "wrap" => {
-            if args.len() < 3 {
-                eprintln!("Usage: secretguard wrap <command> [args...]");
+            let Some((child_cmd, child_args)) = parse_wrap_args(&args[2..]) else {
+                eprintln!("Usage: secretguard wrap [--] <command> [args...]");
                 process::exit(2);
-            }
-            let child_cmd = &args[2];
-            let child_args = &args[3..];
+            };
             run_wrapped_command(child_cmd, child_args, &engine);
         }
         "clean-history" => {
@@ -1338,7 +1362,7 @@ fn main() {
             }
             run_install_pre_commit(target, force);
         }
-        "mcp" => {
+        "mcp" | "mcp-server" => {
             let target_args = if args.len() >= 3 {
                 args[2..].to_vec()
             } else {
