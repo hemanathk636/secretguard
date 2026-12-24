@@ -828,7 +828,7 @@ fn is_secretguard_stem(stem: &str) -> bool {
 }
 
 fn is_shell_stem(stem: &str) -> bool {
-    matches!(stem, "bash" | "zsh" | "sh" | "pwsh" | "powershell")
+    matches!(stem, "bash" | "zsh" | "sh" | "pwsh" | "powershell" | "cmd")
 }
 
 /// Deterministic heuristic classifier for process identity and trust assignment with cryptographic binary verification
@@ -1470,5 +1470,33 @@ mod tests {
         let (mcp_req, mcp_tier, _) = classify_requester("mcp-server", &[], false, &empty);
         assert_eq!(mcp_req, RequesterType::McpServer);
         assert_eq!(mcp_tier, TrustTier::Tier1Restricted);
+    }
+
+    #[test]
+    fn test_windows_cmd_shell_classification_matches_other_shells() {
+        let empty = HashMap::new();
+        let cursor_lineage = vec!["cursor".to_string()];
+
+        for exe in ["cmd", "cmd.exe", "CMD.EXE", r"C:\Windows\System32\cmd.exe"] {
+            // Non-TTY cmd must remain Tier0Blocked (matches bash/sh/powershell)
+            let (req_nt, tier_nt, _) = classify_requester(exe, &[], false, &empty);
+            assert_eq!(req_nt, RequesterType::UnknownProcess, "non-TTY {}", exe);
+            assert_eq!(tier_nt, TrustTier::Tier0Blocked, "non-TTY {}", exe);
+
+            // IDE-spawned cmd with TTY must stay below Tier3Privileged
+            let (req_ide, tier_ide, _) = classify_requester(exe, &cursor_lineage, true, &empty);
+            assert_ne!(
+                req_ide,
+                RequesterType::HumanInteractive,
+                "IDE-lineage {}",
+                exe
+            );
+            assert!(tier_ide < TrustTier::Tier3Privileged, "IDE-lineage {}", exe);
+
+            // Direct interactive human TTY cmd matches pwsh/bash/zsh
+            let (req_tty, tier_tty, _) = classify_requester(exe, &[], true, &empty);
+            assert_eq!(req_tty, RequesterType::HumanInteractive, "TTY {}", exe);
+            assert_eq!(tier_tty, TrustTier::Tier3Privileged, "TTY {}", exe);
+        }
     }
 }

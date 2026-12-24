@@ -313,3 +313,161 @@ fn test_vault_help_matches_supported_subcommands() {
         .expect("failed to run secretguard vault init");
     assert_eq!(init_out.status.code(), Some(2));
 }
+
+#[test]
+fn test_wrap_redacts_stderr_non_utf8_and_multiline_pem() {
+    let fake_key = format!("{}{}", "sk-proj-", "WrapStreamStdErr99887766554433221100");
+    let pem_header = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pem_footer = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+    let out = if cfg!(windows) {
+        let ps_script = format!(
+            "$s=[Console]::OpenStandardOutput(); $b=[byte[]](0xFF,0xFE); $s.Write($b,0,2); \
+             $t=\"OUT:{0}`n{1}`nMIIEowIBAAKCAQEA`n{2}`n\"; \
+             $tb=[Text.Encoding]::UTF8.GetBytes($t); $s.Write($tb,0,$tb.Length); $s.Flush(); \
+             [Console]::Error.WriteLine(\"ERR:{0}\")",
+            fake_key, pem_header, pem_footer
+        );
+        Command::new(sg_bin())
+            .args([
+                "wrap",
+                "--",
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                &ps_script,
+            ])
+            .output()
+            .expect("failed to run secretguard wrap stream test on windows")
+    } else {
+        let script = format!(
+            "printf '\\377\\376OUT:%s\\n%s\\nMIIEowIBAAKCAQEA\\n%s\\n' '{}' '{}' '{}'; printf 'ERR:%s\\n' '{}' >&2",
+            fake_key, pem_header, pem_footer, fake_key
+        );
+        Command::new(sg_bin())
+            .args(["wrap", "--", "sh", "-c", &script])
+            .output()
+            .expect("failed to run secretguard wrap stream test on unix")
+    };
+
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("WrapStreamStdErr99887766554433221100"),
+        "stdout leaked secret: {}",
+        stdout
+    );
+    assert!(
+        !stderr.contains("WrapStreamStdErr99887766554433221100"),
+        "stderr leaked secret: {}",
+        stderr
+    );
+    assert!(
+        stdout.contains("[REDACTED]"),
+        "stdout missing redaction: {}",
+        stdout
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "stderr missing redaction: {}",
+        stderr
+    );
+    assert!(
+        !stdout.contains("MIIEowIBAAKCAQEA"),
+        "multiline PEM body leaked: {}",
+        stdout
+    );
+}
+
+#[test]
+fn test_wrap_redacts_giant_newline_free_output_bounded_chunks() {
+    let fake_key = format!("{}{}", "sk-proj-", "GiantLineNoNewline9876543210abcdef12");
+    let out = if cfg!(windows) {
+        let ps_script = format!(
+            "$p='A'*40000; [Console]::Out.Write($p + ' ' + '{}' + ' ' + $p)",
+            fake_key
+        );
+        Command::new(sg_bin())
+            .args([
+                "wrap",
+                "--",
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                &ps_script,
+            ])
+            .output()
+            .expect("failed to run giant newline-free wrap test on windows")
+    } else {
+        let script = format!(
+            "python3 -c \"import sys; p='A'*40000; sys.stdout.write(p+' '+'{}'+' '+p)\"",
+            fake_key
+        );
+        Command::new(sg_bin())
+            .args(["wrap", "--", "sh", "-c", &script])
+            .output()
+            .expect("failed to run giant newline-free wrap test on unix")
+    };
+
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("GiantLineNoNewline9876543210abcdef12"),
+        "secret leaked in giant newline-free output"
+    );
+    assert!(
+        stdout.contains("[REDACTED]"),
+        "expected [REDACTED] in giant newline-free output"
+    );
+}
+
+#[test]
+fn test_vault_no_args_usage_mentions_allow_env_injection() {
+    let out = Command::new(sg_bin())
+        .arg("vault")
+        .output()
+        .expect("failed to run secretguard vault with no args");
+
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--allow-env-injection"),
+        "vault no-args usage missing --allow-env-injection: {}",
+        stderr
+    );
+    assert!(
+        stderr.contains("not process isolation"),
+        "vault no-args usage should clarify environment injection vs process isolation: {}",
+        stderr
+    );
+}
+
+#[test]
+fn test_sanitize_stream_skips_flush_final_after_write_error() {
+    struct FailingWriter {
+        write_calls: usize,
+    }
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            Err(std::io::Error::other("simulated fatal sink error"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let engine = secretguard::SecretGuardEngine::new();
+    let payload = vec![b'A'; 20_000];
+    let mut writer = FailingWriter { write_calls: 0 };
+    secretguard::vault::sanitize_stream(
+        std::io::Cursor::new(payload),
+        &mut writer,
+        &engine,
+        "test",
+    );
+    assert_eq!(
+        writer.write_calls, 1,
+        "flush_final must not write again after a fatal write error"
+    );
+}
