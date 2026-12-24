@@ -89,7 +89,7 @@ SUBCOMMANDS:
     set <KEY> [VALUE]         Store an encrypted secret (auto-initializes vault if needed)
     get <KEY>                 Retrieve a decrypted secret on demand
     delete <KEY> | rm <KEY>   Remove a stored secret from the encrypted vault
-    run <KEYS...> -- <CMD...> Launch child process with decrypted secrets piped into memory
+    run [--allow-env-injection] <KEYS...> -- <CMD...> Inject secrets into env (not process isolation)
     import-env [PATH]         Import existing .env file into encrypted vault and remove plaintext
     list                      List all stored secret keys without revealing plaintext values
     mesh [init|add|sync]      Serverless P2P team secret sharing mesh (.secretguard/mesh.vault)
@@ -910,33 +910,40 @@ fn run_wrapped_command(child_cmd: &str, child_args: &[String], engine: &SecretGu
     let stdout_opt = child.stdout.take();
     let stderr_opt = child.stderr.take();
 
-    let engine_clone = SecretGuardEngine::new();
     let stderr_thread = thread::spawn(move || {
         if let Some(stderr) = stderr_opt {
-            let reader = io::BufReader::new(stderr);
             let stderr_handle = io::stderr();
-            let mut handle = stderr_handle.lock();
-            for line in reader.lines().map_while(Result::ok) {
-                let res = engine_clone.scan_and_sanitize(&line);
-                let _ = writeln!(handle, "{}", res.sanitized_text);
-            }
+            let handle = stderr_handle.lock();
+            let local_engine = SecretGuardEngine::new();
+            secretguard::vault::sanitize_stream(stderr, handle, &local_engine, "wrap stderr");
         }
     });
 
     if let Some(stdout) = stdout_opt {
-        let reader = io::BufReader::new(stdout);
         let stdout_handle = io::stdout();
-        let mut handle = stdout_handle.lock();
-
-        for line in reader.lines().map_while(Result::ok) {
-            let res = engine.scan_and_sanitize(&line);
-            let _ = writeln!(handle, "{}", res.sanitized_text);
-        }
+        let handle = stdout_handle.lock();
+        secretguard::vault::sanitize_stream(stdout, handle, engine, "wrap stdout");
     }
 
     let _ = stderr_thread.join();
     match child.wait() {
-        Ok(status) => process::exit(status.code().unwrap_or(1)),
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(code) = status.code() {
+                    process::exit(code);
+                } else if let Some(sig) = status.signal() {
+                    process::exit(128 + sig);
+                } else {
+                    process::exit(1);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                process::exit(status.code().unwrap_or(1));
+            }
+        }
         Err(e) => {
             eprintln!("❌ Failed while waiting for command '{}': {}", child_cmd, e);
             process::exit(1);

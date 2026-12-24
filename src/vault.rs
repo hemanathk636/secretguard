@@ -3328,6 +3328,72 @@ pub fn sanitize_stream_buffer(
     sanitizer.flush_final(engine, out)
 }
 
+/// Shared bounded stream sanitizer used by both `secretguard vault run` and `secretguard wrap`.
+///
+/// Reads fixed 8 KiB chunks via `Read::read` (preventing unbounded single-line allocation),
+/// retries `ErrorKind::Interrupted`, exits cleanly on `ErrorKind::BrokenPipe`, reports other
+/// read/write/flush errors without leaking raw data, and skips `flush_final` after a fatal
+/// output-write failure.
+pub fn sanitize_stream<R: io::Read, W: io::Write>(
+    mut reader: R,
+    mut writer: W,
+    engine: &SecretGuardEngine,
+    stream_name: &str,
+) {
+    let mut sanitizer = StreamSanitizer::new();
+    let mut chunk = [0u8; 8192];
+    let mut write_failed = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = sanitizer.sanitize_chunk(&chunk[..n], engine, &mut writer) {
+                    write_failed = true;
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        eprintln!("⚠️  SecretGuard {} write error: {}", stream_name, e);
+                    }
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("⚠️  SecretGuard {} read error: {}", stream_name, e);
+                break;
+            }
+        }
+    }
+    if !write_failed {
+        if let Err(e) = sanitizer.flush_final(engine, &mut writer) {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("⚠️  SecretGuard {} flush error: {}", stream_name, e);
+            }
+        }
+    }
+}
+
+pub fn parse_vault_run_args(raw: &[String]) -> Option<(bool, Vec<String>, Vec<String>)> {
+    let split_pos = raw.iter().position(|a| a == "--")?;
+    if split_pos == raw.len() - 1 {
+        return None;
+    }
+    let mut allow_env_injection = false;
+    let mut key_names = Vec::new();
+    for arg in &raw[..split_pos] {
+        if arg == "--allow-env-injection" {
+            allow_env_injection = true;
+        } else if arg.starts_with('-') {
+            return None;
+        } else {
+            key_names.push(arg.clone());
+        }
+    }
+    let cmd_parts = raw[split_pos + 1..].to_vec();
+    if cmd_parts.is_empty() || cmd_parts[0].is_empty() {
+        return None;
+    }
+    Some((allow_env_injection, key_names, cmd_parts))
+}
+
 pub fn run_vault_cli(args: &[String], engine: &SecretGuardEngine) {
     if args.is_empty() {
         eprintln!(
@@ -3345,7 +3411,7 @@ SUBCOMMANDS:
     get <NAME>                 Decrypts and prints secret value to stdout.
     list                       Lists stored secret identifiers (names only, values protected).
     delete <NAME>              Removes a secret from the vault.
-    run <KEYS...> -- <CMD...>  Injects vault secrets into child process in-memory only.
+    run [--allow-env-injection] <KEYS...> -- <CMD...>  Inject secrets into env (not process isolation).
     import-env [PATH]          Imports secrets from .env file into vault and creates .env.example.
 "#
             )
@@ -3534,41 +3600,54 @@ SUBCOMMANDS:
             }
         }
         "run" => {
-            let split_pos = args.iter().position(|a| a == "--");
-            if split_pos.is_none() || split_pos.unwrap() == args.len() - 1 {
-                eprintln!("Usage: secretguard vault run <KEY1> [KEY2...] -- <COMMAND> [ARGS...]");
+            let Some((allow_env_injection, key_names, cmd_parts)) =
+                parse_vault_run_args(&args[1..])
+            else {
+                eprintln!(
+                    "Usage: secretguard vault run [--allow-env-injection] <KEY1> [KEY2...] -- <COMMAND> [ARGS...]"
+                );
+                eprintln!(
+                    "Note: 'vault run' is environment injection, NOT process isolation; Tier1Restricted callers require --allow-env-injection."
+                );
                 process::exit(2);
-            }
-            let pos = split_pos.unwrap();
-            let key_names = &args[1..pos];
-            let cmd_parts = &args[pos + 1..];
+            };
 
             use std::io::IsTerminal;
-            let is_tty = std::io::stdin().is_terminal();
+            let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             if key_names.is_empty() {
-                if let Err(reason) = crate::broker::SecurityBroker::authorize_local_secret_access(
-                    crate::policy::OperationType::DelegatedProcessExec,
+                if let Err(reason) = crate::broker::SecurityBroker::authorize_local_env_injection(
                     "*",
                     &cmd_parts[0],
                     is_tty,
+                    allow_env_injection,
                 ) {
                     eprintln!("🛑 Security Violation: {}", reason);
                     process::exit(1);
                 }
             } else {
-                for key in key_names {
+                for key in &key_names {
                     if let Err(reason) =
-                        crate::broker::SecurityBroker::authorize_local_secret_access(
-                            crate::policy::OperationType::DelegatedProcessExec,
+                        crate::broker::SecurityBroker::authorize_local_env_injection(
                             key,
                             &cmd_parts[0],
                             is_tty,
+                            allow_env_injection,
                         )
                     {
                         eprintln!("🛑 Security Violation: {}", reason);
                         process::exit(1);
                     }
                 }
+            }
+
+            if allow_env_injection {
+                eprintln!(
+                    "⚠️  WARNING (--allow-env-injection): '{}' and ALL of its descendants can read, copy, persist, encode, and transmit the injected secret(s).",
+                    cmd_parts[0]
+                );
+                eprintln!(
+                    "   'vault run' is environment injection, NOT process isolation. For AI agents, prefer broker-mediated execute_delegated_call."
+                );
             }
 
             let store = match load_vault(None) {
@@ -3580,7 +3659,7 @@ SUBCOMMANDS:
             };
 
             let mut env_injects = HashMap::new();
-            for key in key_names {
+            for key in &key_names {
                 if let Some(val) = store.secrets.get(key) {
                     env_injects.insert(key.clone(), val.clone());
                 } else {
@@ -3611,42 +3690,20 @@ SUBCOMMANDS:
                     process::exit(1);
                 });
 
-            // Asynchronously sanitize child stderr using chunk/delimiter streaming with bounded overlap window
-            // guaranteeing that credentials split across chunk boundaries are detected and redacted
             let stderr_opt = child.stderr.take();
             let stderr_thread = std::thread::spawn(move || {
                 if let Some(stderr) = stderr_opt {
-                    let mut reader = io::BufReader::new(stderr);
                     let stderr_handle = io::stderr();
-                    let mut handle = stderr_handle.lock();
+                    let handle = stderr_handle.lock();
                     let local_engine = SecretGuardEngine::new();
-                    let mut sanitizer = StreamSanitizer::new();
-                    let mut buf = Vec::new();
-                    while let Ok(n) = reader.read_until(b'\n', &mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        let _ = sanitizer.sanitize_chunk(&buf, &local_engine, &mut handle);
-                        buf.clear();
-                    }
-                    let _ = sanitizer.flush_final(&local_engine, &mut handle);
+                    sanitize_stream(stderr, handle, &local_engine, "vault run stderr");
                 }
             });
 
             if let Some(stdout) = child.stdout.take() {
-                let mut reader = io::BufReader::new(stdout);
                 let stdout_handle = io::stdout();
-                let mut handle = stdout_handle.lock();
-                let mut sanitizer = StreamSanitizer::new();
-                let mut buf = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let _ = sanitizer.sanitize_chunk(&buf, engine, &mut handle);
-                    buf.clear();
-                }
-                let _ = sanitizer.flush_final(engine, &mut handle);
+                let handle = stdout_handle.lock();
+                sanitize_stream(stdout, handle, engine, "vault run stdout");
             }
 
             let _ = stderr_thread.join();

@@ -1383,6 +1383,80 @@ impl SecurityBroker {
         }
     }
 
+    /// Authorization gate for `vault run` environment injection.
+    ///
+    /// Policy (fail-closed):
+    /// - `Tier0Blocked` is always denied (even with `--allow-env-injection`).
+    /// - `Tier1Restricted` is denied by default unless `allow_env_injection` is explicitly `true`
+    ///   for this invocation (TTY presence alone is NOT sufficient approval).
+    /// - Higher trusted tiers follow existing policy rules without broadening permissions.
+    pub fn authorize_local_env_injection(
+        credential_name: &str,
+        target_resource: &str,
+        is_interactive_tty: bool,
+        allow_env_injection: bool,
+    ) -> Result<(AuthorizationDecision, crate::identity::TrustTier), String> {
+        let my_pid = std::process::id();
+        let parent_pid = crate::identity::get_parent_pid(my_pid).unwrap_or(my_pid);
+        let caller = IdentityContext::from_pid_with_tty(parent_pid, is_interactive_tty)
+            .or_else(|_| IdentityContext::from_pid_with_tty(my_pid, is_interactive_tty))?;
+        let caller_tier = caller.trust_tier;
+        let caller_exe = caller.executable_name.clone();
+
+        let broker = Self::try_new()?;
+        let req = OperationRequest::new(
+            caller,
+            credential_name,
+            OperationType::DelegatedProcessExec,
+            target_resource,
+        );
+        let decision = broker.authorize(&req);
+        Self::enforce_env_injection_policy(
+            decision,
+            caller_tier,
+            &caller_exe,
+            credential_name,
+            target_resource,
+            allow_env_injection,
+        )
+    }
+
+    /// Pure policy check separating decision evaluation from OS PID resolution for deterministic tests.
+    pub fn enforce_env_injection_policy(
+        decision: AuthorizationDecision,
+        caller_tier: crate::identity::TrustTier,
+        caller_exe: &str,
+        credential_name: &str,
+        target_resource: &str,
+        allow_env_injection: bool,
+    ) -> Result<(AuthorizationDecision, crate::identity::TrustTier), String> {
+        if !decision.is_allowed() {
+            return match decision {
+                AuthorizationDecision::Deny { reason } => Err(reason),
+                AuthorizationDecision::RequireHumanApproval { prompt, .. } => Err(prompt),
+                _ => Err("Denied by authorization policy.".to_string()),
+            };
+        }
+
+        if caller_tier == crate::identity::TrustTier::Tier0Blocked {
+            return Err(format!(
+                "Tier0Blocked caller '{}' is never permitted to inject credentials.",
+                caller_exe
+            ));
+        }
+
+        if caller_tier == crate::identity::TrustTier::Tier1Restricted && !allow_env_injection {
+            return Err(format!(
+                "Environment injection denied for Tier1Restricted caller '{}' (default-deny). \
+                 Re-run with '--allow-env-injection' to explicitly grant '{}' and its descendants access to '{}'. \
+                 Note: 'vault run' is environment injection, NOT process isolation; for AI agents, prefer broker-mediated execute_delegated_call.",
+                caller_exe, target_resource, credential_name
+            ));
+        }
+
+        Ok((decision, caller_tier))
+    }
+
     /// Safely executes an HTTP operation on behalf of the caller without returning raw tokens
     pub fn execute_delegated_call(
         &self,
@@ -1938,5 +2012,84 @@ mod tests {
             assert!(dest.is_mock);
             assert!(dest.pinned_ip.is_none());
         }
+    }
+
+    #[test]
+    fn test_enforce_env_injection_policy_option1() {
+        use crate::identity::TrustTier;
+        let allow = AuthorizationDecision::AllowDelegated;
+        let deny = AuthorizationDecision::Deny {
+            reason: "denied".into(),
+        };
+        let approval = AuthorizationDecision::RequireHumanApproval {
+            prompt: "approval required".into(),
+            risk_level: "High".into(),
+        };
+
+        // Tier0Blocked is ALWAYS denied, even with --allow-env-injection
+        assert!(SecurityBroker::enforce_env_injection_policy(
+            allow.clone(),
+            TrustTier::Tier0Blocked,
+            "cmd.exe",
+            "OPENAI_API_KEY",
+            "cmd",
+            true
+        )
+        .is_err());
+
+        // Tier1Restricted is default-DENIED without --allow-env-injection
+        let err_t1 = SecurityBroker::enforce_env_injection_policy(
+            allow.clone(),
+            TrustTier::Tier1Restricted,
+            "python.exe",
+            "OPENAI_API_KEY",
+            "python",
+            false,
+        )
+        .unwrap_err();
+        assert!(err_t1.contains("--allow-env-injection"));
+        assert!(err_t1.contains("NOT process isolation"));
+
+        // Tier1Restricted is ALLOWED only with explicit --allow-env-injection
+        assert!(SecurityBroker::enforce_env_injection_policy(
+            allow.clone(),
+            TrustTier::Tier1Restricted,
+            "python.exe",
+            "OPENAI_API_KEY",
+            "python",
+            true
+        )
+        .is_ok());
+
+        // Tier3Privileged preserves existing Allow policy
+        assert!(SecurityBroker::enforce_env_injection_policy(
+            allow.clone(),
+            TrustTier::Tier3Privileged,
+            "pwsh.exe",
+            "OPENAI_API_KEY",
+            "cargo",
+            false
+        )
+        .is_ok());
+
+        // Explicit Deny / RequireHumanApproval can never be bypassed by --allow-env-injection
+        assert!(SecurityBroker::enforce_env_injection_policy(
+            deny,
+            TrustTier::Tier1Restricted,
+            "python.exe",
+            "OPENAI_API_KEY",
+            "python",
+            true
+        )
+        .is_err());
+        assert!(SecurityBroker::enforce_env_injection_policy(
+            approval,
+            TrustTier::Tier3Privileged,
+            "pwsh.exe",
+            "OPENAI_API_KEY",
+            "python",
+            true
+        )
+        .is_err());
     }
 }
