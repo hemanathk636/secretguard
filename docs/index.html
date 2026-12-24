@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SecretGuard — Never Leak Secrets to Terminal, Git, or AI Agents</title>
-  <meta name="description" content="Sub-millisecond Rust terminal secret interceptor, TLS token swapper, git time-machine scrubber, and AI agent firewall. 0.016ms latency, 100% offline." />
+  <title>SecretGuard — Local-First Credential Protection for Terminal, Git &amp; AI Agents</title>
+  <meta name="description" content="Native Rust terminal secret interceptor, encrypted local vault, git history scrubber, and AI agent security gateway. Core local scanning runs offline." />
   <meta name="keywords" content="terminal secret interceptor, prevent api keys bash history, zsh history secret scanner, stop leaking api keys terminal, claude code secret protection, ai agent security, rust cli privacy tool, shannon entropy detector, tls secret swapper, git time machine, p2p team vault" />
   <meta name="author" content="Hemanath" />
   <link rel="canonical" href="https://hemanathk636.github.io/secretguard/" />
@@ -12,15 +12,15 @@
   <!-- Open Graph / Facebook -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://hemanathk636.github.io/secretguard/" />
-  <meta property="og:title" content="SecretGuard v0.3.3 — Stop Leaking API Keys to Shell History" />
-  <meta property="og:description" content="Sub-millisecond native Rust terminal hook, TLS secret swapper, git time-machine, and AI agent firewall. 0.016ms latency, 100% offline." />
+  <meta property="og:title" content="SecretGuard v1.0.3 — Help Keep API Keys Out of Shell History" />
+  <meta property="og:description" content="Native Rust terminal hook, encrypted local vault, git history scrubber, and AI agent security gateway. Core local scanning runs offline." />
   <meta property="og:image" content="https://hemanathk636.github.io/secretguard/og-preview.png" />
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:url" content="https://hemanathk636.github.io/secretguard/" />
-  <meta name="twitter:title" content="SecretGuard v0.3.3 — Stop Leaking API Keys to Shell History" />
-  <meta name="twitter:description" content="Sub-millisecond native Rust terminal hook, TLS secret swapper, git time-machine, and AI agent firewall. 0.016ms latency, 100% offline." />
+  <meta name="twitter:title" content="SecretGuard v1.0.3 — Help Keep API Keys Out of Shell History" />
+  <meta name="twitter:description" content="Native Rust terminal hook, encrypted local vault, git history scrubber, and AI agent security gateway. Core local scanning runs offline." />
 
   <!-- Schema.org Structured Data for Search Engines & AI Knowledge Indexers -->
   <script type="application/ld+json">
@@ -28,8 +28,8 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "SecretGuard",
-    "headline": "Sub-millisecond Rust Terminal Secret Interceptor & AI Agent Firewall",
-    "description": "A blazing-fast (15.68 µs) native Rust terminal line-hook, TLS secret swapper, git time-machine scrubber, and AI agent privacy guard that prevents API keys, tokens, and credentials from ever reaching shell history files (.zsh_history, .bash_history) or AI coding agent logs (Claude Code, Cursor).",
+    "headline": "Native Rust Terminal Secret Interceptor & AI Agent Security Gateway",
+    "description": "A native Rust interactive terminal line-hook, encrypted local vault, git history scrubber, and AI agent security gateway that helps keep recognized API keys and tokens out of interactive shell history files (.zsh_history, .bash_history) and agent configs.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux, Windows",
     "offers": {
@@ -44,21 +44,20 @@
     },
     "url": "https://hemanathk636.github.io/secretguard/",
     "codeRepository": "https://github.com/hemanathk636/secretguard",
-    "softwareVersion": "0.2.2",
-    "keywords": "terminal secret scanner, zsh secret interceptor, bash history secret leak, claude code security, ai agent secret leak, shannon entropy scanner, rust cli security, prevent api key leak, tls secret swapper, git time machine, zero-knowledge vault, team secret mesh",
+    "softwareVersion": "1.0.3",
+    "keywords": "terminal secret scanner, zsh secret interceptor, bash history secret leak, claude code security, ai agent secret leak, shannon entropy scanner, rust cli security, prevent api key leak, tls secret swapper, git time machine, encrypted local vault",
     "featureList": [
-      "Sub-millisecond real-time terminal pre-exec line interception in 15.68 microseconds",
+      "Interactive terminal pre-exec line interception for Zsh, Bash, and PowerShell",
       "Shannon entropy analysis detecting high-entropy random keys",
-      "Zero-Knowledge TLS Secret Swapper (in-flight network token injection)",
-      "Cryptographic Git Time-Machine surgical history scrubber",
-      "Serverless P2P Zero-Knowledge Team Secret Mesh with ChaCha20-Poly1305",
+      "Experimental TLS Secret Swapper (local loopback token replacement)",
+      "Git Time-Machine history scrubber with backup branch and dry-run",
+      "Experimental P2P Team Secret Mesh with ChaCha20-Poly1305",
       "AI coding agent workspace protection for Claude Code, Cursor, and Aider",
-      "Trojan Source & Invisible Zero-Width Prompt Injection Attack Radar",
-      "OS Clipboard Privacy Guardian with auto-destruct timer",
-      "Honeytoken Decoy Canary Tripwires for breach trip detection",
-      "Automated SOC 2, HIPAA & GDPR Compliance Auditor",
-      "Multi-stage Dockerfile Credential Leak X-Ray",
-      "Zero network requests, 100% local, offline verification"
+      "Trojan Source & invisible zero-width prompt injection scanner",
+      "OS Clipboard Privacy Guardian with auto-clear timer",
+      "Experimental honeytoken decoy canary tripwires",
+      "Repository, shell history, and Dockerfile credential scanning",
+      "Core local scanning runs offline (optional HTTPS only for explicit verification/broker actions)"
     ]
   }
   </script>
@@ -884,8 +883,8 @@
 
   <!-- Top Announcement Bar -->
   <div class="announcement-bar">
-    <span class="announcement-badge">v0.3.3 Released</span>
-    <span>🚀 <strong>SecretGuard v0.3.3 is live!</strong> Ghost Tokens (Polymorphic Context Virtualization), Autonomous Immune Circuit-Breaker, and 10-Second <code>secretguard init</code>.</span>
+    <span class="announcement-badge">v1.0.3 Released</span>
+    <span>🚀 <strong>SecretGuard v1.0.3 is live!</strong> Signed &amp; SLSA-attested binaries, masked <code>audit history</code> by default, honest <code>doctor</code> diagnostics, and hardened password redaction.</span>
     <span class="kbd-hint">Press C to copy install</span>
   </div>
 
@@ -920,12 +919,12 @@
   <section class="hero container">
     <div class="release-tag">
       <span class="status-dot"></span>
-      0.016ms Native Rust • Instant Terminal Secret Protection &amp; AI Firewall
+      Local-First Native Rust • Terminal Secret Interceptor &amp; AI Agent Security Gateway
     </div>
 
     <h1>
       Stop Leaking Secrets to Your Terminal. <br />
-      <span class="gradient-text">Scrubbed in 15 Microseconds.</span>
+      <span class="gradient-text">Redacted Before Shell History.</span>
     </h1>
 
     <p class="hero-lead">
@@ -975,7 +974,7 @@
       <!-- GitHub Action -->
       <div class="install-row">
         <span class="platform-pill">GitHub Action (CI/CD)</span>
-        <span class="install-cmd-code" id="cmd-action">- uses: hemanathk636/secretguard@v0.2.2</span>
+        <span class="install-cmd-code" id="cmd-action">- uses: hemanathk636/secretguard@v1.0.3</span>
         <button class="copy-btn-sm" onclick="copySnippet('cmd-action')">Copy</button>
       </div>
 
@@ -1025,7 +1024,7 @@
           <span class="cmd-badge badge-pillar1">Pillar 1: Ambient Shield • Set &amp; Forget</span>
           <div class="cmd-card-title">1. Shell Pre-Exec Line Interceptor (`secretguard hook`)</div>
           <div class="cmd-card-desc">
-            Attaches a sub-millisecond (15.68 µs) hook into Zsh, Bash, or PowerShell. When you press Enter on any command containing an OpenAI token, AWS secret, or Postgres URI, SecretGuard redacts it in memory before it ever reaches <code>~/.zsh_history</code>.
+            Attaches an interactive pre-exec hook into Zsh, Bash, or PowerShell. When you press Enter on a command containing a recognized secret, SecretGuard helps redact it before it reaches <code>~/.zsh_history</code>. <em>(Applies to interactive shells — non-interactive shells like <code>bash -c</code> bypass shell hooks.)</em>
           </div>
         </div>
         <div class="cmd-terminal-top">
@@ -1035,10 +1034,10 @@
         <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ eval "$(secretguard hook zsh)"</span>
 <span style="color: #34d399;">✓ SecretGuard live interceptor attached to Zsh</span>
 
-<span style="color: #60a5fa;">$ curl -H "Authorization: Bearer sk-proj-98a7sdf987asdf" https://api.openai.com</span>
+<span style="color: #60a5fa;">$ curl -H "Authorization: Bearer &lt;YOUR_API_KEY&gt;" https://api.openai.com</span>
 <span style="color: #f87171;">⚠️  [SecretGuard] Intercepted exposed OpenAI API Key!</span>
 <span style="color: #8b949e;">🔒 Line safely saved to ~/.zsh_history as:</span>
-   <span style="color: #93c5fd;">curl -H "Authorization: Bearer sk-p[REDACTED]" https://api.openai.com</span></div>
+   <span style="color: #93c5fd;">curl -H "Authorization: Bearer [REDACTED]" https://api.openai.com</span></div>
         <div class="cmd-terminal-action">
           <span class="cmd-syntax" id="syntax-hook">eval "$(secretguard hook zsh)"</span>
           <button class="copy-btn-sm" onclick="copySnippet('syntax-hook')">Copy Command</button>
@@ -1110,7 +1109,7 @@ Checking local AI agent configs in '.'...
         <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard wrap npm run dev</span>
 [dotenv] Loaded environment variables:
   DATABASE_URL="postgres://user:<span style="color: #34d399;">[REDACTED]</span>@db:5432/main"
-  OPENAI_API_KEY="sk-proj-<span style="color: #34d399;">[REDACTED]</span>"
+  OPENAI_API_KEY="<span style="color: #34d399;">[REDACTED]</span>"
 <span style="color: #34d399;">✓ Safe for screen sharing: sensitive output cloaked</span></div>
         <div class="cmd-terminal-action">
           <span class="cmd-syntax" id="syntax-wrap">secretguard wrap npm run dev</span>
@@ -1194,18 +1193,18 @@ Scanning 148 files for invisible characters &amp; prompt injections...
       <!-- 8. vault (Featured) -->
       <div class="cmd-card featured" data-category="pillar2">
         <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar2">Pillar 2: Zero-Knowledge Keystore</span>
-          <div class="cmd-card-title">8. Hardware-Isolated Local Keystore (`secretguard vault`)</div>
+          <span class="cmd-badge badge-pillar2">Pillar 2: Encrypted Local Vault</span>
+          <div class="cmd-card-title">8. Encrypted Local Vault (`secretguard vault`)</div>
           <div class="cmd-card-desc">
-            An encrypted zero-knowledge keystore protected with AES-256-GCM and Argon2id key derivation. Never store plain text <code>.env</code> files on your disk. Inject credentials into child processes on-demand with zero plaintext persistence.
+            An encrypted local file vault using AES-256-GCM (with optional Argon2id passphrase-protected v4 mode). <em>Not hardware-isolated/HSM-backed.</em> Designed to minimize plaintext <code>.env</code> persistence on disk; default mode co-locates <code>.master.key</code> beside <code>vault.enc</code> (0600) under the same OS user.
           </div>
         </div>
         <div class="cmd-terminal-top">
           <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
           <span>vault management</span>
         </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard vault init</span>
-<span style="color: #34d399;">🔐 Vault initialized. Protected by Argon2id + AES-256-GCM.</span>
+        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard vault set OPENAI_API_KEY</span>
+<span style="color: #34d399;">🔐 Vault auto-initialized. Encrypted &amp; stored with AES-256-GCM.</span>
 
 <span style="color: #60a5fa;">$ secretguard vault set STRIPE_SECRET_KEY sk_live_&lt;DEMO_KEY&gt;</span>
 <span style="color: #34d399;">✓ Encrypted key 'STRIPE_SECRET_KEY' stored in hardware keystore</span>
@@ -1298,10 +1297,10 @@ Scanning commit history (248 commits)...
       <!-- 12. scan / Codebase Scanner -->
       <div class="cmd-card" data-category="pillar3">
         <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Sub-Millisecond Codebase Scanner</span>
+          <span class="cmd-badge badge-pillar3">Pillar 3: Local Codebase Scanner</span>
           <div class="cmd-card-title">12. High-Speed Codebase Scanner (`secretguard scan`)</div>
           <div class="cmd-card-desc">
-            Recursively scans source trees, configuration files, and git diffs at 2.4 million lines/sec. Includes structured <code>--json</code> output for seamless CI/CD integration with GitHub Actions, GitLab CI, and CircleCI.
+            Recursively scans source trees, configuration files, and git diffs locally in native Rust. Includes structured <code>--json</code> output for CI/CD integration with GitHub Actions, GitLab CI, and CircleCI.
           </div>
         </div>
         <div class="cmd-terminal-top">
@@ -1497,7 +1496,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
           <tr>
             <td><code style="color: #93c5fd;" id="cs-hook">secretguard hook zsh</code></td>
             <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Attaches live 0.016ms line hook to intercept credentials before disk write</td>
+            <td>Attaches interactive pre-exec hook to help redact credentials before history write</td>
             <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-hook')">Copy</button></td>
           </tr>
           <tr>
@@ -1537,9 +1536,9 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
             <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-radar')">Copy</button></td>
           </tr>
           <tr>
-            <td><code style="color: #93c5fd;" id="cs-vault">secretguard vault init</code></td>
+            <td><code style="color: #93c5fd;" id="cs-vault">secretguard vault set &lt;KEY&gt;</code></td>
             <td><span class="cmd-badge badge-pillar2">Pillar 2</span></td>
-            <td>Hardware-isolated local keystore encrypted with AES-256-GCM + Argon2id</td>
+            <td>Encrypted local file vault (AES-256-GCM; optional Argon2id v4 mode)</td>
             <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-vault')">Copy</button></td>
           </tr>
           <tr>
@@ -1621,7 +1620,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
             <span class="mac-dot"></span>
           </div>
           <span style="font-family: var(--code-font); font-size: 0.78rem; color: var(--text-tertiary);">dual-engine verification</span>
-          <span style="font-family: var(--code-font); font-size: 0.74rem; color: var(--mint); font-weight: 600;">LATENCY: 0.016ms</span>
+          <span style="font-family: var(--code-font); font-size: 0.74rem; color: var(--mint); font-weight: 600;">MODE: LOCAL / OFFLINE</span>
         </div>
 
         <div class="sandbox-main">
@@ -1633,7 +1632,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
             type="text" 
             id="testInput" 
             class="sandbox-input" 
-            value="curl -H 'Authorization: Bearer sk-proj-EXAMPLE000000000000000000000000000000000000' https://api.openai.com"
+            value="curl -H 'Authorization: Bearer &lt;OPENAI_EXAMPLE_TOKEN&gt;' https://api.openai.com"
           />
 
           <div class="preset-row">
@@ -1665,8 +1664,8 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
               <span id="liveProvider" style="color: var(--text-main); font-weight: 600;">OpenAI API Key</span>
             </div>
             <div class="telemetry-row">
-              <span class="telemetry-label">Latency</span>
-              <span style="color: var(--mint); font-weight: 600;">15.68 µs (0.016 ms)</span>
+              <span class="telemetry-label">Engine</span>
+              <span style="color: var(--mint); font-weight: 600;">Local native Rust (RegexSet + Entropy)</span>
             </div>
             <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.04);">
               <div class="telemetry-label" style="margin-bottom: 5px;">Line Saved to ~/.zsh_history:</div>
@@ -1706,7 +1705,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
             <td class="col-feature">Stops .zsh_history Leaks</td>
             <td class="col-competitor"><span class="text-cross">✕ No</span> (History gets poisoned)</td>
             <td class="col-competitor"><span class="text-cross">✕ No</span> (If wrapper is omitted)</td>
-            <td class="col-target"><span class="text-check">✓ 100% Protected</span> (Native Zsh/Bash/PWSH hook)</td>
+            <td class="col-target"><span class="text-check">✓ Interactive Hook</span> (Zsh/Bash/PWSH interactive shells)</td>
           </tr>
           <tr>
             <td class="col-feature">Zero-Knowledge TLS Swapper</td>
@@ -1736,19 +1735,19 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
             <td class="col-feature">Typing Latency</td>
             <td class="col-competitor"><span class="text-cross">✕ 450ms+</span> (CI / Python runtime)</td>
             <td class="col-competitor"><span class="text-warn">⚠ 80ms+</span> (IPC daemon)</td>
-            <td class="col-target"><span class="text-check">✓ 0.016ms (15µs)</span> (Zero typing stutter)</td>
+            <td class="col-target"><span class="text-check">✓ Fast Native Rust</span> (No runtime VM required)</td>
           </tr>
           <tr>
             <td class="col-feature">App Footprint &amp; Memory</td>
             <td class="col-competitor"><span class="text-cross">✕ Heavy</span> (Python/Go/Docker runtimes)</td>
             <td class="col-competitor"><span class="text-warn">⚠ Heavy</span> (Electron app + daemon)</td>
-            <td class="col-target"><span class="text-check">✓ Ultra-Light</span> (1.8 MB binary, 0 background CPU)</td>
+            <td class="col-target"><span class="text-check">✓ Compact</span> (~3.6 MB Linux x86_64 binary, no background daemon)</td>
           </tr>
           <tr>
             <td class="col-feature">Privacy &amp; Offline Guarantee</td>
             <td class="col-competitor"><span class="text-warn">⚠ Cloud-dependent</span> (Sends tokens to API)</td>
             <td class="col-competitor"><span class="text-warn">⚠ Cloud account required</span></td>
-            <td class="col-target"><span class="text-check">✓ 100% Offline</span> (Zero telemetry, zero network calls)</td>
+            <td class="col-target"><span class="text-check">✓ Local-First</span> (Core scanning offline; optional HTTPS only when explicitly requested)</td>
           </tr>
         </tbody>
       </table>
@@ -1758,13 +1757,13 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
   <!-- Speed Comparison Chart -->
   <section class="container" id="benchmarks" style="margin-bottom: 96px;">
     <h2 class="section-headline">Speed Benchmarks: Why Native Rust Matters</h2>
-    <p class="section-subhead">Terminal hooks slower than 50ms cause noticeable typing lag. SecretGuard runs in 15 microseconds.</p>
+    <p class="section-subhead">Compiled native Rust runs locally without a Python/Node runtime. Use <code>secretguard doctor</code> to measure live detection latency on your own hardware.</p>
 
     <div class="perf-chart">
       <div class="perf-row">
         <div class="perf-label">
           <span style="color: var(--mint); font-weight: 600;">SecretGuard (Native Rust)</span>
-          <span style="color: var(--mint); font-weight: 600;">0.016 ms (15.68 µs) — Instant</span>
+          <span style="color: var(--mint); font-weight: 600;">Measured locally via <code>secretguard doctor</code></span>
         </div>
         <div class="perf-track">
           <div class="perf-bar" style="width: 3%; background: var(--mint);"></div>
@@ -1801,12 +1800,17 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
     <div class="faq-grid">
       <div class="faq-card">
         <div class="faq-q">Will SecretGuard slow down my terminal?</div>
-        <div class="faq-a">No. Humans cannot perceive lag under 50 milliseconds. SecretGuard runs in 0.016 milliseconds (15.68 microseconds)—over 3,000 times faster than human perception. It feels completely instantaneous.</div>
+        <div class="faq-a">SecretGuard is a compiled native Rust binary with no background daemon or VM startup. Actual latency varies by CPU, OS, and build mode — run <code>secretguard doctor</code> to measure detection latency on your own workstation.</div>
       </div>
 
       <div class="faq-card">
         <div class="faq-q">Does SecretGuard send my data anywhere?</div>
-        <div class="faq-a">Never. SecretGuard has zero telemetry, zero analytics, and zero network calls. It is a 100% offline compiled binary running solely on your local CPU.</div>
+        <div class="faq-a">Core local scanning, shell hooks, and vault storage run offline with zero telemetry or analytics. Optional outbound HTTPS calls occur only when you explicitly invoke provider verification, revocation, or brokered requests.</div>
+      </div>
+
+      <div class="faq-card">
+        <div class="faq-q">Has SecretGuard had an independent security audit?</div>
+        <div class="faq-a">Not yet. An independent external security audit (Phase 15) is currently deferred and scheduled for review on March 31, 2027. Secret detection catches known patterns and high-entropy strings — not every possible secret. See <code>ROADMAP.md</code> and <code>SECURITY.md</code> for current boundaries and residual risks.</div>
       </div>
 
       <div class="faq-card">
@@ -1816,7 +1820,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
 
       <div class="faq-card">
         <div class="faq-q">Can 'time-machine' corrupt my Git history?</div>
-        <div class="faq-a">No. SecretGuard automatically generates an atomic backup branch in <code>.git/refs/original/</code> before any commit tree manipulation. If you ever need to restore your pre-scrubbed state, you can revert with one git command.</div>
+        <div class="faq-a">SecretGuard creates a backup ref in <code>.git/refs/original/</code> and supports dry-run previews before rewriting. However, rewriting Git history still carries collaboration and recovery risks — always revoke or rotate exposed credentials first.</div>
       </div>
 
       <div class="faq-card">
@@ -1835,7 +1839,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
   <section class="container">
     <div class="cta-card">
       <h2 style="font-size: clamp(2rem, 3.6vw, 2.7rem); font-weight: 900; margin-bottom: 12px; letter-spacing: -0.03em;">
-        Zero Leaks. Zero Lag. 100% Free &amp; Open Source.
+        Local-First. Open Source. MIT / Apache-2.0.
       </h2>
       <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 28px; font-size: 0.96rem;">
         Install via Homebrew, Cargo, or curl installer in 5 seconds. Protect your terminal, git trees, and AI agents forever.
@@ -1977,10 +1981,10 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
     }
 
     const testPresets = {
-      openai: "curl -H 'Authorization: Bearer sk-proj-EXAMPLE000000000000000000000000000000000000' https://api.openai.com",
-      aws: "aws s3 sync . s3://production-data --profile AKIAIOSFODNN7EXAMPLE",
-      postgres: "psql postgresql://postgres:X9#kLm!2$pQ8wZ10_live@db.prod.internal:5432/main",
-      github: "git push https://ghp_1234567890abcdef1234567890abcdef1234@github.com/repo.git",
+      openai: "curl -H 'Authorization: Bearer " + "sk-proj-" + "EXAMPLE000000000000000000000000000000000000' https://api.openai.com",
+      aws: "aws s3 sync . s3://production-data --profile " + "AKIA" + "IOSFODNN7EXAMPLE",
+      postgres: "psql postgresql://postgres:" + "EXAMPLE_PASS" + "@db.example.internal:5432/main",
+      github: "git push https://" + "ghp_" + "EXAMPLE00000000000000000000000000000000@github.com/repo.git",
       clean: "git commit -m 'feat: update auth controller and tests'"
     };
 
