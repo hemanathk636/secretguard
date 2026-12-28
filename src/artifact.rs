@@ -145,7 +145,7 @@ impl<R: Read> Read for BoundedReader<R> {
                 ));
             }
             if let Some(comp) = self.compressed_bytes {
-                if comp > 0 && self.stream_bytes_read / comp > self.max_ratio {
+                if comp > 0 && self.stream_bytes_read > comp.saturating_mul(self.max_ratio) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -170,17 +170,46 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
-struct ScanState<'a> {
+/// Shared uncompressed-byte and entry-count budget across multi-stage scans (e.g., Docker/OCI layers).
+#[derive(Clone)]
+pub(crate) struct SharedScanBudget {
+    bytes_read: Rc<Cell<u64>>,
+    entries_seen: Rc<Cell<usize>>,
+}
+
+impl SharedScanBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes_read: Rc::new(Cell::new(0)),
+            entries_seen: Rc::new(Cell::new(0)),
+        }
+    }
+
+    pub(crate) fn clone_bytes(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.bytes_read)
+    }
+
+    pub(crate) fn clone_entries(&self) -> Rc<Cell<usize>> {
+        Rc::clone(&self.entries_seen)
+    }
+}
+
+/// Callback invoked for each validated, bounded regular file entry during archive scanning.
+pub(crate) type EntryObserver<'b> = dyn FnMut(&str, &[u8]) -> Result<(), String> + 'b;
+
+struct ScanState<'a, 'b> {
     limits: &'a ArtifactScanLimits,
     engine: &'a SecretGuardEngine,
     stats: ArtifactScanStats,
     findings: Vec<ArtifactFinding>,
     seen: HashSet<(String, String, usize)>,
     total_bytes_read: Rc<Cell<u64>>,
-    total_entries_seen: usize,
+    total_entries_seen: Rc<Cell<usize>>,
+    observer: Option<&'b mut EntryObserver<'b>>,
+    scan_contents: bool,
 }
 
-impl<'a> ScanState<'a> {
+impl<'a, 'b> ScanState<'a, 'b> {
     fn new(limits: &'a ArtifactScanLimits, engine: &'a SecretGuardEngine) -> Self {
         Self {
             limits,
@@ -189,7 +218,29 @@ impl<'a> ScanState<'a> {
             findings: Vec::new(),
             seen: HashSet::new(),
             total_bytes_read: Rc::new(Cell::new(0)),
-            total_entries_seen: 0,
+            total_entries_seen: Rc::new(Cell::new(0)),
+            observer: None,
+            scan_contents: true,
+        }
+    }
+
+    fn with_budget(
+        limits: &'a ArtifactScanLimits,
+        engine: &'a SecretGuardEngine,
+        budget: &SharedScanBudget,
+        observer: Option<&'b mut EntryObserver<'b>>,
+        scan_contents: bool,
+    ) -> Self {
+        Self {
+            limits,
+            engine,
+            stats: ArtifactScanStats::default(),
+            findings: Vec::new(),
+            seen: HashSet::new(),
+            total_bytes_read: budget.clone_bytes(),
+            total_entries_seen: budget.clone_entries(),
+            observer,
+            scan_contents,
         }
     }
 
@@ -205,8 +256,9 @@ impl<'a> ScanState<'a> {
     }
 
     fn check_entry_budget(&mut self) -> Result<(), String> {
-        self.total_entries_seen += 1;
-        if self.total_entries_seen > self.limits.max_entries {
+        let next = self.total_entries_seen.get().saturating_add(1);
+        self.total_entries_seen.set(next);
+        if next > self.limits.max_entries {
             return Err(format!(
                 "Artifact exceeded maximum entry count limit ({}). Aborting to fail closed.",
                 self.limits.max_entries
@@ -252,7 +304,7 @@ impl<'a> ScanState<'a> {
                     entry_path
                 ));
             }
-            if comp > 0 && read_len / comp > self.limits.max_compression_ratio {
+            if comp > 0 && read_len > comp.saturating_mul(self.limits.max_compression_ratio) {
                 return Err(format!(
                     "Decompression-bomb protection triggered on '{}' (ratio {}x exceeds limit {}x).",
                     entry_path,
@@ -290,6 +342,12 @@ impl<'a> ScanState<'a> {
         bytes: &[u8],
         depth: usize,
     ) -> Result<(), String> {
+        if let Some(obs) = self.observer.as_deref_mut() {
+            obs(display_path, bytes)?;
+        }
+        if !self.scan_contents {
+            return Ok(());
+        }
         self.stats.bytes_scanned = self.stats.bytes_scanned.saturating_add(bytes.len() as u64);
 
         // 1. Sensitive filename check (even if file is empty or binary).
@@ -505,7 +563,7 @@ pub fn classify_sensitive_filename(path: &str) -> Option<(&'static str, &'static
 }
 
 fn scan_zip_reader<R: Read + io::Seek>(
-    state: &mut ScanState<'_>,
+    state: &mut ScanState<'_, '_>,
     reader: R,
     prefix: &str,
     depth: usize,
@@ -563,7 +621,7 @@ fn scan_zip_reader<R: Read + io::Seek>(
 }
 
 fn scan_tar_reader<R: Read>(
-    state: &mut ScanState<'_>,
+    state: &mut ScanState<'_, '_>,
     reader: R,
     prefix: &str,
     depth: usize,
@@ -636,7 +694,7 @@ fn scan_tar_reader<R: Read>(
 }
 
 fn scan_directory_recursive(
-    state: &mut ScanState<'_>,
+    state: &mut ScanState<'_, '_>,
     root: &Path,
     dir: &Path,
     depth: usize,
@@ -721,13 +779,86 @@ fn open_regular_nofollow(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Scans an in-memory archive buffer with strict resource and security bounds.
-pub fn scan_artifact_bytes(
+/// Detects TAR or TAR.GZ format from magic bytes (for extensionless OCI layer blobs).
+pub(crate) fn sniff_tar_format(bytes: &[u8]) -> Option<ArtifactFormat> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        Some(ArtifactFormat::TarGz)
+    } else if bytes.len() >= 262 && &bytes[257..262] == b"ustar" {
+        Some(ArtifactFormat::Tar)
+    } else {
+        None
+    }
+}
+
+/// Validates and reads a regular archive file without following symlinks (fail-closed).
+pub(crate) fn read_regular_archive_file(
+    path: &Path,
+    limits: &ArtifactScanLimits,
+) -> Result<(String, Vec<u8>, ArtifactFormat), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to inspect '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to scan symlink target '{}' directly (fail-closed).",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Unsupported target type for '{}' (expected regular file).",
+            path.display()
+        ));
+    }
+    if meta.len() > limits.max_archive_bytes {
+        return Err(format!(
+            "Artifact '{}' ({} bytes) exceeds maximum archive size limit ({} bytes).",
+            path.display(),
+            meta.len(),
+            limits.max_archive_bytes
+        ));
+    }
+    let name = path.display().to_string();
+    let mut file = open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(limits.max_archive_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read '{}': {}", name, e))?;
+    if bytes.len() as u64 > limits.max_archive_bytes {
+        return Err(format!(
+            "Artifact '{}' ({} bytes) exceeds maximum archive size limit ({} bytes).",
+            name,
+            bytes.len(),
+            limits.max_archive_bytes
+        ));
+    }
+    let format = detect_format_from_name(&name)
+        .or_else(|| sniff_tar_format(&bytes))
+        .ok_or_else(|| {
+            format!(
+                "Unsupported archive format for '{}'. Expected TAR or TAR.GZ.",
+                name
+            )
+        })?;
+    Ok((name, bytes, format))
+}
+
+/// Options for multi-stage budgeted scanning (shared byte/entry limits and optional observer).
+pub(crate) struct BudgetedScanOptions<'b> {
+    pub(crate) budget: &'b SharedScanBudget,
+    pub(crate) observer: Option<&'b mut EntryObserver<'b>>,
+    pub(crate) scan_contents: bool,
+}
+
+/// Scans an in-memory archive using a caller-supplied shared byte/entry budget and optional observer.
+/// When `opts.scan_contents` is `false`, validated entries are delivered only to `opts.observer`.
+pub(crate) fn scan_artifact_bytes_with_budget(
     name: &str,
     bytes: &[u8],
     format: ArtifactFormat,
     limits: &ArtifactScanLimits,
     engine: &SecretGuardEngine,
+    opts: BudgetedScanOptions<'_>,
 ) -> Result<ArtifactScanReport, String> {
     let start = Instant::now();
     if bytes.len() as u64 > limits.max_archive_bytes {
@@ -738,7 +869,13 @@ pub fn scan_artifact_bytes(
             limits.max_archive_bytes
         ));
     }
-    let mut state = ScanState::new(limits, engine);
+    let mut state = ScanState::with_budget(
+        limits,
+        engine,
+        opts.budget,
+        opts.observer,
+        opts.scan_contents,
+    );
     match format {
         ArtifactFormat::Zip => scan_zip_reader(&mut state, Cursor::new(bytes), "", 0)?,
         ArtifactFormat::Tar => {
@@ -783,6 +920,29 @@ pub fn scan_artifact_bytes(
         findings: state.findings,
         scan_duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+/// Scans an in-memory archive buffer with strict resource and security bounds.
+pub fn scan_artifact_bytes(
+    name: &str,
+    bytes: &[u8],
+    format: ArtifactFormat,
+    limits: &ArtifactScanLimits,
+    engine: &SecretGuardEngine,
+) -> Result<ArtifactScanReport, String> {
+    let budget = SharedScanBudget::new();
+    scan_artifact_bytes_with_budget(
+        name,
+        bytes,
+        format,
+        limits,
+        engine,
+        BudgetedScanOptions {
+            budget: &budget,
+            observer: None,
+            scan_contents: true,
+        },
+    )
 }
 
 /// Scans a ZIP, TAR, TAR.GZ (or `.whl`/`.jar`/`.tgz`) archive or build directory on disk.
