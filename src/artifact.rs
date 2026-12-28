@@ -1020,85 +1020,86 @@ pub fn scan_artifact_path(
     Ok(report)
 }
 
-/// CLI entrypoint for `secretguard artifact scan <PATH> [--json]`.
+/// CLI entrypoint for `secretguard artifact scan <PATH> [--format text|json|sarif] [--json] [--output FILE] [--fail-on low|medium|high|critical|none] [--sarif-no-snippet]`.
 pub struct ArtifactScanner;
 
 impl ArtifactScanner {
     pub fn run_cli(args: &[String], engine: &SecretGuardEngine) {
+        const USAGE: &str = "Usage: secretguard artifact scan <PATH> [--format text|json|sarif] [--json] [--output FILE] [--fail-on low|medium|high|critical|none] [--sarif-no-snippet]";
         if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
             eprintln!("SecretGuard Universal Artifact Scanner (ZIP, TAR, TAR.GZ, WHL, JAR, dirs)");
-            eprintln!("USAGE:\n    secretguard artifact scan <PATH> [--json]");
+            eprintln!("USAGE:\n    {}", USAGE);
             process::exit(0);
         }
         if args[0] != "scan" {
             eprintln!("Unknown artifact subcommand: '{}'. Expected: scan", args[0]);
             process::exit(2);
         }
-        let mut target: Option<&str> = None;
-        let mut json_out = false;
-        for arg in &args[1..] {
-            if arg == "--json" {
-                json_out = true;
-            } else if arg.starts_with('-') {
-                eprintln!("Unknown flag: '{}'", arg);
-                process::exit(2);
-            } else if target.is_none() {
-                target = Some(arg.as_str());
-            } else {
-                eprintln!("Unexpected extra argument: '{}'", arg);
+        let opts = match crate::sarif::parse_scan_cli_options(&args[1..], USAGE) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{}", e);
                 process::exit(2);
             }
-        }
-        let Some(target_path) = target else {
-            eprintln!("Usage: secretguard artifact scan <PATH> [--json]");
-            process::exit(2);
         };
 
         let limits = ArtifactScanLimits::default();
-        match scan_artifact_path(Path::new(target_path), &limits, engine) {
+        match scan_artifact_path(Path::new(&opts.target), &limits, engine) {
             Ok(report) => {
-                if json_out {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(s) => println!("{}", s),
-                        Err(e) => {
-                            eprintln!("❌ Failed to serialize report: {}", e);
-                            process::exit(2);
-                        }
+                let rendered = match opts.format {
+                    crate::sarif::OutputFormat::Json => serde_json::to_string_pretty(&report),
+                    crate::sarif::OutputFormat::Sarif => {
+                        let log = crate::sarif::sarif_from_artifact(&report, opts.include_snippet);
+                        serde_json::to_string_pretty(&log)
                     }
-                } else {
-                    println!(
-                        "📦 SecretGuard Artifact Scan: {} ({:?})",
-                        sanitize_display_path(&report.target),
-                        report.format
-                    );
-                    println!(
-                        "   Entries scanned: {} | Nested archives: {} | Symlinks skipped: {} | Unsafe paths: {}",
-                        report.stats.entries_scanned,
-                        report.stats.nested_archives_scanned,
-                        report.stats.symlinks_skipped,
-                        report.stats.unsafe_paths_skipped
-                    );
-                    for f in &report.findings {
-                        println!(
-                            "   ⚠️  [{:?}] {} ({}:{}) — {}",
-                            f.severity,
-                            f.rule_name,
-                            sanitize_display_path(&f.entry_path),
-                            f.line,
-                            f.redacted_snippet
+                    crate::sarif::OutputFormat::Text => {
+                        let mut out = format!(
+                            "📦 SecretGuard Artifact Scan: {} ({:?})\n   Entries scanned: {} | Nested archives: {} | Symlinks skipped: {} | Unsafe paths: {}",
+                            sanitize_display_path(&report.target),
+                            report.format,
+                            report.stats.entries_scanned,
+                            report.stats.nested_archives_scanned,
+                            report.stats.symlinks_skipped,
+                            report.stats.unsafe_paths_skipped
                         );
+                        for f in &report.findings {
+                            out.push_str(&format!(
+                                "\n   ⚠️  [{:?}] {} ({}:{}) — {}",
+                                f.severity,
+                                sanitize_display_path(&f.rule_name),
+                                sanitize_display_path(&f.entry_path),
+                                f.line,
+                                sanitize_display_path(&f.redacted_snippet)
+                            ));
+                        }
+                        if report.clean {
+                            out.push_str("\n✅ Clean! Zero findings detected.");
+                        } else {
+                            out.push_str(&format!(
+                                "\n❌ {} finding(s) detected.",
+                                report.findings.len()
+                            ));
+                        }
+                        Ok(out)
                     }
-                    if report.clean {
-                        println!("✅ Clean! Zero findings detected.");
-                    } else {
-                        println!("❌ {} finding(s) detected.", report.findings.len());
+                };
+                let content = match rendered {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("❌ Failed to serialize report: {}", e);
+                        process::exit(2);
                     }
+                };
+                if let Err(e) =
+                    crate::sarif::emit_report_output(opts.output_path.as_deref(), &content)
+                {
+                    eprintln!("❌ Failed to write report: {}", sanitize_display_path(&e));
+                    process::exit(2);
                 }
-                if report.clean {
-                    process::exit(0);
-                } else {
-                    process::exit(1);
-                }
+                let code = opts
+                    .fail_on
+                    .exit_code(report.findings.iter().map(|f| f.severity));
+                process::exit(code);
             }
             Err(e) => {
                 eprintln!("❌ Artifact scan failed: {}", sanitize_display_path(&e));

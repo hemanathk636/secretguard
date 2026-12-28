@@ -21,14 +21,16 @@ build_from_source() {
     echo "::error::Cargo is required to build SecretGuard from source."
     exit 1
   fi
-  cargo build --release --locked
-  if [ -f "target/release/secretguard.exe" ]; then
-    cp "target/release/secretguard.exe" "$INSTALL_DIR/"
-  elif [ -f "target/release/secretguard" ]; then
-    cp "target/release/secretguard" "$INSTALL_DIR/"
+  local action_dir
+  action_dir="${GITHUB_ACTION_PATH:-$(cd "$(dirname "$0")/.." && pwd)}"
+  (cd "$action_dir" && cargo build --release --locked)
+  if [ -f "${action_dir}/target/release/secretguard.exe" ]; then
+    cp "${action_dir}/target/release/secretguard.exe" "$INSTALL_DIR/"
+  elif [ -f "${action_dir}/target/release/secretguard" ]; then
+    cp "${action_dir}/target/release/secretguard" "$INSTALL_DIR/"
     chmod +x "$INSTALL_DIR/secretguard"
   else
-    echo "::error::Built binary not found in target/release/"
+    echo "::error::Built binary not found in ${action_dir}/target/release/"
     exit 1
   fi
 }

@@ -1,28 +1,91 @@
-name: "SecretGuard Fast Secret Scan"
-description: "Sub-millisecond native secret scanner, AI agent firewall, and compliance auditor"
+name: "SecretGuard Secret Scan & Publishing Gate"
+description: "Local-first native Rust secret scanner, AI agent firewall, and offline publishing gate (artifacts, Docker/OCI images, packages)"
 author: "Hemanath"
 
 inputs:
+  mode:
+    description: "Scan mode: repo (default), artifact, docker-image, or package"
+    required: false
+    default: "repo"
   path:
-    description: "Directory or file to scan"
+    description: "Directory, archive, Docker/OCI tarball, or package file to scan"
     required: false
     default: "."
+  format:
+    description: "Output format for publishing modes (text, json, sarif)"
+    required: false
+    default: "text"
+  output:
+    description: "Optional regular file path to write serialized report (refuses symlinks)"
+    required: false
+    default: ""
+  fail-on:
+    description: "Minimum severity to fail publishing modes (low, medium, high, critical, none). Parse/limit/I/O errors always exit 2."
+    required: false
+    default: "low"
+  sarif-no-snippet:
+    description: "Omit redacted code snippets from SARIF output (true/false)"
+    required: false
+    default: "false"
   audit-compliance:
-    description: "Generate SOC 2, HIPAA & GDPR compliance audit certificate"
+    description: "Generate compliance audit summary in repo mode"
     required: false
     default: "true"
   radar:
-    description: "Scan for Trojan Source (CVE-2021-42574) & invisible prompt injection characters"
+    description: "Scan for Trojan Source (CVE-2021-42574) & invisible prompt injection characters in repo mode"
     required: false
     default: "true"
   build-from-source:
-    description: "Explicitly build SecretGuard from source instead of downloading a release archive"
+    description: "Explicitly build SecretGuard from source (required for artifact/docker-image/package/sarif until a v1.1+ release is published)"
     required: false
     default: "false"
 
 runs:
   using: "composite"
   steps:
+    - name: Validate Action Inputs
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_NO_SNIPPET: ${{ inputs.sarif-no-snippet }}
+        INPUT_BUILD_FROM_SOURCE: ${{ inputs.build-from-source }}
+      run: |
+        set -euo pipefail
+        case "$INPUT_MODE" in
+          repo|artifact|docker-image|package) ;;
+          *)
+            echo "::error::Invalid mode input (expected: repo, artifact, docker-image, package)."
+            exit 2
+            ;;
+        esac
+        case "$INPUT_FORMAT" in
+          text|json|sarif) ;;
+          *)
+            echo "::error::Invalid format input (expected: text, json, sarif)."
+            exit 2
+            ;;
+        esac
+        case "$INPUT_FAIL_ON" in
+          low|medium|high|critical|none) ;;
+          *)
+            echo "::error::Invalid fail-on input (expected: low, medium, high, critical, none)."
+            exit 2
+            ;;
+        esac
+        case "$INPUT_SARIF_NO_SNIPPET" in
+          true|false) ;;
+          *)
+            echo "::error::Invalid sarif-no-snippet input (expected: true, false)."
+            exit 2
+            ;;
+        esac
+        if [ "$INPUT_MODE" != "repo" ] && [ "$INPUT_BUILD_FROM_SOURCE" != "true" ]; then
+          echo "::error::Publishing modes (artifact, docker-image, package) require build-from-source='true' until a v1.1+ release binary is published."
+          exit 2
+        fi
+
     - name: Set up SecretGuard Binary
       shell: bash
       env:
@@ -30,30 +93,61 @@ runs:
       run: bash "${{ github.action_path }}/scripts/setup_action_binary.sh"
 
     - name: Run SecretGuard Codebase Scan
+      if: ${{ inputs.mode == 'repo' }}
       shell: bash
       env:
         SCAN_PATH: ${{ inputs.path }}
       run: |
+        set -euo pipefail
         echo "🛡️ Scanning codebase for exposed credentials..."
         secretguard scan "$SCAN_PATH"
 
     - name: Run Trojan & Invisible Prompt Radar
-      if: ${{ inputs.radar == 'true' }}
+      if: ${{ inputs.mode == 'repo' && inputs.radar == 'true' }}
       shell: bash
       env:
         SCAN_PATH: ${{ inputs.path }}
       run: |
+        set -euo pipefail
         echo "🦹 Running Trojan Source & Invisible Unicode Radar..."
         secretguard radar "$SCAN_PATH"
 
-    - name: Generate Regulatory Compliance Audit Certificate
-      if: ${{ inputs.audit-compliance == 'true' }}
+    - name: Generate Regulatory Compliance Audit Summary
+      if: ${{ inputs.mode == 'repo' && inputs.audit-compliance == 'true' }}
       shell: bash
       env:
         SCAN_PATH: ${{ inputs.path }}
       run: |
-        echo "📜 Verifying SOC 2, HIPAA, and GDPR compliance rules..."
+        set -euo pipefail
+        echo "📜 Generating compliance audit summary..."
         secretguard report "$SCAN_PATH"
+
+    - name: Run SecretGuard Publishing Gate
+      if: ${{ inputs.mode != 'repo' }}
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        SCAN_PATH: ${{ inputs.path }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_NO_SNIPPET: ${{ inputs.sarif-no-snippet }}
+      run: |
+        set -euo pipefail
+        args=()
+        case "$INPUT_MODE" in
+          artifact) args+=("artifact" "scan") ;;
+          docker-image) args+=("docker" "image") ;;
+          package) args+=("package" "scan") ;;
+        esac
+        args+=("$SCAN_PATH" "--format" "$INPUT_FORMAT" "--fail-on" "$INPUT_FAIL_ON")
+        if [ -n "$INPUT_OUTPUT" ]; then
+          args+=("--output" "$INPUT_OUTPUT")
+        fi
+        if [ "$INPUT_SARIF_NO_SNIPPET" = "true" ]; then
+          args+=("--sarif-no-snippet")
+        fi
+        secretguard "${args[@]}"
 
 branding:
   icon: "shield"

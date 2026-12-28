@@ -1,0 +1,37 @@
+# Example: Package publishing gate (npm .tgz, Python .whl/.tar.gz, Java .jar)
+name: Package Publishing Gate
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+
+      - name: Scan built package archive before publishing
+        # Replace with the post-Stage-G commit SHA from main after merge (full 40-char SHA).
+        uses: hemanathk636/secretguard@9225ce1a9785ed0d60448fffc1cc7427c524d5d1
+        with:
+          mode: "package"
+          path: "dist/my-package-1.0.0.tgz"
+          format: "sarif"
+          output: "package.sarif"
+          fail-on: "low"
+          sarif-no-snippet: "true"
+          build-from-source: "true"

@@ -467,90 +467,94 @@ impl PackageScanner {
             );
             process::exit(2);
         }
-        let mut target: Option<&str> = None;
-        let mut json_out = false;
-        for arg in &args[1..] {
-            if arg == "--json" {
-                json_out = true;
-            } else if arg.starts_with('-') {
-                eprintln!("Unknown flag: '{}'", sanitize_display_path(arg));
-                process::exit(2);
-            } else if target.is_none() {
-                target = Some(arg.as_str());
-            } else {
-                eprintln!(
-                    "Unexpected extra argument: '{}'",
-                    sanitize_display_path(arg)
-                );
+        const USAGE: &str = "Usage: secretguard package scan <FILE> [--format text|json|sarif] [--json] [--output FILE] [--fail-on low|medium|high|critical|none] [--sarif-no-snippet]";
+        let opts = match crate::sarif::parse_scan_cli_options(&args[1..], USAGE) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{}", e);
                 process::exit(2);
             }
-        }
-        let Some(pkg_path) = target else {
-            eprintln!("Usage: secretguard package scan <FILE> [--json]");
-            process::exit(2);
         };
 
         let limits = ArtifactScanLimits::default();
-        match Self::scan_package_path(Path::new(pkg_path), &limits, engine) {
+        match Self::scan_package_path(Path::new(&opts.target), &limits, engine) {
             Ok(report) => {
-                if json_out {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(s) => println!("{}", s),
-                        Err(e) => {
-                            eprintln!(
-                                "❌ Failed to serialize package report: {}",
-                                sanitize_display_path(&e.to_string())
-                            );
-                            process::exit(2);
+                let rendered = match opts.format {
+                    crate::sarif::OutputFormat::Json => serde_json::to_string_pretty(&report),
+                    crate::sarif::OutputFormat::Sarif => {
+                        let log = crate::sarif::sarif_from_package(&report, opts.include_snippet);
+                        serde_json::to_string_pretty(&log)
+                    }
+                    crate::sarif::OutputFormat::Text => {
+                        let mut out = format!(
+                            "📦 SecretGuard Package Guard: {} ({})",
+                            sanitize_display_path(&report.target),
+                            report.package_type.as_str()
+                        );
+                        if report.metadata.name.is_some() || report.metadata.version.is_some() {
+                            out.push_str(&format!(
+                                "\n   Package: {} @ {}",
+                                sanitize_display_path(
+                                    report.metadata.name.as_deref().unwrap_or("unknown")
+                                ),
+                                sanitize_display_path(
+                                    report.metadata.version.as_deref().unwrap_or("unknown")
+                                )
+                            ));
                         }
+                        out.push_str(&format!(
+                            "\n   Entries scanned: {} | Metadata files: {} | Nested archives: {} | Symlinks skipped: {} | Unsafe paths: {}",
+                            report.stats.entries_scanned,
+                            report.metadata.metadata_files.len(),
+                            report.stats.nested_archives_scanned,
+                            report.stats.symlinks_skipped,
+                            report.stats.unsafe_paths_skipped
+                        ));
+                        for f in &report.findings {
+                            out.push_str(&format!(
+                                "\n   ⚠️  [{:?}] {} [{}] ({}:{}) — {}",
+                                f.severity,
+                                sanitize_display_path(&f.rule_name),
+                                f.category,
+                                sanitize_display_path(&f.entry_path),
+                                f.line,
+                                sanitize_display_path(&f.redacted_snippet)
+                            ));
+                        }
+                        if report.clean {
+                            out.push_str("\n✅ Clean! Zero findings detected.");
+                        } else {
+                            out.push_str(&format!(
+                                "\n❌ {} finding(s) detected.",
+                                report.findings.len()
+                            ));
+                        }
+                        Ok(out)
                     }
-                } else {
-                    println!(
-                        "📦 SecretGuard Package Guard: {} ({})",
-                        sanitize_display_path(&report.target),
-                        report.package_type.as_str()
-                    );
-                    if report.metadata.name.is_some() || report.metadata.version.is_some() {
-                        println!(
-                            "   Package: {} @ {}",
-                            sanitize_display_path(
-                                report.metadata.name.as_deref().unwrap_or("unknown")
-                            ),
-                            sanitize_display_path(
-                                report.metadata.version.as_deref().unwrap_or("unknown")
-                            )
+                };
+                let content = match rendered {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "❌ Failed to serialize package report: {}",
+                            sanitize_display_path(&e.to_string())
                         );
+                        process::exit(2);
                     }
-                    println!(
-                        "   Entries scanned: {} | Metadata files: {} | Nested archives: {} | Symlinks skipped: {} | Unsafe paths: {}",
-                        report.stats.entries_scanned,
-                        report.metadata.metadata_files.len(),
-                        report.stats.nested_archives_scanned,
-                        report.stats.symlinks_skipped,
-                        report.stats.unsafe_paths_skipped
+                };
+                if let Err(e) =
+                    crate::sarif::emit_report_output(opts.output_path.as_deref(), &content)
+                {
+                    eprintln!(
+                        "❌ Failed to write package report: {}",
+                        sanitize_display_path(&e)
                     );
-                    for f in &report.findings {
-                        println!(
-                            "   ⚠️  [{:?}] {} [{}] ({}:{}) — {}",
-                            f.severity,
-                            sanitize_display_path(&f.rule_name),
-                            f.category,
-                            sanitize_display_path(&f.entry_path),
-                            f.line,
-                            sanitize_display_path(&f.redacted_snippet)
-                        );
-                    }
-                    if report.clean {
-                        println!("✅ Clean! Zero findings detected.");
-                    } else {
-                        println!("❌ {} finding(s) detected.", report.findings.len());
-                    }
+                    process::exit(2);
                 }
-                if report.clean {
-                    process::exit(0);
-                } else {
-                    process::exit(1);
-                }
+                let code = opts
+                    .fail_on
+                    .exit_code(report.findings.iter().map(|f| f.severity));
+                process::exit(code);
             }
             Err(e) => {
                 eprintln!("❌ Package scan failed: {}", sanitize_display_path(&e));

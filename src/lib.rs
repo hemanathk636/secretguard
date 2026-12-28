@@ -28,6 +28,7 @@ pub mod pii;
 pub mod policy;
 pub mod proxy;
 pub mod radar;
+pub mod sarif;
 pub mod scanner;
 pub mod self_test;
 pub mod shield;
