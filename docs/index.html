@@ -1071,7 +1071,7 @@ Checking local AI agent configs in '.'...
       <!-- 3. TLS Swapper (tun) -->
       <div class="cmd-card" data-category="pillar1">
         <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Zero-Knowledge TLS Swapper</span>
+          <span class="cmd-badge badge-pillar1">Pillar 1: Experimental TLS Secret Swapper</span>
           <div class="cmd-card-title">3. In-Flight TLS Secret Swapper (`secretguard tun`)</div>
           <div class="cmd-card-desc">
             Code and curl using safe mock placeholders (e.g. <code>mock_openai_token</code>). The local TLS proxy swaps mock tokens with real live credentials inside the encrypted outbound network packet without live keys ever touching your disk or terminal.
@@ -1207,7 +1207,7 @@ Scanning 148 files for invisible characters &amp; prompt injections...
 <span style="color: #34d399;">🔐 Vault auto-initialized. Encrypted &amp; stored with AES-256-GCM.</span>
 
 <span style="color: #60a5fa;">$ secretguard vault set STRIPE_SECRET_KEY sk_live_&lt;DEMO_KEY&gt;</span>
-<span style="color: #34d399;">✓ Encrypted key 'STRIPE_SECRET_KEY' stored in hardware keystore</span>
+<span style="color: #34d399;">✓ Encrypted key 'STRIPE_SECRET_KEY' stored in local encrypted vault</span>
 
 <span style="color: #60a5fa;">$ secretguard vault run -- npm start</span>
 <span style="color: #34d399;">🚀 Process launched with decrypted env variables piped directly into memory!</span></div>
@@ -1708,7 +1708,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
             <td class="col-target"><span class="text-check">✓ Interactive Hook</span> (Zsh/Bash/PWSH interactive shells)</td>
           </tr>
           <tr>
-            <td class="col-feature">Zero-Knowledge TLS Swapper</td>
+            <td class="col-feature">Experimental TLS Secret Swapper</td>
             <td class="col-competitor"><span class="text-cross">✕ No</span></td>
             <td class="col-competitor"><span class="text-cross">✕ No</span></td>
             <td class="col-target"><span class="text-check">✓ Built-In</span> (<code>secretguard tun</code> in-flight swap)</td>
@@ -1733,8 +1733,8 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
           </tr>
           <tr>
             <td class="col-feature">Typing Latency</td>
-            <td class="col-competitor"><span class="text-cross">✕ 450ms+</span> (CI / Python runtime)</td>
-            <td class="col-competitor"><span class="text-warn">⚠ 80ms+</span> (IPC daemon)</td>
+            <td class="col-competitor"><span class="text-cross">✕ Slower</span> (CI / Python runtime)</td>
+            <td class="col-competitor"><span class="text-warn">⚠ Variable</span> (IPC daemon)</td>
             <td class="col-target"><span class="text-check">✓ Fast Native Rust</span> (No runtime VM required)</td>
           </tr>
           <tr>
@@ -1814,7 +1814,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
       </div>
 
       <div class="faq-card">
-        <div class="faq-q">How does the Zero-Knowledge TLS Swapper work?</div>
+        <div class="faq-q">How does the Experimental TLS Secret Swapper work?</div>
         <div class="faq-a">You use harmless placeholder tokens like <code>mock_openai_token</code> in your scripts and curl commands. SecretGuard's local loopback TLS tunnel swaps the mock token with your real secret in-flight inside the network packet. Your real token never touches bash history, logs, or agent scratchpads.</div>
       </div>
 
@@ -1842,7 +1842,7 @@ Inspecting Dockerfile layers and ARG/ENV instructions...
         Local-First. Open Source. MIT / Apache-2.0.
       </h2>
       <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 28px; font-size: 0.96rem;">
-        Install via Homebrew, Cargo, or curl installer in 5 seconds. Protect your terminal, git trees, and AI agents forever.
+        Install via Homebrew, Cargo, or the verified curl installer (requires <code>minisign</code> and <code>gh</code> for signature and provenance verification). Protect your terminal, git trees, and AI agents locally.
       </p>
       
       <!-- Clean, responsive code box -->
