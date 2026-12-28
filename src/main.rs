@@ -48,6 +48,9 @@ ADDITIONAL COMMANDS:
     broker [status|test-auth] Local security broker & process identity diagnostics
     policy [list|check|eval]  Operation-aware authorization policy engine
     audit-ledger [verify|tail] Tamper-evident SHA-256 hash-chained audit ledger
+    artifact scan <PATH> [...] Scan archives/dirs (text/json/sarif, --fail-on, --output)
+    docker image <TAR> [...]   Offline Docker/OCI image layer scan (text/json/sarif)
+    package scan <FILE> [...]  Pre-publish npm/Python/Java scan (text/json/sarif)
     security-test [--json]    Run adversarial self-tests against the security perimeter
 "#
         )

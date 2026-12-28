@@ -1,0 +1,69 @@
+name: SecretGuard Publishing Gate
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Scan mode: artifact, docker-image, or package"
+        required: true
+        type: string
+      target_path:
+        description: "Path to the archive, Docker/OCI tarball, or package file to scan"
+        required: true
+        type: string
+      format:
+        description: "Output format: text, json, or sarif"
+        required: false
+        type: string
+        default: "sarif"
+      output_path:
+        description: "Output path for serialized report (optional)"
+        required: false
+        type: string
+        default: "secretguard-results.sarif"
+      fail_on:
+        description: "Minimum severity to fail the gate (low, medium, high, critical, none)"
+        required: false
+        type: string
+        default: "low"
+      sarif_no_snippet:
+        description: "Omit redacted snippets from SARIF output"
+        required: false
+        type: boolean
+        default: false
+
+# Least privilege by default: read-only repository access only.
+# SARIF upload (security-events: write) is intentionally NOT granted here.
+# Callers that want to upload SARIF should pin github/codeql-action/upload-sarif
+# to a verified full commit SHA in a separate step with explicit security-events: write.
+permissions:
+  contents: read
+
+jobs:
+  publishing-gate:
+    name: SecretGuard Publishing Gate (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+
+      - name: Run SecretGuard Publishing Gate
+        uses: ./
+        with:
+          mode: ${{ inputs.mode }}
+          path: ${{ inputs.target_path }}
+          format: ${{ inputs.format }}
+          output: ${{ inputs.output_path }}
+          fail-on: ${{ inputs.fail_on }}
+          sarif-no-snippet: ${{ inputs.sarif_no_snippet }}
+          # Required until a v1.1+ release containing Stages E/D/F/G is published.
+          build-from-source: "true"

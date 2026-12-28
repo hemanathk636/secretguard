@@ -708,87 +708,92 @@ impl DockerScanner {
     }
 
     fn run_image_cli(args: &[String], engine: &SecretGuardEngine) {
+        const USAGE: &str = "Usage: secretguard docker image <IMAGE_TAR> [--format text|json|sarif] [--json] [--output FILE] [--fail-on low|medium|high|critical|none] [--sarif-no-snippet]";
         if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
             eprintln!("SecretGuard Offline Docker/OCI Image Layer Scanner");
-            eprintln!("USAGE:\n    secretguard docker image <IMAGE_TAR> [--json]");
+            eprintln!("USAGE:\n    {}", USAGE);
             std::process::exit(0);
         }
-        let mut target: Option<&str> = None;
-        let mut json_out = false;
-        for arg in args {
-            if arg == "--json" {
-                json_out = true;
-            } else if arg.starts_with('-') {
-                eprintln!("Unknown flag: '{}'", arg);
-                std::process::exit(2);
-            } else if target.is_none() {
-                target = Some(arg.as_str());
-            } else {
-                eprintln!("Unexpected extra argument: '{}'", arg);
+        let opts = match crate::sarif::parse_scan_cli_options(args, USAGE) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{}", e);
                 std::process::exit(2);
             }
-        }
-        let Some(image_path) = target else {
-            eprintln!("Usage: secretguard docker image <IMAGE_TAR> [--json]");
-            std::process::exit(2);
         };
         let limits = ArtifactScanLimits::default();
-        match Self::scan_image_path(Path::new(image_path), &limits, engine) {
+        match Self::scan_image_path(Path::new(&opts.target), &limits, engine) {
             Ok(report) => {
-                if json_out {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(s) => println!("{}", s),
-                        Err(e) => {
-                            eprintln!("❌ Failed to serialize image report: {}", e);
-                            std::process::exit(2);
-                        }
+                let rendered = match opts.format {
+                    crate::sarif::OutputFormat::Json => serde_json::to_string_pretty(&report),
+                    crate::sarif::OutputFormat::Sarif => {
+                        let log =
+                            crate::sarif::sarif_from_docker_image(&report, opts.include_snippet);
+                        serde_json::to_string_pretty(&log)
                     }
-                } else {
-                    println!(
-                        "🐳 SecretGuard Docker/OCI Image Scan: {} ({:?})",
-                        sanitize_display_path(&report.target),
-                        report.format
-                    );
-                    println!(
-                        "   Layers: {}/{} | Env vars: {} | History entries: {} | Whiteouts: {} | Deleted-layer findings: {}",
-                        report.layers_scanned,
-                        report.layers_total,
-                        report.env_vars_scanned,
-                        report.history_entries_scanned,
-                        report.whiteouts_detected,
-                        report.deleted_layer_findings
-                    );
-                    for f in &report.findings {
-                        let layer_tag = f
-                            .layer_index
-                            .map(|i| format!("layer {}", i))
-                            .unwrap_or_else(|| f.source.clone());
-                        let deleted_note = f
-                            .deleted_by_layer
-                            .map(|dl| format!(" [DELETED IN LAYER {} — STILL EXPOSED]", dl))
-                            .unwrap_or_default();
-                        println!(
-                            "   ⚠️  [{:?}] {} ({} | {}:{}) — {}{}",
-                            f.severity,
-                            f.rule_name,
-                            layer_tag,
-                            sanitize_display_path(&f.entry_path),
-                            f.line,
-                            sanitize_display_path(&f.redacted_snippet),
-                            deleted_note
+                    crate::sarif::OutputFormat::Text => {
+                        let mut out = format!(
+                            "🐳 SecretGuard Docker/OCI Image Scan: {} ({:?})\n   Layers: {}/{} | Env vars: {} | History entries: {} | Whiteouts: {} | Deleted-layer findings: {}",
+                            sanitize_display_path(&report.target),
+                            report.format,
+                            report.layers_scanned,
+                            report.layers_total,
+                            report.env_vars_scanned,
+                            report.history_entries_scanned,
+                            report.whiteouts_detected,
+                            report.deleted_layer_findings
                         );
+                        for f in &report.findings {
+                            let layer_tag = f
+                                .layer_index
+                                .map(|i| format!("layer {}", i))
+                                .unwrap_or_else(|| f.source.clone());
+                            let deleted_note = f
+                                .deleted_by_layer
+                                .map(|dl| format!(" [DELETED IN LAYER {} — STILL EXPOSED]", dl))
+                                .unwrap_or_default();
+                            out.push_str(&format!(
+                                "\n   ⚠️  [{:?}] {} ({} | {}:{}) — {}{}",
+                                f.severity,
+                                f.rule_name,
+                                layer_tag,
+                                sanitize_display_path(&f.entry_path),
+                                f.line,
+                                sanitize_display_path(&f.redacted_snippet),
+                                deleted_note
+                            ));
+                        }
+                        if report.clean {
+                            out.push_str("\n✅ Clean! Zero findings detected.");
+                        } else {
+                            out.push_str(&format!(
+                                "\n❌ {} finding(s) detected.",
+                                report.findings.len()
+                            ));
+                        }
+                        Ok(out)
                     }
-                    if report.clean {
-                        println!("✅ Clean! Zero findings detected.");
-                    } else {
-                        println!("❌ {} finding(s) detected.", report.findings.len());
+                };
+                let content = match rendered {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("❌ Failed to serialize image report: {}", e);
+                        std::process::exit(2);
                     }
+                };
+                if let Err(e) =
+                    crate::sarif::emit_report_output(opts.output_path.as_deref(), &content)
+                {
+                    eprintln!(
+                        "❌ Failed to write image report: {}",
+                        sanitize_display_path(&e)
+                    );
+                    std::process::exit(2);
                 }
-                if report.clean {
-                    std::process::exit(0);
-                } else {
-                    std::process::exit(1);
-                }
+                let code = opts
+                    .fail_on
+                    .exit_code(report.findings.iter().map(|f| f.severity));
+                std::process::exit(code);
             }
             Err(e) => {
                 eprintln!("❌ Docker image scan failed: {}", sanitize_display_path(&e));
