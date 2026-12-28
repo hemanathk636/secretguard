@@ -1,4 +1,5 @@
 pub mod agent_session;
+pub mod artifact;
 pub mod audit;
 pub mod blastradius;
 pub mod broker;

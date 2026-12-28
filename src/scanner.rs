@@ -227,12 +227,14 @@ fn is_minified_filename(path: &Path) -> bool {
 
 fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| {
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| {
             if little_endian {
-                u16::from_le_bytes([c[0], c[1]])
+                u16::from_le_bytes(c)
             } else {
-                u16::from_be_bytes([c[0], c[1]])
+                u16::from_be_bytes(c)
             }
         })
         .collect();
@@ -255,7 +257,7 @@ fn detect_bomless_utf16(slice: &[u8]) -> Option<bool> {
     let mut even_ascii = 0usize;
     let mut odd_ascii = 0usize;
 
-    for pair in sample.chunks_exact(2) {
+    for pair in sample.as_chunks::<2>().0 {
         if pair[0] == 0 {
             even_nul += 1;
         } else if is_ascii_text_or_ws(pair[0]) {

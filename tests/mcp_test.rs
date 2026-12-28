@@ -278,7 +278,7 @@ fn test_mcp_bounded_line_oversized_terminates_session() {
 
     let mut input = Vec::new();
     // 1. Just over the 64 KiB boundary (65,537 bytes)
-    input.extend(std::iter::repeat(b'x').take(MAX_MCP_LINE_BYTES + 1));
+    input.extend(std::iter::repeat_n(b'x', MAX_MCP_LINE_BYTES + 1));
     input.push(b'\n');
     // 2. Subsequent valid JSON-RPC request must not be processed once session terminates
     input.extend_from_slice(br#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#);

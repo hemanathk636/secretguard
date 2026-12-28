@@ -1473,6 +1473,14 @@ fn main() {
             };
             secretguard::docker::DockerScanner::run_cli(&target_args, &engine);
         }
+        "artifact" => {
+            let target_args = if args.len() >= 3 {
+                args[2..].to_vec()
+            } else {
+                Vec::new()
+            };
+            secretguard::artifact::ArtifactScanner::run_cli(&target_args, &engine);
+        }
         "proxy" | "mock-proxy" => {
             let target_args = if args.len() >= 3 {
                 args[2..].to_vec()
