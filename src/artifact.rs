@@ -477,11 +477,20 @@ pub fn detect_format_from_name(name: &str) -> Option<ArtifactFormat> {
     }
 }
 
-/// Escapes ASCII and Unicode control characters so paths are safe for terminal and JSON output.
+/// Escapes ASCII/Unicode control, BiDi override/isolate, and zero-width characters
+/// so paths and snippets are safe for terminal and JSON output.
 pub fn sanitize_display_path(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
-        if c.is_control() {
+        let is_bidi_or_zw = matches!(
+            c,
+            '\u{200B}'..='\u{200D}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        if c.is_control() || is_bidi_or_zw {
             out.push_str(&format!("\\u{{{:04X}}}", c as u32));
         } else {
             out.push(c);

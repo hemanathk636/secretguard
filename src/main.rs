@@ -1481,6 +1481,14 @@ fn main() {
             };
             secretguard::artifact::ArtifactScanner::run_cli(&target_args, &engine);
         }
+        "package" => {
+            let target_args = if args.len() >= 3 {
+                args[2..].to_vec()
+            } else {
+                Vec::new()
+            };
+            secretguard::package::PackageScanner::run_cli(&target_args, &engine);
+        }
         "proxy" | "mock-proxy" => {
             let target_args = if args.len() >= 3 {
                 args[2..].to_vec()

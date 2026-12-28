@@ -21,6 +21,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod mcp;
 pub mod mesh;
+pub mod package;
 pub mod panic;
 pub mod patterns;
 pub mod pii;
