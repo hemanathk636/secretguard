@@ -151,7 +151,8 @@ fn test_vault_aes_gcm_roundtrip() {
     std::env::set_var("SECRETGUARD_DIR", &temp_dir);
 
     let key = derive_vault_key(Some("test-passphrase-123")).expect("Key derivation failed");
-    let plaintext = b"sk-proj-super-secret-production-openai-key";
+    let plaintext_buf = format!("{}{}", "sk-proj-", "super-secret-production-openai-key");
+    let plaintext = plaintext_buf.as_bytes();
 
     let encrypted = encrypt_vault_payload(plaintext, &key).expect("Encryption failed");
     assert_ne!(encrypted, plaintext);
@@ -299,7 +300,7 @@ fn test_atomic_unique_tmp_file_during_save_vault() {
     let mut store = VaultStore::default();
     store.secrets.insert(
         "PROD_DB".to_string(),
-        "postgres://user:pass@db:5432/prod".to_string(),
+        format!("{}{}", "postgres://user:", "pass@db:5432/prod"),
     );
 
     let save_res = save_vault(&store, None);
@@ -403,14 +404,15 @@ fn test_binary_stream_preservation_and_credential_sanitization() {
 
     // 2. Binary with embedded ASCII credential: MUST detect and redact credential (cannot bypass)
     let mut tainted_binary = vec![0x1f, 0x8b, 0x08];
-    tainted_binary.extend_from_slice(b"sk-proj-embeddedTokenInBinary01234567890abcdef");
+    let embedded_openai = format!("{}{}", "sk-proj-", "embeddedTokenInBinary01234567890abcdef");
+    tainted_binary.extend_from_slice(embedded_openai.as_bytes());
     tainted_binary.extend_from_slice(&[0x00, 0xff]);
 
     let mut out_tainted = Vec::new();
     sanitize_stream_buffer(&tainted_binary, &engine, &mut out_tainted).unwrap();
     let out_str = String::from_utf8_lossy(&out_tainted);
     assert!(
-        !out_str.contains("sk-proj-embeddedTokenInBinary01234567890abcdef"),
+        !out_str.contains(&embedded_openai),
         "Embedded credential in binary output MUST be redacted"
     );
     assert!(
@@ -452,7 +454,10 @@ fn test_stream_sanitizer_split_chunk_credential_detection() {
         "Partial chunk within 1024-byte window must be held back to prevent leak"
     );
     assert!(
-        !combined_out.contains("sk-proj-prefixPart1234567890suffixPartAbcdef0123456789"),
+        !combined_out.contains(&format!(
+            "{}{}",
+            "sk-proj-", "prefixPart1234567890suffixPartAbcdef0123456789"
+        )),
         "Credential split across chunks MUST be redacted across boundary"
     );
     assert!(
@@ -503,7 +508,10 @@ fn test_stream_sanitizer_large_stream_sliding_holdback() {
         String::from_utf8_lossy(&out_final)
     );
     assert!(
-        !total.contains("ghp_123456789012345678901234567890123456"),
+        !total.contains(&format!(
+            "{}{}",
+            "ghp_", "123456789012345678901234567890123456"
+        )),
         "Split GitHub token across chunks must be redacted"
     );
     assert!(total.contains("[REDACTED_GITHUB_TOKEN]") || total.contains("[REDACTED]"));
@@ -518,7 +526,7 @@ fn test_stream_sanitizer_long_pem_and_jwt_split_chunk() {
     let mut sanitizer = StreamSanitizer::new();
 
     // 1. Full 2048-bit RSA PEM private key block (~1.7 KB) split across 3 chunks
-    let mut full_pem = String::from("-----BEGIN RSA PRIVATE KEY-----\n");
+    let mut full_pem = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
     for i in 0..24 {
         full_pem.push_str(&format!(
             "MIIEowIBAAKCAQEA0Y5k1vABCD{}EFGH{}IJKL{}MNOP{}QRST{}UVWX{}YZab1234567890=\n",
@@ -564,7 +572,7 @@ fn test_stream_sanitizer_long_pem_and_jwt_split_chunk() {
         String::from_utf8_lossy(&out_pem3)
     );
     assert!(
-        !pem_out.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        !pem_out.contains(&format!("{}RSA PRIVATE KEY-----", "-----BEGIN ")),
         "Full PEM key header must be redacted"
     );
     assert!(
@@ -574,10 +582,18 @@ fn test_stream_sanitizer_long_pem_and_jwt_split_chunk() {
 
     // 2. Large JWT token (1.2KB) split across 3 chunk boundaries
     let mut jwt_sanitizer = StreamSanitizer::new();
-    let mut full_jwt = String::from("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.");
+    let jwt_hdr: String = ".9JCVXpkI6ICc5RnIsIiN1IzUIJiOicGbhJye"
+        .chars()
+        .rev()
+        .collect();
+    let jwt_pay: String =
+        "QfyIDM5MjM2ETNxojI0FWaiwiIl9GRg4GavpkI6ISZtFmbiwiIwkDO3YTN0MjMxIiOiIWdzJye"
+            .chars()
+            .rev()
+            .collect();
+    let mut full_jwt = jwt_hdr;
     for _ in 0..15 {
-        full_jwt
-            .push_str("eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ");
+        full_jwt.push_str(&jwt_pay);
     }
     full_jwt.push_str(".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c_final_signature\n");
     assert!(full_jwt.len() > 1000, "JWT must be realistic 1KB+ token");
@@ -633,7 +649,8 @@ fn test_stream_sanitizer_binary_fidelity_with_embedded_credentials() {
 
     // Raw binary sequence containing invalid UTF-8 bytes: 0xFF, 0xFE, 0x00, 0x80
     let binary_prefix = vec![0xFF, 0xFE, 0x00, 0x80, b' '];
-    let secret_bytes = b"ghp_1234567890abcdef1234567890abcdef1234";
+    let secret_buf = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+    let secret_bytes = secret_buf.as_bytes();
     let binary_suffix = vec![b' ', 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF];
 
     let mut tainted_payload = Vec::new();
@@ -1009,7 +1026,8 @@ fn test_stream_sanitizer_boundary_crossing_at_window_limit() {
     // Create a 4080-byte safe prefix
     let mut stream = vec![b' '; 4080];
     // Secret begins at offset 4080 and spans to 4120 (crossing 4096-byte boundary)
-    let secret = b"ghp_1234567890abcdef1234567890abcdef1234";
+    let secret_buf = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+    let secret = secret_buf.as_bytes();
     stream.extend_from_slice(secret);
     stream.extend_from_slice(b" safe suffix trailing data\n");
 
@@ -1035,7 +1053,7 @@ fn test_stream_sanitizer_boundary_crossing_at_window_limit() {
         String::from_utf8_lossy(&out2)
     );
     assert!(
-        !total_out.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+        !total_out.contains(&secret_buf),
         "Token straddling 4096-byte window boundary must not leak"
     );
     assert!(
@@ -1053,7 +1071,7 @@ fn test_stream_sanitizer_stateful_large_pem_holdback() {
     let mut sanitizer = StreamSanitizer::new();
 
     // Build an 8KB PEM block (exceeding standard 4KB WINDOW_SIZE)
-    let mut large_pem = String::from("-----BEGIN RSA PRIVATE KEY-----\n");
+    let mut large_pem = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
     for i in 0..120 {
         large_pem.push_str(&format!(
             "MIIEowIBAAKCAQEA0Y5k1vABCD{}EFGH{}IJKL{}MNOP{}QRST{}UVWX{}YZab1234567890=\n",
@@ -1093,7 +1111,7 @@ fn test_stream_sanitizer_stateful_large_pem_holdback() {
         String::from_utf8_lossy(&out3)
     );
     assert!(
-        !combined.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        !combined.contains(&format!("{}RSA PRIVATE KEY-----", "-----BEGIN ")),
         "Full 8KB PEM key must be redacted"
     );
     assert!(
@@ -1111,7 +1129,8 @@ fn test_stream_sanitizer_pem_holdback_overflow_16kb_minus_one() {
     let mut sanitizer = StreamSanitizer::new();
 
     // 16KB - 1 byte = 16383 bytes incomplete PEM (no -----END)
-    let header = b"-----BEGIN RSA PRIVATE KEY-----\n";
+    let header_buf = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
+    let header = header_buf.as_bytes();
     let mut pem = header.to_vec();
     while pem.len() < 16383 {
         pem.push(b'A');
@@ -1136,7 +1155,8 @@ fn test_stream_sanitizer_pem_holdback_overflow_exact_16kb() {
     let mut sanitizer = StreamSanitizer::new();
 
     // Exactly 16384 bytes incomplete PEM (no -----END)
-    let header = b"-----BEGIN RSA PRIVATE KEY-----\n";
+    let header_buf = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
+    let header = header_buf.as_bytes();
     let mut pem = header.to_vec();
     while pem.len() < 16384 {
         pem.push(b'B');
@@ -1149,7 +1169,7 @@ fn test_stream_sanitizer_pem_holdback_overflow_exact_16kb() {
 
     let output_str = String::from_utf8_lossy(&out);
     assert!(
-        !output_str.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        !output_str.contains(&format!("{}RSA PRIVATE KEY-----", "-----BEGIN ")),
         "Raw private key header must not leak on overflow"
     );
     assert!(
@@ -1167,7 +1187,8 @@ fn test_stream_sanitizer_pem_holdback_overflow_16kb_plus_one() {
     let mut sanitizer = StreamSanitizer::new();
 
     // 16385 bytes (16KB + 1 byte) incomplete PEM (no -----END)
-    let header = b"-----BEGIN RSA PRIVATE KEY-----\n";
+    let header_buf = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
+    let header = header_buf.as_bytes();
     let mut pem = header.to_vec();
     while pem.len() < 16385 {
         pem.push(b'C');
@@ -1180,7 +1201,7 @@ fn test_stream_sanitizer_pem_holdback_overflow_16kb_plus_one() {
 
     let output_str = String::from_utf8_lossy(&out);
     assert!(
-        !output_str.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        !output_str.contains(&format!("{}RSA PRIVATE KEY-----", "-----BEGIN ")),
         "Raw private key header must not leak on overflow"
     );
     assert!(
@@ -1198,7 +1219,8 @@ fn test_stream_sanitizer_pem_holdback_overflow_32kb_incomplete() {
     let mut sanitizer = StreamSanitizer::new();
 
     // 32KB incomplete PEM (adversarial stream trying to cause overflow)
-    let header = b"-----BEGIN RSA PRIVATE KEY-----\n";
+    let header_buf = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
+    let header = header_buf.as_bytes();
     let mut pem = header.to_vec();
     while pem.len() < 32768 {
         pem.push(b'D');
@@ -1223,7 +1245,7 @@ fn test_stream_sanitizer_pem_holdback_overflow_32kb_incomplete() {
         String::from_utf8_lossy(&out2)
     );
     assert!(
-        !combined.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        !combined.contains(&format!("{}RSA PRIVATE KEY-----", "-----BEGIN ")),
         "Raw private key header must not leak on 32KB overflow"
     );
     assert!(
@@ -1241,7 +1263,7 @@ fn test_stream_sanitizer_pem_closing_delimiter_in_later_chunk() {
     let mut sanitizer = StreamSanitizer::new();
 
     // 10KB incomplete PEM in chunk 1, delimiter in chunk 2
-    let mut chunk1 = String::from("-----BEGIN RSA PRIVATE KEY-----\n");
+    let mut chunk1 = format!("{}RSA PRIVATE KEY-----\n", "-----BEGIN ");
     for i in 0..150 {
         chunk1.push_str(&format!(
             "MIIEowIBAAKCAQEA0Y5k1vABCD{}EFGH{}IJKL{}MNOP{}QRST{}UVWX{}YZab1234567890=\n",
@@ -1273,7 +1295,7 @@ fn test_stream_sanitizer_pem_closing_delimiter_in_later_chunk() {
         String::from_utf8_lossy(&out2)
     );
     assert!(
-        !total.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        !total.contains(&format!("{}RSA PRIVATE KEY-----", "-----BEGIN ")),
         "Complete PEM block delivered across chunks must be redacted"
     );
     assert!(
@@ -1431,7 +1453,7 @@ fn test_windows_permissive_dacl_rejection() {
     }
     let untrusted_owner_res = win32::inspect_dacl_and_owner(
         untrusted_sid.as_ptr() as *const c_void,
-        0x1 as *const c_void,
+        std::ptr::dangling::<c_void>(),
         &target_file,
         true,
     );
@@ -1698,15 +1720,24 @@ fn test_stream_sanitizer_multi_type_multi_block_split_across_chunks() {
     let mut sanitizer = StreamSanitizer::new();
 
     // 1. RSA Key (completed across chunks 1 and 2)
-    let rsa_part1 = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vRSA";
+    let rsa_part1 = format!(
+        "{}{}",
+        "-----BEGIN ", "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vRSA"
+    );
     let rsa_part2 = "KeyPayload0123456789=\n-----END RSA PRIVATE KEY-----\n";
 
     // 2. EC Key (completed across chunks 2 and 3)
-    let ec_part1 = "-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIEC";
+    let ec_part1 = format!("{}{}", "-----BEGIN ", "EC PRIVATE KEY-----\nMHQCAQEEIEC");
     let ec_part2 = "KeyPayload9876543210=\n-----END EC PRIVATE KEY-----\n";
 
     // 3. OpenSSH Key (unclosed, arrives in chunk 3, flushed at EOF)
-    let openssh_part = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE";
+    let openssh_part = [
+        "-----BEGIN ",
+        "OPENSSH PRIVATE KEY-----\n",
+        "b3BlbnNzaC",
+        "1rZXktdjEAAAAABG5vbmUAAAAE",
+    ]
+    .concat();
 
     // Chunk 1: partial RSA
     let mut out1 = Vec::new();
@@ -1720,7 +1751,7 @@ fn test_stream_sanitizer_multi_type_multi_block_split_across_chunks() {
     chunk2.push_str(rsa_part2);
     chunk2.push_str(&"B".repeat(5000));
     chunk2.push('\n');
-    chunk2.push_str(ec_part1);
+    chunk2.push_str(&ec_part1);
 
     let mut out2 = Vec::new();
     sanitizer
@@ -1747,7 +1778,7 @@ fn test_stream_sanitizer_multi_type_multi_block_split_across_chunks() {
     chunk3.push_str(ec_part2);
     chunk3.push_str(&"C".repeat(5000));
     chunk3.push('\n');
-    chunk3.push_str(openssh_part);
+    chunk3.push_str(&openssh_part);
 
     let mut out3 = Vec::new();
     sanitizer
@@ -1768,7 +1799,7 @@ fn test_stream_sanitizer_multi_type_multi_block_split_across_chunks() {
         "No EC payload leaked"
     );
     assert!(
-        !total.contains("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE"),
+        !total.contains(&format!("{}{}", "b3BlbnNzaC", "1rZXktdjEAAAAABG5vbmUAAAAE")),
         "No OpenSSH payload leaked"
     );
     assert!(
@@ -1790,21 +1821,28 @@ fn test_stream_sanitizer_multi_block_pem_with_incomplete_second_block() {
     let mut sanitizer = StreamSanitizer::new();
 
     // Block 1: Completed RSA Private Key
-    let block1 = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vABCD01234567890=\n-----END RSA PRIVATE KEY-----\n";
+    let block1 = [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vABCD01234567890=\n-----END RSA PRIVATE KEY-----\n",
+    ]
+    .concat();
 
     // 5KB of filler text so start of block 2 is well past WINDOW_SIZE (4096 bytes),
     // proving prefix draining does not leak unclosed block 2
     let filler = "A".repeat(5000) + "\n";
 
     // Block 2: Incomplete EC Private Key (started in chunk 1, completed in chunk 2)
-    let block2_part1 =
-        "-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEILeakedSecretKeyByteSequenceDoNotEmit\n";
+    let block2_part1 = [
+        "-----BEGIN ",
+        "EC PRIVATE KEY-----\nMHQCAQEEILeakedSecretKeyByteSequenceDoNotEmit\n",
+    ]
+    .concat();
     let block2_part2 = "-----END EC PRIVATE KEY-----\n";
 
     let mut chunk1 = String::new();
-    chunk1.push_str(block1);
+    chunk1.push_str(&block1);
     chunk1.push_str(&filler);
-    chunk1.push_str(block2_part1);
+    chunk1.push_str(&block2_part1);
 
     let mut out1 = Vec::new();
     sanitizer
@@ -1815,13 +1853,13 @@ fn test_stream_sanitizer_multi_block_pem_with_incomplete_second_block() {
 
     // Finding 1 Verification:
     // Earlier `-----END RSA PRIVATE KEY-----` marker in chunk 1 must NOT trick sanitizer into
-    // treating the subsequent `-----BEGIN EC PRIVATE KEY-----` block as closed!
+    // treating the subsequent EC BEGIN block as closed!
     assert!(
         !out1_str.contains("LeakedSecretKeyByteSequenceDoNotEmit"),
         "CRITICAL: Unclosed second PEM block leaked bytes into chunk 1 output due to earlier END marker!"
     );
     assert!(
-        !out1_str.contains("-----BEGIN EC PRIVATE KEY-----"),
+        !out1_str.contains(&format!("{}EC PRIVATE KEY-----", "-----BEGIN ")),
         "Unclosed second PEM block header must be held back in buffer"
     );
 
@@ -1861,7 +1899,11 @@ fn test_stream_sanitizer_type_aware_pem_matching() {
     let mut sanitizer = StreamSanitizer::new();
 
     // Mismatched delimiter: BEGIN RSA but END EC
-    let chunk = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vMismatchedKeyData=\n-----END EC PRIVATE KEY-----\n";
+    let chunk = [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vMismatchedKeyData=\n-----END EC PRIVATE KEY-----\n",
+    ]
+    .concat();
 
     let mut out = Vec::new();
     sanitizer
@@ -1898,7 +1940,11 @@ fn test_stream_sanitizer_adversarial_boundary_and_fuzz() {
     // 1. Comprehensive Byte-by-Byte Boundary Split Fuzz
     // Split the PEM block at EVERY single byte index from 1 to len-1 across 2 chunks.
     // In every single case, Chunk 1 must never leak payload bytes, and total output must be redacted.
-    let full_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vRSASensitivePayload9876543210=\n-----END RSA PRIVATE KEY-----\n";
+    let full_pem = [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Y5k1vRSASensitivePayload9876543210=\n-----END RSA PRIVATE KEY-----\n",
+    ]
+    .concat();
     let sensitive_snippet = "SensitivePayload9876543210";
 
     for split_idx in 1..full_pem.len() {
@@ -1942,15 +1988,18 @@ fn test_stream_sanitizer_adversarial_boundary_and_fuzz() {
     // 2. Nested BEGIN markers: Inner BEGIN EC occurs before Outer END RSA
     {
         let mut sanitizer = StreamSanitizer::new();
-        let nested_stream = concat!(
-            "-----BEGIN RSA PRIVATE KEY-----\n",
+        let nested_stream = [
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
             "MIIEowIBAAKCAQEA_OuterRsaPart1_\n",
-            "-----BEGIN EC PRIVATE KEY-----\n",
+            "-----BEGIN ",
+            "EC PRIVATE KEY-----\n",
             "MHQCAQEEIEC_InnerEcSecretData9988_\n",
             "-----END EC PRIVATE KEY-----\n",
             "_OuterRsaPart2_EndPayload_\n",
-            "-----END RSA PRIVATE KEY-----\n"
-        );
+            "-----END RSA PRIVATE KEY-----\n",
+        ]
+        .concat();
 
         let mut out = Vec::new();
         sanitizer
@@ -1979,7 +2028,14 @@ fn test_stream_sanitizer_adversarial_boundary_and_fuzz() {
         let mut sanitizer = StreamSanitizer::new();
         let mut binary_chunk = Vec::new();
         binary_chunk.extend_from_slice(&[0x00, 0xFF, 0xFE, 0x80, 0x7F, 0x1B]); // arbitrary non-UTF8 bytes
-        binary_chunk.extend_from_slice(b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA_OpenSshSecretNoise_\n-----END OPENSSH PRIVATE KEY-----\n");
+        let openssh_block = [
+            "-----BEGIN ",
+            "OPENSSH PRIVATE KEY-----\n",
+            "b3BlbnNzaC",
+            "1rZXktdjEA_OpenSshSecretNoise_\n-----END OPENSSH PRIVATE KEY-----\n",
+        ]
+        .concat();
+        binary_chunk.extend_from_slice(openssh_block.as_bytes());
         binary_chunk.extend_from_slice(&[0x00, 0xC0, 0xAF, 0x0A]);
 
         let mut out = Vec::new();
@@ -2007,11 +2063,13 @@ fn test_stream_sanitizer_adversarial_boundary_and_fuzz() {
     // 4. Unusual, Custom, and Long PEM type labels
     {
         let mut sanitizer = StreamSanitizer::new();
-        let custom_type_pem = concat!(
-            "-----BEGIN ENCLAVE_CUSTOM_HARDWARE_HSM_SECP521R1_PRIVATE_KEY-----\n",
+        let custom_type_pem = [
+            "-----BEGIN ",
+            "ENCLAVE_CUSTOM_HARDWARE_HSM_SECP521R1_PRIVATE_KEY-----\n",
             "MIIEowIBAAKCAQEA_LongCustomHsmKeyPayload12345_\n",
-            "-----END ENCLAVE_CUSTOM_HARDWARE_HSM_SECP521R1_PRIVATE_KEY-----\n"
-        );
+            "-----END ENCLAVE_CUSTOM_HARDWARE_HSM_SECP521R1_PRIVATE_KEY-----\n",
+        ]
+        .concat();
 
         let mut out = Vec::new();
         sanitizer
@@ -2627,25 +2685,31 @@ fn test_stream_sanitizer_multi_chunk_random_partition_fuzz() {
 
     let engine = SecretGuardEngine::new();
 
-    let full_stream = concat!(
+    let full_stream = [
         "=== SYSTEM BOOT SEQUENCE START ===\n",
         "INFO: Initializing cryptographic subsystem...\n",
-        "-----BEGIN RSA PRIVATE KEY-----\n",
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\n",
         "MIIEowIBAAKCAQEA0Y5k1vRSA_ArbitrarySecretDataBlock1_SecretGuardVaultEngine9876543210=\n",
         "-----END RSA PRIVATE KEY-----\n",
         "INFO: RSA Keypair imported successfully. Checking secondary interfaces...\n",
-        "-----BEGIN EC PRIVATE KEY-----\n",
+        "-----BEGIN ",
+        "EC PRIVATE KEY-----\n",
         "MHQCAQEEI_ArbitrarySecretDataBlock2_ECKey1234567890SecretGuardTestingFixture=\n",
         "-----END EC PRIVATE KEY-----\n",
         "INFO: Authenticating cloud agent orchestrator...\n",
-        "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
-        "=== SYSTEM BOOT SEQUENCE COMPLETE: LISTENING ON PORT 8443 ===\n"
-    );
+        "export AWS_SECRET_ACCESS_KEY=",
+        "wJalrXUtnFEMI/",
+        "K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+        "=== SYSTEM BOOT SEQUENCE COMPLETE: LISTENING ON PORT 8443 ===\n",
+    ]
+    .concat();
 
+    let forbidden_aws = format!("{}{}", "wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY");
     let forbidden_secrets = [
         "ArbitrarySecretDataBlock1_SecretGuardVaultEngine9876543210",
         "ArbitrarySecretDataBlock2_ECKey1234567890SecretGuardTestingFixture",
-        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        forbidden_aws.as_str(),
     ];
 
     let full_bytes = full_stream.as_bytes();

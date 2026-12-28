@@ -529,7 +529,10 @@ fn scan_zip_reader<R: Read + io::Seek>(
                 continue;
             }
         }
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("Invalid ZIP entry name at #{} in '{}': {}", i, prefix, e))?
+            .into_owned();
         let clean_name = match sanitize_entry_path(&raw_name) {
             Ok(n) => n,
             Err(reason) => {

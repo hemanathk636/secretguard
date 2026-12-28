@@ -517,3 +517,63 @@ fn test_directory_fifo_does_not_block() {
     .expect("scan directory with FIFO should not block or fail");
     assert!(report.clean);
 }
+
+#[test]
+fn test_zip_symlink_and_special_unix_mode_skipped() {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cursor);
+        // Use zip 9.x's native add_symlink (unix_permissions masks off upper file-type bits).
+        zw.add_symlink("evil_link", "/etc/passwd", SimpleFileOptions::default())
+            .expect("add symlink entry");
+
+        // Write a normal placeholder entry, then patch its central directory header
+        // to S_IFIFO (0o010644) with Unix version-made-by (3) to simulate a crafted ZIP.
+        let fifo_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("evil_fifo", fifo_opts)
+            .expect("start fifo entry");
+        zw.write_all(b"").expect("write fifo");
+
+        let normal_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("ok.txt", normal_opts)
+            .expect("start normal entry");
+        zw.write_all(b"clean content\n").expect("write normal");
+        zw.finish().expect("finish zip");
+    }
+    let mut bytes = cursor.into_inner();
+    // Locate central directory header (PK\x01\x02) whose filename is "evil_fifo".
+    let cd_sig = [0x50u8, 0x4b, 0x01, 0x02];
+    let mut patched = false;
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..].windows(4).position(|w| w == cd_sig) {
+        let off = pos + rel;
+        let name_len = u16::from_le_bytes([bytes[off + 28], bytes[off + 29]]) as usize;
+        let name_start = off + 46;
+        if bytes.get(name_start..name_start + name_len) == Some(b"evil_fifo") {
+            bytes[off + 5] = 3; // Unix made-by
+            let attr = (0o010644u32) << 16; // S_IFIFO | 0644
+            bytes[off + 38..off + 42].copy_from_slice(&attr.to_le_bytes());
+            patched = true;
+            break;
+        }
+        pos = off + 4;
+    }
+    assert!(
+        patched,
+        "failed to patch evil_fifo central directory header"
+    );
+
+    let report = scan_artifact_bytes(
+        "modes.zip",
+        &bytes,
+        ArtifactFormat::Zip,
+        &ArtifactScanLimits::default(),
+        &SecretGuardEngine::new(),
+    )
+    .expect("scan zip with symlink and fifo modes");
+    assert!(report.clean);
+    assert_eq!(report.stats.symlinks_skipped, 2);
+    assert_eq!(report.stats.entries_scanned, 1);
+}
