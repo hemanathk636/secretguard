@@ -83,7 +83,10 @@ impl FailOnThreshold {
         match self {
             Self::None => false,
             Self::Low => true,
-            Self::Medium => matches!(severity, Severity::Medium | Severity::High | Severity::Critical),
+            Self::Medium => matches!(
+                severity,
+                Severity::Medium | Severity::High | Severity::Critical
+            ),
             Self::High => matches!(severity, Severity::High | Severity::Critical),
             Self::Critical => matches!(severity, Severity::Critical),
         }
@@ -611,33 +614,31 @@ pub fn build_sarif_log(
 
     for (uri, f) in prepared {
         let level = severity_to_sarif_level(f.severity);
-        rules_map
-            .entry(f.rule_id.clone())
-            .or_insert_with(|| {
-                let mut rule_props = BTreeMap::new();
-                rule_props.insert(
-                    "security-severity".to_string(),
-                    serde_json::Value::String(severity_to_security_score(f.severity).to_string()),
-                );
-                rule_props.insert(
-                    "tags".to_string(),
-                    serde_json::json!(["security", "secrets", scanner_label]),
-                );
-                SarifRule {
-                    id: f.rule_id.clone(),
-                    name: sanitize_display_path(&f.rule_name),
-                    short_description: SarifMessage {
-                        text: format!(
-                            "Potential exposed secret detected: {}",
-                            sanitize_display_path(&f.rule_name)
-                        ),
-                    },
-                    default_configuration: SarifRuleConfig {
-                        level: level.to_string(),
-                    },
-                    properties: rule_props,
-                }
-            });
+        rules_map.entry(f.rule_id.clone()).or_insert_with(|| {
+            let mut rule_props = BTreeMap::new();
+            rule_props.insert(
+                "security-severity".to_string(),
+                serde_json::Value::String(severity_to_security_score(f.severity).to_string()),
+            );
+            rule_props.insert(
+                "tags".to_string(),
+                serde_json::json!(["security", "secrets", scanner_label]),
+            );
+            SarifRule {
+                id: f.rule_id.clone(),
+                name: sanitize_display_path(&f.rule_name),
+                short_description: SarifMessage {
+                    text: format!(
+                        "Potential exposed secret detected: {}",
+                        sanitize_display_path(&f.rule_name)
+                    ),
+                },
+                default_configuration: SarifRuleConfig {
+                    level: level.to_string(),
+                },
+                properties: rule_props,
+            }
+        });
 
         let safe_snippet = truncate_snippet(&f.redacted_snippet);
         let fp = compute_sarif_fingerprint(f.scanner, &f.rule_id, &uri, f.line, &safe_snippet);

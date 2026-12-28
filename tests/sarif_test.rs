@@ -1,6 +1,10 @@
-use secretguard::artifact::{ArtifactFinding, ArtifactFormat, ArtifactScanReport, ArtifactScanStats};
+use secretguard::artifact::{
+    ArtifactFinding, ArtifactFormat, ArtifactScanReport, ArtifactScanStats,
+};
 use secretguard::docker::{DockerImageFinding, DockerImageFormat, DockerImageScanReport};
-use secretguard::package::{PackageFinding, PackageMetadataSummary, PackageScanReport, PackageType};
+use secretguard::package::{
+    PackageFinding, PackageMetadataSummary, PackageScanReport, PackageType,
+};
 use secretguard::patterns::{Confidence, Severity};
 use secretguard::sarif::{
     build_sarif_log, compute_sarif_fingerprint, normalize_sarif_uri, parse_scan_cli_options,
@@ -21,8 +25,12 @@ impl TempDir {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("sg_sarif_{}_{}_{}", prefix, std::process::id(), nanos));
+        let path = std::env::temp_dir().join(format!(
+            "sg_sarif_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            nanos
+        ));
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
     }
@@ -164,11 +172,15 @@ fn test_parse_scan_cli_options_contracts_and_conflicts() {
     assert!(!ok_sarif.include_snippet);
 
     // Conflicts & invalid values fail closed.
-    assert!(parse_scan_cli_options(&args(&["a.zip", "--json", "--format", "sarif"]), usage).is_err());
+    assert!(
+        parse_scan_cli_options(&args(&["a.zip", "--json", "--format", "sarif"]), usage).is_err()
+    );
     assert!(parse_scan_cli_options(&args(&["a.zip", "--format", "xml"]), usage).is_err());
     assert!(parse_scan_cli_options(&args(&["a.zip", "--fail-on", "extreme"]), usage).is_err());
     assert!(parse_scan_cli_options(&args(&["a.zip", "--output"]), usage).is_err());
-    assert!(parse_scan_cli_options(&args(&["a.zip", "--output", "a", "--output", "b"]), usage).is_err());
+    assert!(
+        parse_scan_cli_options(&args(&["a.zip", "--output", "a", "--output", "b"]), usage).is_err()
+    );
     assert!(parse_scan_cli_options(&args(&["--format", "sarif"]), usage).is_err());
 }
 
@@ -247,7 +259,9 @@ fn test_sarif_adapters_deterministic_and_privacy_preserving() {
     assert_eq!(run.tool.driver.rules[1].id, "SG002");
     assert_eq!(run.results[0].rule_id, "SG001");
     assert_eq!(run.results[1].rule_id, "SG002");
-    assert!(run.results[0].partial_fingerprints.contains_key("secretguard/v1"));
+    assert!(run.results[0]
+        .partial_fingerprints
+        .contains_key("secretguard/v1"));
     assert_eq!(
         run.results[0].locations[0]
             .physical_location
@@ -353,7 +367,12 @@ fn test_sarif_truncates_above_max_results_with_warning() {
     }
     let log = build_sarif_log("artifact", findings, true);
     assert_eq!(log.runs[0].results.len(), MAX_SARIF_RESULTS);
-    assert_eq!(log.runs[0].invocations[0].tool_execution_notifications.len(), 1);
+    assert_eq!(
+        log.runs[0].invocations[0]
+            .tool_execution_notifications
+            .len(),
+        1
+    );
     assert!(log.runs[0].invocations[0].tool_execution_notifications[0]
         .message
         .text
