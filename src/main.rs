@@ -416,44 +416,39 @@ fn run_doctor(engine: &SecretGuardEngine) {
     let mut found_without_hook: Vec<String> = Vec::new();
     let home_path = Path::new(&home);
 
-    let shell_profiles: Vec<(&'static str, PathBuf, &'static str, &'static str)> = if cfg!(windows)
-    {
-        vec![
-            (
-                "PowerShell 7+",
-                home_path
-                    .join("Documents")
-                    .join("PowerShell")
-                    .join("Microsoft.PowerShell_profile.ps1"),
-                "~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
-                "secretguard hook powershell | Out-String | Invoke-Expression",
-            ),
-            (
-                "Windows PowerShell 5.1",
-                home_path
-                    .join("Documents")
-                    .join("WindowsPowerShell")
-                    .join("Microsoft.PowerShell_profile.ps1"),
-                "~/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
-                "secretguard hook powershell | Out-String | Invoke-Expression",
-            ),
-        ]
-    } else {
-        vec![
-            (
-                "Zsh",
-                home_path.join(".zshrc"),
-                "~/.zshrc",
-                "eval \"$(secretguard hook zsh)\"",
-            ),
-            (
-                "Bash",
-                home_path.join(".bashrc"),
-                "~/.bashrc",
-                "eval \"$(secretguard hook bash)\"",
-            ),
-        ]
-    };
+    let mut shell_profiles: Vec<(&'static str, PathBuf, &'static str, &'static str)> = Vec::new();
+    if cfg!(windows) {
+        shell_profiles.push((
+            "PowerShell 7+",
+            home_path
+                .join("Documents")
+                .join("PowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+            "~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+            "secretguard hook powershell | Out-String | Invoke-Expression",
+        ));
+        shell_profiles.push((
+            "Windows PowerShell 5.1",
+            home_path
+                .join("Documents")
+                .join("WindowsPowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+            "~/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+            "secretguard hook powershell | Out-String | Invoke-Expression",
+        ));
+    }
+    shell_profiles.push((
+        "Zsh",
+        home_path.join(".zshrc"),
+        "~/.zshrc",
+        "eval \"$(secretguard hook zsh)\"",
+    ));
+    shell_profiles.push((
+        "Bash",
+        home_path.join(".bashrc"),
+        "~/.bashrc",
+        "eval \"$(secretguard hook bash)\"",
+    ));
 
     for (shell_name, profile_path, display_path, hint) in &shell_profiles {
         if profile_path.exists() {
@@ -486,7 +481,7 @@ fn run_doctor(engine: &SecretGuardEngine) {
             rc_file
         );
     } else if cfg!(windows) {
-        println!("ℹ️  Shell Hook:       Not configured in PowerShell $PROFILE (run: secretguard hook powershell)");
+        println!("ℹ️  Shell Hook:       Not configured in PowerShell $PROFILE, ~/.zshrc, or ~/.bashrc (run: secretguard hook powershell|bash|zsh)");
     } else {
         println!("ℹ️  Shell Hook:       Not configured in ~/.zshrc or ~/.bashrc (run: secretguard hook bash|zsh|powershell)");
     }
