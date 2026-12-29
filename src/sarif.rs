@@ -305,7 +305,7 @@ pub fn write_report_file(path: &Path, content: &str) -> Result<(), String> {
         }
     }
 
-    if let Err(e) = crate::vault::atomic_replace_file(&tmp_path, path) {
+    if let Err(e) = crate::vault::atomic_replace_file_with_acl_policy(&tmp_path, path, false) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Failed to atomically replace output file: {}", e));
     }

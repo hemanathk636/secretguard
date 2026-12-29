@@ -209,6 +209,7 @@ pub mod win32 {
 
     pub const GENERIC_READ: u32 = 0x80000000;
     pub const READ_CONTROL: u32 = 0x00020000;
+    pub const DELETE_ACCESS: u32 = 0x00010000;
     pub const FILE_SHARE_READ: u32 = 0x00000001;
     pub const FILE_SHARE_WRITE: u32 = 0x00000002;
     pub const FILE_SHARE_DELETE: u32 = 0x00000004;
@@ -221,8 +222,26 @@ pub mod win32 {
     pub const FILE_ATTRIBUTE_DEVICE: u32 = 0x00000040;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
     pub const FILE_TYPE_DISK: u32 = 0x0001;
+    pub const FILE_RENAME_INFO_CLASS: i32 = 3;
+    pub const FILE_RENAME_INFO_EX_CLASS: i32 = 22;
+    pub const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+    pub const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub const ERROR_NOT_SUPPORTED: u32 = 50;
+    pub const ERROR_INVALID_PARAMETER: u32 = 87;
     pub const SE_FILE_OBJECT: i32 = 1;
     pub const ACL_REVISION: u32 = 2;
+
+    /// Matches Windows `FILE_RENAME_INFO` (`winbase.h`).
+    /// On `FileRenameInfo` (class 3), the first byte of `flags` is `BOOLEAN ReplaceIfExists`.
+    /// On `FileRenameInfoEx` (class 22), all 32 bits are `DWORD Flags`.
+    #[repr(C)]
+    pub struct FILE_RENAME_INFO {
+        pub flags: u32,
+        pub root_directory: *mut c_void,
+        pub file_name_length: u32,
+        pub file_name: [u16; 1],
+    }
 
     #[repr(C)]
     #[derive(Default, Debug)]
@@ -326,6 +345,12 @@ pub mod win32 {
         pub fn GetFileInformationByHandle(
             hFile: *mut c_void,
             lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> i32;
+        pub fn SetFileInformationByHandle(
+            hFile: *mut c_void,
+            FileInformationClass: i32,
+            lpFileInformation: *const c_void,
+            dwBufferSize: u32,
         ) -> i32;
         pub fn GetFileType(hFile: *mut c_void) -> u32;
         pub fn CloseHandle(hObject: *mut c_void) -> i32;
@@ -1447,6 +1472,18 @@ fn validate_unix_dir_descriptor(fd: i32, name: &str, active_uid: u32) -> Result<
 /// `ERROR_SHARING_VIOLATION` (32). Returns an `AncestorGuards` RAII collection that keeps
 /// all ancestor handles open until dropped.
 pub fn anchor_ancestor_directories(resolved_path: &Path) -> Result<AncestorGuards, String> {
+    anchor_ancestor_directories_with_acl(resolved_path, true)
+}
+
+#[cfg(windows)]
+/// Same as [`anchor_ancestor_directories`], with configurable DACL verification.
+/// - `validate_acl = true`: strict vault ACL validation on every ancestor directory.
+/// - `validate_acl = false`: still omits `FILE_SHARE_DELETE` and rejects reparse points / non-directories
+///   on every ancestor handle (used for non-vault outputs such as CI SARIF reports).
+pub fn anchor_ancestor_directories_with_acl(
+    resolved_path: &Path,
+    validate_acl: bool,
+) -> Result<AncestorGuards, String> {
     let mut ancestor_guards = AncestorGuards(Vec::new());
     if let Some(parent) = resolved_path.parent() {
         let mut ancestors = Vec::new();
@@ -1506,13 +1543,15 @@ pub fn anchor_ancestor_directories(resolved_path: &Path) -> Result<AncestorGuard
                     ));
                 }
 
-                let val_res =
-                    win32::validate_windows_security_descriptor_handle(h_dir, ancestor, false);
-                if let Err(e) = val_res {
-                    unsafe {
-                        win32::CloseHandle(h_dir);
+                if validate_acl {
+                    let val_res =
+                        win32::validate_windows_security_descriptor_handle(h_dir, ancestor, false);
+                    if let Err(e) = val_res {
+                        unsafe {
+                            win32::CloseHandle(h_dir);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
                 }
                 ancestor_guards.0.push(h_dir);
             } else {
@@ -2028,10 +2067,178 @@ pub fn get_master_key_path() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Cross-platform atomic file replacement:
+/// Validates that `target_path` has a single normal relative leaf filename component
+/// (rejects empty paths, drive-relative paths, `.`, `..`, directory separators,
+/// control characters, trailing dots/spaces, and NTFS stream/drive colons).
+pub fn extract_single_relative_leaf(target_path: &Path) -> Result<String, String> {
+    let raw = target_path.to_string_lossy();
+    if raw.is_empty()
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
+    {
+        return Err(format!(
+            "Security Error: Target path '{}' must be a regular file path without trailing separator or dot segment.",
+            target_path.display()
+        ));
+    }
+    let has_prefix = target_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Prefix(_)));
+    if has_prefix && !target_path.has_root() {
+        return Err(format!(
+            "Security Error: Drive-relative target path '{}' is not allowed for atomic replacement.",
+            target_path.display()
+        ));
+    }
+    let mut comps = target_path.components().rev();
+    match comps.next() {
+        Some(std::path::Component::Normal(name)) => {
+            let s = name.to_string_lossy();
+            if s.is_empty()
+                || s == "."
+                || s == ".."
+                || s.contains('/')
+                || s.contains('\\')
+                || s.contains(':')
+                || s.contains('\0')
+                || s.chars().any(char::is_control)
+                || s.ends_with('.')
+                || s.ends_with(' ')
+            {
+                return Err(format!(
+                    "Security Error: Invalid atomic replacement leaf filename '{}'.",
+                    s
+                ));
+            }
+            Ok(s.into_owned())
+        }
+        _ => Err(format!(
+            "Security Error: Target path '{}' does not end in a normal filename.",
+            target_path.display()
+        )),
+    }
+}
+
+#[cfg(windows)]
+struct WinHandleGuard(*mut c_void);
+
+#[cfg(windows)]
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != (-1isize as *mut c_void) {
+            unsafe {
+                win32::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn verify_handle_is_non_reparse_file(h_file: *mut c_void, label: &Path) -> Result<(), String> {
+    let ftype = unsafe { win32::GetFileType(h_file) };
+    if ftype != win32::FILE_TYPE_DISK {
+        return Err(format!(
+            "Security Error: '{}' is not a regular disk file (file type {}).",
+            label.display(),
+            ftype
+        ));
+    }
+    let mut info = win32::BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { win32::GetFileInformationByHandle(h_file, &mut info) } == 0 {
+        let err = unsafe { win32::GetLastError() };
+        return Err(format!(
+            "Security Error: Failed to query handle attributes for '{}' (Win32 error: {}).",
+            label.display(),
+            err
+        ));
+    }
+    if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "Security Error: '{}' is a symbolic link or reparse point. Refusing atomic replacement.",
+            label.display()
+        ));
+    }
+    if (info.dwFileAttributes & win32::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(format!(
+            "Security Error: '{}' is a directory. Refusing atomic replacement.",
+            label.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+enum RenameError {
+    InvalidBuffer,
+    Win32(u32),
+}
+
+#[cfg(windows)]
+fn set_rename_info_on_handle(
+    h_source: *mut c_void,
+    parent_handle: *mut c_void,
+    leaf_utf16: &[u16],
+    info_class: i32,
+    flags: u32,
+) -> Result<(), RenameError> {
+    let filename_offset = std::mem::offset_of!(win32::FILE_RENAME_INFO, file_name);
+    let name_bytes = leaf_utf16
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or(RenameError::InvalidBuffer)?;
+    let total_bytes = filename_offset
+        .checked_add(name_bytes)
+        .and_then(|v| v.checked_add(std::mem::size_of::<u16>()))
+        .ok_or(RenameError::InvalidBuffer)?;
+    let name_bytes_u32 = u32::try_from(name_bytes).map_err(|_| RenameError::InvalidBuffer)?;
+    let total_bytes_u32 = u32::try_from(total_bytes).map_err(|_| RenameError::InvalidBuffer)?;
+    let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+
+    unsafe {
+        let info_ptr = buf.as_mut_ptr() as *mut win32::FILE_RENAME_INFO;
+        (*info_ptr).flags = flags;
+        (*info_ptr).root_directory = parent_handle;
+        (*info_ptr).file_name_length = name_bytes_u32;
+        let dst = (buf.as_mut_ptr() as *mut u8).add(filename_offset) as *mut u16;
+        std::ptr::copy_nonoverlapping(leaf_utf16.as_ptr(), dst, leaf_utf16.len());
+
+        let ok = win32::SetFileInformationByHandle(
+            h_source,
+            info_class,
+            buf.as_ptr() as *const c_void,
+            total_bytes_u32,
+        );
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(RenameError::Win32(win32::GetLastError()))
+        }
+    }
+}
+
+/// Cross-platform atomic file replacement with strict default ACL policy (`validate_acl = true`):
 /// - On Unix: atomic rename followed by explicit parent directory fsync to guarantee metadata journal commit.
-/// - On Windows: race-free bounded retry loop (5 attempts) distinguishing first-time creation from in-place ReplaceFileW.
+/// - On Windows: handle-based `SetFileInformationByHandle(FileRenameInfoEx)` with anchored ancestor
+///   directory handles (`FILE_SHARE_DELETE` omitted), verified non-reparse source/target handles, and
+///   conservative fallback to `FileRenameInfo` only on `ERROR_INVALID_PARAMETER` / `ERROR_NOT_SUPPORTED`.
 pub fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+    atomic_replace_file_with_acl_policy(tmp_path, target_path, true)
+}
+
+/// Same as [`atomic_replace_file`], allowing non-vault callers (e.g. CI SARIF report writers) to skip
+/// strict vault DACL validation on ancestor directories while still enforcing handle anchoring
+/// (`FILE_SHARE_DELETE` omitted), non-reparse verification, and handle-based replacement on Windows.
+pub fn atomic_replace_file_with_acl_policy(
+    tmp_path: &Path,
+    target_path: &Path,
+    validate_acl: bool,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = validate_acl;
+
     #[cfg(unix)]
     {
         fs::rename(tmp_path, target_path).map_err(|e| {
@@ -2068,82 +2275,177 @@ pub fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), St
     }
     #[cfg(windows)]
     {
-        // Bounded retry loop (5 attempts) eliminating any TOCTOU race between target existing or being concurrently created
-        for attempt in 0..5 {
-            if fs::symlink_metadata(target_path).is_ok() {
-                let replaced_w = win32::to_wide_null(target_path);
-                let replacement_w = win32::to_wide_null(tmp_path);
+        let leaf_name = match extract_single_relative_leaf(target_path) {
+            Ok(name) => name,
+            Err(e) => {
+                let _ = fs::remove_file(tmp_path);
+                return Err(e);
+            }
+        };
+        let leaf_utf16: Vec<u16> = leaf_name.encode_utf16().collect();
 
-                let flags =
-                    win32::REPLACEFILE_WRITE_THROUGH | win32::REPLACEFILE_IGNORE_MERGE_ERRORS;
-                let success = unsafe {
-                    win32::ReplaceFileW(
-                        replaced_w.as_ptr(),
-                        replacement_w.as_ptr(),
-                        std::ptr::null(), // atomic in-place swap without backup file
-                        flags,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
-
-                if success != 0 {
-                    return Ok(());
+        // Anchor entire ancestor hierarchy of target_path (omitting FILE_SHARE_DELETE and rejecting reparse points).
+        // Hold _ancestor_guards open throughout the entire replacement operation.
+        let abs_target = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(target_path),
+                Err(e) => {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(format!("Failed to resolve current directory: {}", e));
                 }
-
-                let err = unsafe { win32::GetLastError() };
-                // ERROR_FILE_NOT_FOUND (2): target was removed in that microsecond; retry as initial rename
-                if err == 2 && attempt < 4 {
-                    std::thread::yield_now();
-                    continue;
-                }
-
-                if attempt < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1) as u64));
-                    continue;
-                }
-
+            }
+        };
+        let _ancestor_guards = match anchor_ancestor_directories_with_acl(&abs_target, validate_acl)
+        {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = fs::remove_file(tmp_path);
+                return Err(e);
+            }
+        };
+        let parent_handle = match _ancestor_guards.0.last().copied() {
+            Some(h) => h,
+            None => {
                 let _ = fs::remove_file(tmp_path);
                 return Err(format!(
-                    "Windows ReplaceFileW failed to atomically replace '{}' with temporary vault '{}' (Win32 error: {}).",
-                    target_path.display(),
-                    tmp_path.display(),
+                    "Security Error: Missing anchored parent directory handle for '{}'.",
+                    abs_target.display()
+                ));
+            }
+        };
+
+        // Pre-check existing target handle with FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+        // to reject file symlinks, directory symlinks, and junctions explicitly.
+        // Note: SetFileInformationByHandle(FileRenameInfoEx) replaces the directory entry itself rather
+        // than following a symlink target, so a microsecond leaf race cannot overwrite an external target.
+        let target_w = win32::to_wide_null(&abs_target);
+        let h_target_check = unsafe {
+            win32::CreateFileW(
+                target_w.as_ptr(),
+                win32::READ_CONTROL,
+                win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                win32::OPEN_EXISTING,
+                win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h_target_check != (-1isize as *mut c_void) && !h_target_check.is_null() {
+            let _tgt_guard = WinHandleGuard(h_target_check);
+            if let Err(e) = verify_handle_is_non_reparse_file(h_target_check, &abs_target) {
+                let _ = fs::remove_file(tmp_path);
+                return Err(e);
+            }
+            // Explicitly close target check handle before rename so legacy FileRenameInfo fallback
+            // (which lacks POSIX open-handle replacement semantics) cannot fail on our own handle.
+            drop(_tgt_guard);
+        } else {
+            let err = unsafe { win32::GetLastError() };
+            if err != win32::ERROR_FILE_NOT_FOUND {
+                let _ = fs::remove_file(tmp_path);
+                return Err(format!(
+                    "Security Error: Cannot inspect existing target '{}' (Win32 error: {}). Aborting.",
+                    abs_target.display(),
                     err
                 ));
-            } else {
-                // Target does not exist yet (first-time vault creation)
-                match fs::rename(tmp_path, target_path) {
-                    Ok(()) => return Ok(()),
-                    Err(e)
-                        if (e.kind() == io::ErrorKind::AlreadyExists
-                            || e.kind() == io::ErrorKind::PermissionDenied)
-                            && attempt < 4 =>
-                    {
-                        // Concurrent process created target in this window; loop to ReplaceFileW
-                        std::thread::yield_now();
+            }
+        }
+
+        // Open source temp file handle with DELETE access and FILE_FLAG_OPEN_REPARSE_POINT;
+        // verify it is a regular non-reparse disk file before renaming.
+        let tmp_w = win32::to_wide_null(tmp_path);
+        let h_tmp = unsafe {
+            win32::CreateFileW(
+                tmp_w.as_ptr(),
+                win32::DELETE_ACCESS | win32::GENERIC_READ,
+                win32::FILE_SHARE_READ,
+                std::ptr::null_mut(),
+                win32::OPEN_EXISTING,
+                win32::FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h_tmp == (-1isize as *mut c_void) || h_tmp.is_null() {
+            let err = unsafe { win32::GetLastError() };
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "Security Error: Failed to open temporary file '{}' for handle-based replacement (Win32 error: {}).",
+                tmp_path.display(),
+                err
+            ));
+        }
+        let _tmp_guard = WinHandleGuard(h_tmp);
+        if let Err(e) = verify_handle_is_non_reparse_file(h_tmp, tmp_path) {
+            drop(_tmp_guard);
+            let _ = fs::remove_file(tmp_path);
+            return Err(e);
+        }
+
+        // Option B2: FileRenameInfoEx with REPLACE_IF_EXISTS | POSIX_SEMANTICS relative to anchored parent handle.
+        // Retains the temporary file's restricted DACL (matching Unix rename(2) security semantics).
+        // Conservative fallback to FileRenameInfo ONLY on ERROR_INVALID_PARAMETER (87) or ERROR_NOT_SUPPORTED (50)
+        // for pre-Windows-10-1607 (build 14393) systems. Legacy fallback lacks POSIX open-handle replacement.
+        let ex_flags =
+            win32::FILE_RENAME_FLAG_REPLACE_IF_EXISTS | win32::FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        let mut last_err = 0u32;
+        for attempt in 0..5 {
+            match set_rename_info_on_handle(
+                h_tmp,
+                parent_handle,
+                &leaf_utf16,
+                win32::FILE_RENAME_INFO_EX_CLASS,
+                ex_flags,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(RenameError::InvalidBuffer) => {
+                    last_err = win32::ERROR_INVALID_PARAMETER;
+                    break;
+                }
+                Err(RenameError::Win32(err))
+                    if err == win32::ERROR_INVALID_PARAMETER
+                        || err == win32::ERROR_NOT_SUPPORTED =>
+                {
+                    // Legacy pre-14393 Windows fallback (no POSIX semantics).
+                    match set_rename_info_on_handle(
+                        h_tmp,
+                        parent_handle,
+                        &leaf_utf16,
+                        win32::FILE_RENAME_INFO_CLASS,
+                        1, // BOOLEAN ReplaceIfExists = TRUE
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(RenameError::InvalidBuffer) => {
+                            last_err = win32::ERROR_INVALID_PARAMETER;
+                            break;
+                        }
+                        Err(RenameError::Win32(fallback_err)) => {
+                            last_err = fallback_err;
+                            break;
+                        }
+                    }
+                }
+                Err(RenameError::Win32(err)) => {
+                    last_err = err;
+                    // Retry transient sharing/access interference (e.g. AV/indexer) up to 5 times.
+                    if (err == 5 || err == 32) && attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            5 * (attempt + 1) as u64,
+                        ));
                         continue;
                     }
-                    Err(e) => {
-                        if attempt < 4 {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                5 * (attempt + 1) as u64,
-                            ));
-                            continue;
-                        }
-                        let _ = fs::remove_file(tmp_path);
-                        return Err(format!(
-                            "Windows initial vault creation failed for '{}': {}",
-                            target_path.display(),
-                            e
-                        ));
-                    }
+                    break;
                 }
             }
         }
+
+        drop(_tmp_guard);
         let _ = fs::remove_file(tmp_path);
         Err(format!(
-            "Windows atomic vault replacement failed after 5 retry attempts for '{}'",
-            target_path.display()
+            "Windows handle-based atomic replacement failed for '{}' (Win32 error: {}).",
+            abs_target.display(),
+            last_err
         ))
     }
     #[cfg(not(any(unix, windows)))]

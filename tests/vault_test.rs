@@ -2810,3 +2810,104 @@ fn test_stream_sanitizer_multi_chunk_random_partition_fuzz() {
         );
     }
 }
+
+#[test]
+fn test_extract_single_relative_leaf_validation() {
+    use secretguard::vault::extract_single_relative_leaf;
+    use std::path::Path;
+    assert_eq!(
+        extract_single_relative_leaf(Path::new("vault.enc")).unwrap(),
+        "vault.enc"
+    );
+    assert_eq!(
+        extract_single_relative_leaf(Path::new("./dir/report.sarif")).unwrap(),
+        "report.sarif"
+    );
+    assert_eq!(
+        extract_single_relative_leaf(Path::new("rapport-éàü.sarif")).unwrap(),
+        "rapport-éàü.sarif"
+    );
+    assert_eq!(
+        extract_single_relative_leaf(Path::new("dir/秘密.enc")).unwrap(),
+        "秘密.enc"
+    );
+    assert!(extract_single_relative_leaf(Path::new("")).is_err());
+    assert!(extract_single_relative_leaf(Path::new(".")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("dir/..")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("file:stream")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("C:foo")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("dir/file/")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("dir/.")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("dir\\.")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("foo\nbar")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("foo\x07bar")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("foo\u{0085}bar")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("vault.")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("vault ")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("dir/report.sarif. ")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("dir/report.sarif..")).is_err());
+    assert!(extract_single_relative_leaf(Path::new("/")).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_atomic_replace_handle_based_and_no_acl_policy() {
+    use secretguard::vault::{
+        atomic_replace_file_with_acl_policy, create_secure_file_exclusive, win32,
+    };
+    use std::io::Write;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("sg_win_b2_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let target = dir.join("output.sarif");
+
+    // 1. First-time creation via FileRenameInfoEx + RootDirectory handle
+    let tmp1 = dir.join(".tmp.1");
+    fs::write(&tmp1, "first").unwrap();
+    atomic_replace_file_with_acl_policy(&tmp1, &target, false).expect("first replace");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+    assert!(!tmp1.exists());
+
+    // 2. Overwrite existing target
+    let tmp2 = dir.join(".tmp.2");
+    fs::write(&tmp2, "second").unwrap();
+    atomic_replace_file_with_acl_policy(&tmp2, &target, false).expect("second replace");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+    assert!(!tmp2.exists());
+
+    // 3. Reject symlink target when Windows permits symlink creation
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, "keep").unwrap();
+    let sym = dir.join("sym.sarif");
+    if std::os::windows::fs::symlink_file(&victim, &sym).is_ok() {
+        let tmp_sym = dir.join(".tmp.sym");
+        fs::write(&tmp_sym, "bad").unwrap();
+        assert!(atomic_replace_file_with_acl_policy(&tmp_sym, &sym, false).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(!tmp_sym.exists());
+    }
+
+    // 4. Verify replacement retains the temporary file's restricted protected DACL
+    let dacl_target = dir.join("dacl_target.enc");
+    fs::write(&dacl_target, "old-unrestricted").unwrap();
+    let tmp_dacl = dir.join(".tmp.dacl");
+    {
+        let mut f = create_secure_file_exclusive(&tmp_dacl, 0o600).expect("create secure temp");
+        f.write_all(b"restricted-payload").unwrap();
+        f.sync_all().unwrap();
+    }
+    atomic_replace_file_with_acl_policy(&tmp_dacl, &dacl_target, true)
+        .expect("replace with restricted DACL");
+    assert_eq!(
+        fs::read_to_string(&dacl_target).unwrap(),
+        "restricted-payload"
+    );
+    assert!(!tmp_dacl.exists());
+    win32::validate_windows_security_descriptor(&dacl_target, true)
+        .expect("replaced target must retain temp file's restricted protected DACL");
+
+    let _ = fs::remove_dir_all(&dir);
+}
