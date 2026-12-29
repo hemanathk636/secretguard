@@ -76,7 +76,19 @@ SecretGuard is **deny-by-default**: file reads, file writes, shell execution, an
 
 ---
 
-## 4. Portable Agent Integration Examples
+## 4. Compatibility Matrix & Portable Agent Integration Examples
+
+Statuses reflect **only** actually tested versions and environments. Older release verification does **not** imply re-verification on `v1.0.3` or `main`.
+
+| Integration | Status | Tested Version | OS / Environment | Evidence Scope |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | `VERIFIED` (historical) | `2.1.332` | Linux/macOS/Windows CLI | End-to-end `--strict-mcp-config --tools=` |
+| **Cursor** | `VERIFIED` (historical) | `v1.0.0-rc.1` | Windows | Live IDE MCP stdio + ACL + deny checks (not re-tested on `v1.0.3`) |
+| **Claude Desktop** | `VERIFIED` (historical) | `v1.0.0-rc.1` | Windows | Live IDE MCP stdio + deny checks (not re-tested on `v1.0.3`) |
+| **Devin Desktop** | `VERIFIED` (historical) | `v1.0.0-rc.1` | Windows (`Devin.exe`) | Live IDE MCP stdio + deny checks (not re-tested on `v1.0.3`) |
+| **Stdio MCP & Broker IPC** | `VERIFIED` (historical) | `v1.0.2` | Windows 11 & WSL2 Ubuntu | Direct protocol/IPC test (not IDE UI or `v1.0.3`) |
+| **NVIDIA OpenShell** | `EXPERIMENTAL` | `0.1.9` (main `1162eadd`) | WSL2 Ubuntu 26.04 | 11/11 Landlock ABI v7 sandbox checks (not prod-qualified) |
+| **Cline** | `NOT VERIFIED` | — | — | Documented JSON template only |
 
 Replace `<PATH_TO_SECRETGUARD>`, `<WORKSPACE_PATH>`, and `<AUDIT_DIR>` with your local paths. Never store API keys or tokens in MCP configs.
 
