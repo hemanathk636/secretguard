@@ -30,7 +30,7 @@ THE 3 SECURITY PILLARS:
      Interactive shell hooks, output cloaking (wrap), and clipboard/screen guards.
      Run 'secretguard shield --help' for all runtime defense commands.
 
-  🔐 2. vault      [Zero-Knowledge Keystore & Team Mesh]
+  🔐 2. vault      [Encrypted Local Vault & Team Mesh]
      Encrypted local keystore (AES-256-GCM / Argon2id) and process secret injection.
      Run 'secretguard vault --help' for all keystore commands.
 
@@ -52,6 +52,11 @@ ADDITIONAL COMMANDS:
     docker image <TAR> [...]   Offline Docker/OCI image layer scan (text/json/sarif)
     package scan <FILE> [...]  Pre-publish npm/Python/Java scan (text/json/sarif)
     security-test [--json]    Run adversarial self-tests against the security perimeter
+
+EXIT CODES:
+    0   Clean / no findings at or above threshold
+    1   Secrets found or policy denied the operation
+    2   Operational, usage, or malformed-input error
 "#
         )
     );
@@ -68,8 +73,8 @@ USAGE:
 SUBCOMMANDS:
     hook <SHELL>              Install interactive pre-exec hook (zsh | bash | fish | nu | pwsh)
     dashboard [--port 3737]   Launch live in-memory web security dashboard & sandbox
-    ghost [virtualize|inspect] Zero-Knowledge LLM Context Virtualization (Polymorphic Ghost Tokens)
-    tun [start|swap]          Zero-knowledge TLS secret swapper (replaces mock tokens in-flight)
+    ghost [virtualize|inspect] Ghost Token LLM Context Virtualization
+    tun [start|swap]          Experimental TLS secret swapper (replaces mock tokens in-flight)
     wrap <COMMAND...>         Execute command and dynamically cloak sensitive stdout/stderr
     screen [status|auto|run]  Detect active Zoom/Teams/Meet conferences & blur terminal output
     clipboard [watch|clean]   OS clipboard guardian with automatic self-destruct timer
@@ -82,7 +87,7 @@ SUBCOMMANDS:
 
 fn print_pillar_vault_help() {
     eprintln!(
-        r#"SecretGuard Vault — Pillar 2: Zero-Knowledge Keystore & Team Mesh
+        r#"SecretGuard Vault — Pillar 2: Encrypted Local Vault & Team Mesh
 Manage encrypted credentials, P2P team sync, and decoy honeytokens without plaintext .env files.
 
 USAGE:
@@ -407,34 +412,81 @@ fn run_doctor(engine: &SecretGuardEngine) {
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
 
-    let zshrc = Path::new(&home).join(".zshrc");
-    let bashrc = Path::new(&home).join(".bashrc");
-    let mut configured_rc: Option<&str> = None;
+    let mut configured_rc: Option<String> = None;
+    let mut found_without_hook: Vec<String> = Vec::new();
+    let home_path = Path::new(&home);
 
-    if zshrc.exists() {
-        if let Ok(content) = std::fs::read_to_string(&zshrc) {
-            if content.contains("secretguard hook") {
-                configured_rc = Some("~/.zshrc");
-            } else {
-                println!("ℹ️  Shell Config (Zsh):  ~/.zshrc found without hook (run: eval \"$(secretguard hook zsh)\")");
+    let shell_profiles: Vec<(&'static str, PathBuf, &'static str, &'static str)> = if cfg!(windows)
+    {
+        vec![
+            (
+                "PowerShell 7+",
+                home_path
+                    .join("Documents")
+                    .join("PowerShell")
+                    .join("Microsoft.PowerShell_profile.ps1"),
+                "~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+                "secretguard hook powershell | Out-String | Invoke-Expression",
+            ),
+            (
+                "Windows PowerShell 5.1",
+                home_path
+                    .join("Documents")
+                    .join("WindowsPowerShell")
+                    .join("Microsoft.PowerShell_profile.ps1"),
+                "~/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+                "secretguard hook powershell | Out-String | Invoke-Expression",
+            ),
+        ]
+    } else {
+        vec![
+            (
+                "Zsh",
+                home_path.join(".zshrc"),
+                "~/.zshrc",
+                "eval \"$(secretguard hook zsh)\"",
+            ),
+            (
+                "Bash",
+                home_path.join(".bashrc"),
+                "~/.bashrc",
+                "eval \"$(secretguard hook bash)\"",
+            ),
+        ]
+    };
+
+    for (shell_name, profile_path, display_path, hint) in &shell_profiles {
+        if profile_path.exists() {
+            if let Ok(content) = std::fs::read_to_string(profile_path) {
+                let has_active_hook = content.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    !trimmed.starts_with('#') && trimmed.contains("secretguard hook")
+                });
+                if has_active_hook {
+                    if configured_rc.is_none() {
+                        configured_rc = Some((*display_path).to_string());
+                    }
+                } else {
+                    found_without_hook.push(format!(
+                        "{}: {} found without hook (add: {})",
+                        shell_name, display_path, hint
+                    ));
+                }
             }
         }
     }
-    if configured_rc.is_none() && bashrc.exists() {
-        if let Ok(content) = std::fs::read_to_string(&bashrc) {
-            if content.contains("secretguard hook") {
-                configured_rc = Some("~/.bashrc");
-            } else {
-                println!("ℹ️  Shell Config (Bash): ~/.bashrc found without hook (run: eval \"$(secretguard hook bash)\")");
-            }
-        }
+
+    for note in &found_without_hook {
+        println!("ℹ️  Shell Config:     {}", note);
     }
 
-    if let Some(rc_file) = configured_rc {
+    if let Some(ref rc_file) = configured_rc {
         println!(
-            "ℹ️  Shell Hook:       Configured in {} (cannot verify whether current shell has it loaded; non-interactive 'bash -c' and subprocesses are not intercepted)",
+            "ℹ️  Shell Hook:       Configured in {} (cannot verify whether current shell has it loaded; non-interactive shells and subprocesses are not intercepted)",
             rc_file
         );
+    } else if cfg!(windows) {
+        println!("ℹ️  Shell Hook:       Not configured in PowerShell $PROFILE (run: secretguard hook powershell)");
     } else {
         println!("ℹ️  Shell Hook:       Not configured in ~/.zshrc or ~/.bashrc (run: secretguard hook bash|zsh|powershell)");
     }
@@ -508,7 +560,7 @@ fn run_doctor(engine: &SecretGuardEngine) {
     // 7. Honest Overall Posture Summary
     println!("✓ Privacy Status:   Local-first CLI (scanner/doctor make zero remote network calls)");
     println!("────────────────────────────────────────────────────");
-    if let Some(rc_file) = configured_rc {
+    if let Some(ref rc_file) = configured_rc {
         if precommit_active {
             println!("ℹ️  Status: Detection engine ready; shell hook is configured in {} (live shell trap not probed) and git pre-commit hook is installed.\n", rc_file);
         } else {
@@ -1075,7 +1127,7 @@ fn main() {
         }
 
         // ==========================================
-        // 🔐 PILLAR 2: ZERO-KNOWLEDGE KEYSTORE & TEAM MESH
+        // 🔐 PILLAR 2: ENCRYPTED LOCAL VAULT & TEAM MESH
         // ==========================================
         "vault" => {
             if args.len() < 3 || args[2] == "--help" || args[2] == "-h" {

@@ -86,7 +86,7 @@ impl MeshManager {
         Ok(())
     }
 
-    /// Initialize a new Zero-Knowledge Mesh Vault with the creator as the first member
+    /// Initialize a new Encrypted Local P2P Mesh Vault with the creator as the first member
     pub fn init_mesh(
         creator_name: &str,
         creator_passphrase: &str,
@@ -384,7 +384,7 @@ impl MeshManager {
     pub fn run_cli(args: &[String]) {
         if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
             eprintln!(
-                r#"secretguard mesh - Zero-Knowledge P2P Team Vault Mesh
+                r#"secretguard mesh - Encrypted P2P Team Vault Mesh
 
 USAGE:
     secretguard mesh <SUBCOMMAND> [OPTIONS]
@@ -440,7 +440,7 @@ SECURITY POLICY:
 
                 match Self::init_mesh(&creator_name, &pass, project_name, None) {
                     Ok(path) => {
-                        println!("🎉 Zero-Knowledge Mesh Vault initialized successfully!");
+                        println!("🎉 Encrypted Mesh Vault initialized successfully!");
                         println!("📁 Stored at: \x1b[32m{}\x1b[0m", path.display());
                         println!(
                             "👤 Initialized with admin member: \x1b[1m{}\x1b[0m",

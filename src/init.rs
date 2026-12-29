@@ -129,7 +129,7 @@ impl SetupWizard {
                 }
                 Ok(crate::scanner::HookInstallOutcome::Installed) => {
                     actions_taken.push(
-                        "✓ Git: Installed sub-millisecond (<0.02ms) commit protection hook"
+                        "✓ Git: Installed fail-closed staged-blob commit protection hook"
                             .to_string(),
                     );
                 }
@@ -187,11 +187,11 @@ impl SetupWizard {
             );
         }
 
-        // 4. Zero-Knowledge Local Vault Directory
+        // 4. Encrypted Local Vault Directory (local software encryption & OS file permissions)
         let sg_dir = home_path.join(".secretguard");
         let _ = fs::create_dir_all(&sg_dir);
         actions_taken.push(
-            "✓ Vault Keystore: Hardware-isolated directory initialized at ~/.secretguard/"
+            "✓ Vault Keystore: Encrypted local vault directory initialized at ~/.secretguard/"
                 .to_string(),
         );
 
@@ -205,7 +205,7 @@ impl SetupWizard {
         println!("🚀 Quick Verifications:");
         println!("  • secretguard doctor          # Verify engine latency & system health");
         println!("  • secretguard audit scan .    # Scan current workspace for leaks");
-        println!("  • secretguard ghost inspect   # View Zero-Knowledge Ghost Tokens\n");
+        println!("  • secretguard ghost inspect   # View Ghost Token mappings\n");
     }
 
     pub fn run_cli(args: &[String]) {

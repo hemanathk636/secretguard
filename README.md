@@ -1,155 +1,160 @@
 <div align="center">
 
-# 🛡️ SecretGuard
+# SecretGuard
 
-**Local-First Terminal Secret Interceptor, Encrypted Vault, and AI Agent Guard in Rust**
+**The local-first credential protection layer for developers and AI coding agents.**
 
 [![Crates.io](https://img.shields.io/crates/v/secretguard.svg?style=flat-square&color=e37602)](https://crates.io/crates/secretguard)
 [![Release](https://img.shields.io/github/v/release/hemanathk636/secretguard?color=blue&style=flat-square)](https://github.com/hemanathk636/secretguard/releases)
-[![Website](https://img.shields.io/badge/Website-Interactive%20Sandbox-blue?style=flat-square)](https://hemanathk636.github.io/secretguard/)
 [![CI](https://img.shields.io/github/actions/workflow/status/hemanathk636/secretguard/ci.yml?style=flat-square)](https://github.com/hemanathk636/secretguard/actions)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-orange?style=flat-square)](LICENSE-MIT)
 
-*Intercepts command buffers and child output streams in real time, preventing API keys, tokens, and database credentials from leaking into shell history, screen shares, or AI coding agent logs.*
+[Real Output](#see-it-working) • [Why SecretGuard](#how-is-secretguard-different) • [Security Model](#security-boundaries--known-limitations) • [Quickstart](#quickstart) • [FAQ](#faq)
 
 <br/>
-<img src=".github/assets/social-preview.png" alt="SecretGuard Banner" width="850"/>
-<br/>
-
-<br/>
-<img src="assets/demo.svg" alt="SecretGuard Terminal Demo" width="750"/>
+<img src="assets/hero-banner.jpg" alt="SecretGuard — Terminal, AI Agent, and Encrypted Vault connected through a Local Security Layer" width="820"/>
 <br/>
 
 </div>
 
 ---
 
-## Overview
+Most secret scanners run at `git commit` or in CI—**after** an API key has already entered shell history, appeared in a screen share, or been read by an AI coding agent.
 
-Most secret scanners run at `git commit` or in CI—**after** a credential has already been written to `~/.zsh_history` / `~/.bash_history`, displayed during a screen share, or read by a terminal AI coding agent.
+**SecretGuard** is a single Rust CLI that adds a local, offline-first protection layer across three pillars:
 
-SecretGuard adds a local, defense-in-depth layer across three pillars:
+| Pillar | What It Protects | Key Commands |
+| :--- | :--- | :--- |
+| **1. Terminal Secret Shield** | Reduces accidental leaks in interactive shells, live stdout/stderr, clipboards, and screen shares. | `hook`, `wrap`, `clipboard`, `screen`, `radar`, `audit history` |
+| **2. AI Coding Agent Guard** | Keeps raw secrets out of LLM prompt context and mediates MCP/command execution with deny-first policy. | `ghost`, `firewall`, `mcp-server`, `protect-agent`, `broker`, `policy` |
+| **3. Local Credential Vault** | Encrypts credentials locally (AES-256-GCM + Argon2id), supports P2P team sync, and quarantines leaked keys. | `vault`, `mesh`, `canary`, `immune`, `panic`, `audit-ledger` |
 
-1. **Runtime Shield (`shield`)** — Shell pre-exec hooks (`zsh`, `bash`, `fish`, `nushell`, `powershell`), real-time output masking (`wrap`), clipboard auto-clear, and Ghost Token virtualization (`ghost`) to keep raw secrets out of LLM prompt context.
-2. **Encrypted Vault & Broker (`vault`)** — AES-256-GCM + Argon2id local keystore (`~/.secretguard/`), in-memory secret injection (`vault run`), serverless P2P team sharing (`mesh`), and an authenticated local Security Broker with policy enforcement and tamper-evident HMAC audit logs.
-3. **Auditing & Containment (`audit`)** — Repository/Git-history scanning (`scan`, `audit git`), Trojan Source / BiDi detection (`radar`), and incident containment (`immune`, `panic`) that quarantines keys locally first and optionally checks/revokes supported upstream provider APIs.
-
-```text
-                              ┌───────────────────────────────────────┐
-                              │          secretguard CLI              │
-                              │   (init / doctor / --version / help)  │
-                              └───────────────────┬───────────────────┘
-                                                  │
-            ┌─────────────────────────────────────┼─────────────────────────────────────┐
-            ▼                                     ▼                                     ▼
-┌───────────────────────┐             ┌───────────────────────┐             ┌───────────────────────┐
-│   PILLAR 1: SHIELD    │             │   PILLAR 2: VAULT     │             │   PILLAR 3: AUDIT     │
-│   (Runtime Defense)   │             │  (Storage & Broker)   │             │  (Scan & Containment) │
-└───────────┬───────────┘             └───────────┬───────────┘             └───────────┬───────────┘
-            │                                     │                                     │
-  ├─ hook (zsh/bash/fish/             ├─ init / set / run                       ├─ scan (files & repos)
-  │  nushell/powershell)              │  (AES-256-GCM + HKDF +                  │  (patterns.rs + entropy.rs)
-  │  └─ pre-exec redaction            │   O_NOFOLLOW / Win32 lock)              │
-  │                                   │                                         ├─ audit git (timemachine.rs)
-  ├─ wrap (stdout masking)            ├─ mesh (mesh.rs)                         │  └─ git log --all scan
-  │  └─ StreamSanitizer               │  └─ Argon2id P2P vault                  │
-  │                                   │                                         ├─ radar (radar.rs)
-  ├─ ghost (ghost.rs)                 ├─ ipc / mcp / broker                     │  └─ Trojan Source / BiDi
-  │  └─ decoy tokens in .env          │  (ipc.rs, mcp.rs, broker.rs,            │
-  │                                   │   policy.rs, identity.rs)               ├─ immune / panic
-  ├─ tun (swapper.rs)                 │  └─ kernel PID + bounded pool           │  (immune.rs, panic.rs,
-  │  └─ local swapper testbed         │     + SSRF/userinfo defense             │   lifecycle.rs)
-  │                                   │                                         │  └─ local quarantine +
-  ├─ firewall (firewall.rs)           └─ canary (canary.rs)                     │     optional upstream API
-  │  └─ agent command gate               └─ honeytoken tripwires                │
-  │                                                                             └─ audit-ledger (audit.rs)
-  └─ clipboard (clipboard.rs)                                                      └─ HMAC-SHA256 hash chain
-     └─ auto-clear timer
-```
-
-> **Privacy & Network Boundary:** Core scanning, shell line interception, local vault encryption, Ghost Token generation, and audit logging run **100% offline with zero telemetry**. Outbound HTTPS requests occur **only** when explicitly invoked for upstream provider revocation/status verification (`immune` / `panic`), delegated broker HTTP calls, or installer provenance verification.
+> **100% local-first.** Core scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run offline with zero telemetry. Outbound network calls happen only when you explicitly invoke upstream key checks/revocation (`immune`/`panic`), delegated broker calls, or verified release downloads.
 
 ---
 
-## Quick Install
+## See It Working
 
-### Precompiled Binaries (Recommended)
-Download the archive and `.sha256` checksum for your platform from [**GitHub Releases**](https://github.com/hemanathk636/secretguard/releases/latest):
-- **macOS (Apple Silicon):** `secretguard-aarch64-apple-darwin.tar.gz`
-- **macOS (Intel):** `secretguard-x86_64-apple-darwin.tar.gz`
-- **Linux (`x86_64`):** `secretguard-x86_64-unknown-linux-gnu.tar.gz`
-- **Windows (`x86_64`):** `secretguard-x86_64-pc-windows-msvc.zip`
+Real output captured from running `secretguard scan` on a disposable directory containing a synthetic AWS-style example key (omitted here so `secretguard scan README.md` stays clean):
 
-### One-Line Installers (macOS / Linux & Windows PowerShell)
-Both `install.sh` and `install.ps1` enforce **mandatory dual-layer verification** before extraction — **both** `gh` (GitHub CLI) **and** `minisign` are required, and the installers verify `SHA256SUMS.minisig` against the **hardcoded pinned production public key** inside the script. Missing tools, API failures, verification errors, or setting a `SECRETGUARD_MINISIGN_PUBKEY` environment-variable override **fail closed** with no single-layer downgrade, no stale version fallback, and no automatic `cargo install` fallback.
+```console
+$ secretguard scan /tmp/sg-readme-demo
+🔍 SecretGuard Advanced Scanner: Inspecting '/tmp/sg-readme-demo'...
 
-> **Pinned Production Trust Root (`scripts/release_trust.json`):** `CONFIGURED` with Ed25519 Minisign public key `RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z` (`key_id`: `FA561319B9969C7D`).
+⚠️  [SG001 | Critical Severity | High Confidence] /tmp/sg-readme-demo/.env:1 (AWS Access Key) [1x]
+   Reason:   Matched provider pattern: Amazon Web Services Access Key ID
+   Redacted: AWS_ACCESS_KEY_ID=[REDACTED]
 
-**macOS / Linux:**
-```bash
-curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash
+────────────────────────────────────────────
+Files Scanned:       1
+Lines Scanned:       1
+Scan Status:         🚨 Findings (Exposed credentials detected)
+Execution Time:      17 ms
+🚨 Found 1 exposed credential(s) across 1 group(s)!
 ```
 
-**Windows (PowerShell):**
-```powershell
-irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex
-```
+When a secret is detected, SecretGuard masks the raw value by default, reports the rule ID, severity, confidence, and file location, and blocks operations on fail-closed paths (such as `artifact scan`, `docker image`, `package scan`, and the Git pre-commit hook).
 
-### Cargo (Rust)
-Source-build alternative: `cargo install secretguard --locked` builds SecretGuard from its crates.io source distribution. This is separate from authenticated release-binary installation and is not covered by SecretGuard's offline Minisign signature or GitHub OIDC SLSA provenance verification.
-```bash
-cargo install secretguard --locked
-```
+---
 
-### Verify Release Integrity & Authenticity
-Verify **all three layers**: (1) the offline Minisign signature over `SHA256SUMS`, (2) the SHA-256 checksum against `SHA256SUMS`, and (3) the GitHub OIDC SLSA provenance attestation:
-```bash
-# 1. Offline Minisign signature over SHA256SUMS
-minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
+## How Is SecretGuard Different?
 
-# 2. Integrity
-sha256sum -c SHA256SUMS --ignore-missing   # or: shasum -a 256 -c SHA256SUMS --ignore-missing
+Tools like **Gitleaks** and **Trivy** excel at finding secrets and vulnerabilities in Git repositories, commits, and CI pipelines. **SecretGuard complements them** by focusing on what happens *on the developer workstation before a secret ever reaches Git or CI*:
 
-# 3. Authenticity & SLSA provenance
-gh attestation verify secretguard-<TARGET>.tar.gz \
-  --repo hemanathk636/secretguard \
-  --signer-workflow hemanathk636/secretguard/.github/workflows/release.yml \
-  --source-ref refs/tags/<TAG> \
-  --deny-self-hosted-runners
-```
-See [SECURITY.md](SECURITY.md) for Windows PowerShell verification commands and current trust status.
+| Capability | Typical Commit / CI Scanner (e.g., Gitleaks, Trivy) | SecretGuard |
+| :--- | :--- | :--- |
+| **Repo & Git history scanning** | Core strength | Included (`scan`, `audit git`) |
+| **Interactive shell command & history guard** | Out of scope | Included (`hook`, `audit history`, `clean-history`) |
+| **Live stdout/stderr redaction** | Out of scope | Included (`wrap`) |
+| **AI-agent / MCP policy mediation & decoy tokens** | Out of scope | Included (`ghost`, `firewall`, `mcp-server`, `broker`) |
+| **Encrypted local vault & env injection** | Out of scope | Included (`vault`, `mesh`) |
+| **Offline archive, Docker/OCI & package scanning** | Supported in scanners like Trivy | Included (`artifact scan`, `docker image`, `package scan`, SARIF 2.1.0) |
 
-### Uninstall
-- **Windows (PowerShell):** Remove the installed binary (`secretguard.exe` in `$HOME\.secretguard\bin` by default, or `$env:SECRETGUARD_INSTALL_DIR`) and strip that directory from your User `PATH`:
-  ```powershell
-  $InstallDir = if ($env:SECRETGUARD_INSTALL_DIR) { $env:SECRETGUARD_INSTALL_DIR } else { Join-Path $HOME ".secretguard\bin" }
-  Remove-Item (Join-Path $InstallDir "secretguard.exe") -Force -ErrorAction SilentlyContinue
-  $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  $Filtered = ($UserPath -split ';' | Where-Object { $_ -and $_ -ne $InstallDir }) -join ';'
-  [Environment]::SetEnvironmentVariable("Path", $Filtered, "User")
-  ```
-- **macOS / Linux:** Remove the installed binary (`/usr/local/bin/secretguard` by default, or `"$INSTALL_DIR/secretguard"`):
-  ```bash
-  rm -f "${INSTALL_DIR:-/usr/local/bin}/secretguard"
-  ```
+---
+
+## Security Boundaries & Known Limitations
+
+SecretGuard reduces accidental credential exposure—it does **not** replace OS security boundaries:
+
+- **Local software encryption:** The vault uses AES-256-GCM + Argon2id with restrictive OS file permissions (not hardware-isolated HSM/TPM storage).
+- **Cooperative AI-agent mediation (not a kernel sandbox):** MCP/broker mediation enforces deny-first policy on participating tools. Native agent tools outside the MCP or `firewall` wrapper path can bypass mediation unless restricted separately.
+- **Interactive-only shell hooks:** Shell hooks protect your interactive terminal; they do not intercept non-interactive `bash -c` or agent-spawned subprocesses.
+- **Detection is not exhaustive:** Pattern- and entropy-based detection cannot guarantee detection of every secret format or obfuscation technique.
+- **Out-of-scope threats:** Root/administrator compromise, same-UID kernel debugging, and malicious local binaries are out of scope. See [THREAT_MODEL.md](THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
+- **No external security audit claimed:** No independent third-party security audit or certification has been completed. Reviews to date are internal/automated.
 
 ---
 
 ## Quickstart
 
-### 1. Initialize Workstation Hooks & Vault
+### Supported Platforms
+- **macOS:** Apple Silicon (`aarch64-apple-darwin`) and Intel (`x86_64-apple-darwin`)
+- **Linux:** `x86_64-unknown-linux-gnu`
+- **Windows:** `x86_64-pc-windows-msvc`
+
+### Prerequisites
+
+**Verified one-line installers** require **both** `gh` (GitHub CLI) and `minisign` for fail-closed verification:
+- **macOS (Homebrew):** `brew install gh minisign`
+- **Ubuntu / Debian:** `sudo apt-get install -y gh minisign`
+- **Windows (winget):** `winget install --id GitHub.cli && winget install --id jedisct1.minisign`
+
+**Source builds (`Rust >= 1.88`)** require a native C/C++ linker:
+- **Windows (`x86_64`):** Visual Studio 2022 Build Tools with C++ workload (provides `link.exe`):
+  ```powershell
+  winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  ```
+- **Linux (Ubuntu / Debian):** `sudo apt-get install -y build-essential pkg-config`
+- **macOS:** `xcode-select --install`
+
+### Install
+
+**macOS / Linux (verified release installer):**
 ```bash
-secretguard init
+curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash
+```
+
+**Windows PowerShell (verified release installer):**
+```powershell
+irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex
+```
+
+**Prebuilt archives:** Download the archive and `.sha256` checksum from [GitHub Releases](https://github.com/hemanathk636/secretguard/releases/latest).
+
+**Cargo source build (separate from verified release binaries):**
+```bash
+cargo install secretguard --locked
+```
+*`cargo install` builds from crates.io source and is not covered by offline Minisign signatures or GitHub OIDC SLSA provenance verification.*
+
+### First 5 Minutes (After Prerequisites)
+
+#### 1. Verify Installation & Diagnostics
+```bash
+secretguard --version
 secretguard doctor
 ```
 
-### 2. Scan a Repository or Git History
+#### 2. Scan a Repository or Git History
 ```bash
 secretguard scan .
 secretguard audit git scan
 ```
 
-### 3. Store & Inject Secrets in Memory (`vault`)
+#### 3. Scan a Release Archive, Docker Image, or Package
+```bash
+secretguard artifact scan dist/release.zip
+secretguard docker image app-image.tar
+secretguard package scan my-pkg-1.0.0.tgz --format sarif --sarif-no-snippet --output pkg.sarif
+```
+*Artifact, Docker, and package subcommands follow a strict exit-code contract: `0` = clean / below `--fail-on` threshold, `1` = findings at or above threshold, `2` = operational / usage / malformed-input error.*
+
+#### 4. Optional: Initialize Workstation Hooks & Local Vault
+```bash
+secretguard init
+```
+
+#### 5. Store & Inject Secrets in Memory (`vault`)
 ```bash
 # Prompts securely with terminal echo disabled
 secretguard vault init
@@ -157,26 +162,28 @@ secretguard vault set OPENAI_API_KEY
 secretguard vault run -- python app.py
 ```
 
-### 4. Mask Live Output (`wrap`)
+#### 6. Mask Live Output (`wrap`), Protect AI Context (`ghost`) & Quarantine Keys (`immune`)
 ```bash
 secretguard wrap npm run dev
-secretguard wrap docker compose logs
-```
-
-### 5. Air-Gap AI Agent Context (`ghost`) & Containment (`immune`)
-```bash
-# Replace credentials in .env with format-preserving decoy tokens for AI tools
 secretguard ghost virtualize .env
-secretguard ghost inspect
-secretguard ghost purge
-
-# Quarantine a leaked key locally and optionally verify/revoke upstream
 secretguard immune contain "sk-proj-<COMPROMISED_KEY>"
 ```
 
 ---
 
-## Shell Integration
+## Advanced Features & Integrations
+
+### Artifact, Docker/OCI & Package Scanning (CI/CD)
+Offline pre-release scanning with **text, JSON, and SARIF 2.1.0** output:
+- **Archives & directories:** `secretguard artifact scan <PATH>` (`.zip`, `.tar`, `.tar.gz`, recursive directories)
+- **Container images:** `secretguard docker image <TAR>` (offline Docker/OCI layer & history inspection, including deleted layers)
+- **Packages:** `secretguard package scan <FILE>` (npm `.tgz`, Python `.whl`, Java `.jar`)
+- **GitHub Actions:** Use `action.yml` and see [docs/CI_CD_INTEGRATION.md](docs/CI_CD_INTEGRATION.md).
+
+### AI Coding Agents & MCP
+Verified integration documentation covers **Cursor**, **Claude Desktop**, and **Devin Desktop** via stdio MCP (`secretguard mcp-server`). See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for exact setup and policy boundaries.
+
+### Shell Integration
 
 | Shell | Configuration |
 | :--- | :--- |
@@ -186,79 +193,79 @@ secretguard immune contain "sk-proj-<COMPROMISED_KEY>"
 | **NuShell** (`~/.config/nushell/config.nu`) | `secretguard hook nushell` |
 | **PowerShell** (`$PROFILE`) | `secretguard hook powershell \| Out-String \| Invoke-Expression` |
 
----
+### Supported Secret Signatures
+- **AI Providers:** OpenAI (`sk-proj-*`, legacy `sk-*`), Anthropic (`sk-ant-api03-*`), HuggingFace (`hf_*`), Google Gemini (`AIza*`)
+- **Cloud & Messaging:** AWS (`AKIA*`, `ABIA*`, `ACCA*`, `ASIA*`), GCP, Slack tokens (`xoxb-*`, `xoxp-*`) and webhooks
+- **Auth & Payments:** GitHub (`ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`), Stripe (`sk_live_*`, `rk_live_*`), Postman (`PMAK-*`), SendGrid (`SG.*`)
+- **Databases, Headers & Private Keys:** Connection URIs (`postgres://`, `mongodb://`, `mysql://`, `redis://`), inline password flags, `Authorization: Bearer` headers, PEM private key blocks, and high-entropy strings (`H >= 3.6`)
 
-## Supported Secret Signatures
+### Release Integrity & Uninstall
+Verified installers (`install.sh` / `install.ps1`) enforce **fail-closed dual-layer verification** against the pinned Ed25519 Minisign public key (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) and GitHub OIDC SLSA provenance. Missing tools, API errors, or `SECRETGUARD_MINISIGN_PUBKEY` overrides fail closed with no downgrade fallback.
 
-- **AI Providers:** OpenAI (`sk-proj-*`, legacy `sk-*`), Anthropic (`sk-ant-api03-*`), HuggingFace (`hf_*`), Google Gemini (`AIza*`).
-- **Cloud & Messaging:** AWS (`AKIA*`, `ABIA*`, `ACCA*`, `ASIA*`), GCP, Slack tokens (`xoxb-*`, `xoxp-*`) and webhooks.
-- **Auth & Payments:** GitHub (`ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*`), Stripe (`sk_live_*`, `rk_live_*`), Postman (`PMAK-*`), SendGrid (`SG.*`).
-- **Databases & Unstructured Secrets:** Connection URIs (`postgres://`, `mongodb://`, `mysql://`, `redis://`) with embedded credentials, PEM private key blocks, and high-entropy strings via contextual Shannon entropy ($H \ge 3.6$).
+```bash
+# 1. Offline Minisign signature
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z"
 
----
+# 2. SHA-256 checksum
+sha256sum -c SHA256SUMS --ignore-missing   # or: shasum -a 256 -c SHA256SUMS --ignore-missing
 
-## Security Model & Known Limitations
+# 3. GitHub OIDC SLSA provenance
+gh attestation verify secretguard-<TARGET>.tar.gz \
+  --repo hemanathk636/secretguard \
+  --signer-workflow hemanathk636/secretguard/.github/workflows/release.yml \
+  --source-ref refs/tags/<TAG> \
+  --deny-self-hosted-runners
+```
 
-- **Threat Model & Trust Boundaries:** See [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [ARCHITECTURE.md](ARCHITECTURE.md) for what SecretGuard defends against (accidental shell/git/LLM leaks, SSRF, URL `@` userinfo spoofing, symlink/TOCTOU races, untrusted IPC callers) and what is out of scope (root/administrator compromise, same-UID kernel debugging, or native agent tools bypassing MCP).
-- **Defense-in-Depth:** SecretGuard reduces accidental exposure; it does not guarantee detection or prevention of every credential format or attack vector.
-
----
-
-## Synthetic Benchmark Results
-
-Measured across a **synthetic test suite of 1,000 commands** (500 synthetic credential samples + 500 clean commands) on optimized release builds:
-
-| Metric | Synthetic Result | Target |
-| :--- | :--- | :--- |
-| **Synthetic Recall** | **100.0%** (500/500) | > 99.0% |
-| **Synthetic False Positive Rate** | **0.0%** (0/500) | < 0.1% |
-| **Average Scan Latency** | **15.68 µs** (0.016 ms) | < 1,000 µs (1.0 ms) |
-| **Memory Footprint** | **~1.5 MB** | < 20 MB |
-
-*> **Disclaimer:** Synthetic benchmark results do **not** guarantee 100% recall or 0% false positives on arbitrary real-world repositories, custom secret formats, or obfuscated inputs.*
+- **Uninstall (macOS / Linux):** `rm -f "${INSTALL_DIR:-/usr/local/bin}/secretguard"`
+- **Uninstall (Windows PowerShell):** Remove `$env:SECRETGUARD_INSTALL_DIR\secretguard.exe` (default `$HOME\.secretguard\bin\secretguard.exe`) and remove that directory from User `PATH`.
 
 ---
 
-## AI Agent & MCP Security Gateway
+## FAQ
 
-SecretGuard provides a **cooperative, provider-independent security control plane** for AI coding agents and MCP clients (see [ARCHITECTURE.md](ARCHITECTURE.md), [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)):
+**Does SecretGuard send my credentials or source code to external servers?**
 
-- **Protocol-Level Mediation (Not an OS Sandbox):** SecretGuard enforces deny-first tool authorization (`ToolAuthorizationEngine`), workspace-bound filesystem traversal (`workspace_fs`), session lifecycle/sequence replay protection (`AgentSessionManager`), and mandatory audit-before-exec in firewall wrapper mode. It **complements** native AI provider sandboxing rather than replacing OS-level containment; native agent tools outside the MCP/wrapper path can bypass mediation unless separately restricted.
-- **Detection & Shell Hook Limits:** Secret detection is pattern- and entropy-based and is **not exhaustive** across all possible password or token formats. Interactive shell hooks protect your interactive terminal only and do not intercept non-interactive `bash -c` or agent-spawned subprocesses.
-- **Dashboard Status:** The authenticated local dashboard backend (Phase 7) and Stage 4 Command Center UI through Phase 26 (Overview, Secret Intelligence, AI Agents, and MCP & Tools) are implemented. Phases 27–32 are upcoming.
+No for core features. Scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run 100% offline with zero telemetry.
+
+**How does the local encrypted vault work?**
+
+Secrets are encrypted locally with AES-256-GCM and Argon2id key derivation (`~/.secretguard/vault.enc`, or `$SECRETGUARD_DIR/vault.enc`) with restrictive OS file permissions. `vault run` authorizes the calling parent process and injects secrets into child environment variables—it is environment injection, not process isolation.
+
+**Can I keep using Gitleaks or Trivy alongside SecretGuard?**
+
+Yes. SecretGuard complements commit and CI scanners by protecting interactive terminals, shell history, live output, and participating AI-agent/MCP workflows before secrets reach Git or CI.
+
+**Is SecretGuard independently security-audited?**
+
+No. No independent third-party audit or certification has been completed. All reviews so far are internal/automated.
+
+**Are any features experimental?**
+
+Yes—the local TLS secret swapper (`secretguard tun`) is experimental. Core scanning, vault encryption, and MCP mediation are implemented, though platform compatibility testing is ongoing.
+
+**How can I contribute or report a security issue?**
+
+SecretGuard is open source under MIT / Apache-2.0. See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and PR guidelines, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ---
 
-## Release Notes
+## Documentation
 
-### `v1.0.3` (Latest Published Stable Release — 2026-12-23)
-- **Trust & CLI Polish:** Masks secrets by default in `audit history` and `clean-history` (`Original:`/`Before:` removed), creates `clean-history` backups with `0600` permissions on Unix and an explicit raw-secret warning, makes `secretguard doctor` honest about configured-vs-loaded hooks and measured latency, and trims top-level/--help `audit` menus.
-- **Expanded Password & Header Rules (`SG025`–`SG030`):** Detects inline MySQL CLI (`-p`/`--password=`), `DB_PASSWORD`/`PGPASSWORD`/`MYSQL_PWD` (including `$`, escaped spaces, and POSIX `'\''` quotes), cURL `-u` Basic Auth, `sshpass -p`, `docker login -p`, and `Authorization: Bearer` tokens while ignoring `$VAR`/`${VAR}`, `--password-stdin`, and placeholders.
-- **Stage 4 Security Command Center (Phases 22–26):** Adds the authenticated local web UI for Overview, Secret Intelligence, AI Agents, and MCP & Tool Monitoring (`GET /api/secrets/intelligence`, `/api/agents/overview`, `/api/mcp/overview`), plus Linux `O_PATH` Landlock directory anchoring and read-only audit probing.
-
-### `v1.0.2` (Previous Stable Release — 2026-12-20)
-- Replaces 6 stale hardcoded `v1.0.0` user-visible string occurrences across 5 source files (`src/main.rs` `--version`/`-V`/`version` and `--help`, `src/firewall.rs`, `src/init.rs`, `src/vault.rs`, and `src/dashboard.rs` HTML footer) with compile-time `env!("CARGO_PKG_VERSION")`.
-- Preserves `rust-version = "1.78"` MSRV compatibility across all targets by pinning `base64ct` to `1.6.0` in `Cargo.lock` and replacing `std::iter::repeat_n` in `tests/mcp_test.rs` with `std::iter::repeat(b'x').take(...)`.
-- Adds `tests/version_consistency_test.rs` (5 integration tests covering `--version`/`-V`/`version`, `--help`, `agent-firewall` & `init` banners, `DashboardStatusDTO.version` + HTTP `GET /` HTML footer, and MCP `serverInfo.version`) plus RAII `Drop` environment/temp-directory isolation across `tests/firewall_test.rs` and `tests/mcp_test.rs`.
-- Published release artifacts (`v1.0.2`, 12 assets) are immutable and verified across Windows 11 (`x86_64` MSVC), WSL2 Ubuntu (`x86_64` Linux), macOS Apple Silicon (`aarch64`), and macOS Intel (`x86_64`).
-
-### `v1.0.1` (Previous Stable Release — 2026-12-18)
-- Configures the production air-gapped Ed25519 Minisign trust root (`RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z`, `key_id`: `FA561319B9969C7D`) with fail-closed dual-layer verification (`minisign` + GitHub OIDC SLSA provenance) across `install.sh`, `install.ps1`, `scripts/release_trust.json`, and `.github/workflows/release.yml`.
-- Adds Argon2id v4 vault KDF + scratchpad zeroization, firewall/dashboard/MCP/scanner hardening, CycloneDX 1.5 SBOM attestation, Linux reproducibility parity, and automatic prerelease detection.
-- Adds `SECURITY.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `docs/MCP_INTEGRATION.md` (verified `v1.0.0-rc.1` Cursor/Claude Desktop/Devin Desktop notes), and cross-platform uninstall instructions.
-
-### `v1.0.0` (2026-11-25)
-- Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) with automated binary builds and Sigstore/SLSA provenance.
-- Descriptor-relative `openat(..., O_NOFOLLOW)` traversal on Unix (including variadic C ABI fix for Apple Silicon `aarch64-apple-darwin`) and Windows ancestor directory handle anchoring.
-- Authenticated local Security Broker & IPC with bounded worker pools, 64 KiB request limits, 5s I/O timeouts, and kernel peer PID verification.
-- Immutable Git-object release packaging with full-block PEM and SHA-256 fixture verification.
-
-For earlier `v0.3.x` release history, see [GitHub Releases](https://github.com/hemanathk636/secretguard/releases).
+| Document | Purpose |
+| :--- | :--- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System design, pillars, broker, and audit ledger |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | Trust boundaries, defended threats, and out-of-scope risks |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting, release trust, and Windows verification |
+| [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) | AI coding agent & MCP server setup |
+| [docs/CI_CD_INTEGRATION.md](docs/CI_CD_INTEGRATION.md) | GitHub Actions, SARIF, and release-gate workflows |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute and run checks locally |
+| [CHANGELOG.md](CHANGELOG.md) | Release history (`v1.0.3` latest stable) |
 
 ---
 
 ## License
 
 Dual-licensed under either of:
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))

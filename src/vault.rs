@@ -3763,12 +3763,23 @@ pub fn parse_vault_run_args(raw: &[String]) -> Option<(bool, Vec<String>, Vec<St
     Some((allow_env_injection, key_names, cmd_parts))
 }
 
+/// Formats a security denial reason with a single `Security Violation:` prefix,
+/// preserving the original reason text verbatim.
+pub fn format_security_violation(reason: &str) -> String {
+    let trimmed = reason.trim_start();
+    if trimmed.starts_with("Security Violation:") {
+        trimmed.to_string()
+    } else {
+        format!("Security Violation: {}", trimmed)
+    }
+}
+
 pub fn run_vault_cli(args: &[String], engine: &SecretGuardEngine) {
     if args.is_empty() {
         eprintln!(
             "{}",
             concat!(
-                "SecretGuard Encrypted Zero-Knowledge Memory Vault (v",
+                "SecretGuard Encrypted Local Vault (v",
                 env!("CARGO_PKG_VERSION"),
                 r#")
 
@@ -3876,7 +3887,7 @@ SUBCOMMANDS:
                 "vault://local",
                 true,
             ) {
-                eprintln!("🛑 Security Violation: {}", reason);
+                eprintln!("🛑 {}", format_security_violation(&reason));
                 process::exit(1);
             }
 
@@ -3926,7 +3937,10 @@ SUBCOMMANDS:
                 }
             };
 
-            println!("🔐 SecretGuard Encrypted Vault: ~/.secretguard/vault.enc\n");
+            let vault_display = get_vault_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "~/.secretguard/vault.enc".to_string());
+            println!("🔐 SecretGuard Encrypted Vault: {}\n", vault_display);
             if store.secrets.is_empty() {
                 println!(
                     "(Vault is currently empty. Use 'secretguard vault set <KEY>' to add secrets)"
@@ -3976,7 +3990,7 @@ SUBCOMMANDS:
                     "Usage: secretguard vault run [--allow-env-injection] <KEY1> [KEY2...] -- <COMMAND> [ARGS...]"
                 );
                 eprintln!(
-                    "Note: 'vault run' is environment injection, NOT process isolation; Tier1Restricted callers require --allow-env-injection."
+                    "Note: 'vault run' authorizes the calling parent process (not only the child command) and performs environment injection, NOT process isolation; Tier1Restricted callers require --allow-env-injection."
                 );
                 process::exit(2);
             };
@@ -3990,7 +4004,7 @@ SUBCOMMANDS:
                     is_tty,
                     allow_env_injection,
                 ) {
-                    eprintln!("🛑 Security Violation: {}", reason);
+                    eprintln!("🛑 {}", format_security_violation(&reason));
                     process::exit(1);
                 }
             } else {
@@ -4003,7 +4017,7 @@ SUBCOMMANDS:
                             allow_env_injection,
                         )
                     {
-                        eprintln!("🛑 Security Violation: {}", reason);
+                        eprintln!("🛑 {}", format_security_violation(&reason));
                         process::exit(1);
                     }
                 }

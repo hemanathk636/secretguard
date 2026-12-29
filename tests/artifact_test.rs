@@ -685,3 +685,28 @@ fn test_artifact_json_sanitizes_bidi_in_target_and_entry_path() {
     assert!(!json.contains('\u{202E}'));
     assert!(json.contains("\\u{202E}") || json.contains("\\\\u{202E}"));
 }
+
+#[test]
+fn test_malformed_zip_error_includes_archive_name() {
+    let engine = SecretGuardEngine::new();
+    let limits = ArtifactScanLimits::default();
+    let err = scan_artifact_bytes(
+        "bad-bundle.zip",
+        b"not a valid zip archive payload",
+        ArtifactFormat::Zip,
+        &limits,
+        &engine,
+    )
+    .expect_err("malformed zip must fail closed");
+
+    assert!(
+        err.contains("bad-bundle.zip"),
+        "Expected malformed ZIP error to include archive filename, got: {}",
+        err
+    );
+    assert!(
+        !err.contains("''"),
+        "Malformed ZIP error must not contain empty quotes: {}",
+        err
+    );
+}

@@ -24,14 +24,14 @@ _secretguard() {
     local -a pillars
     pillars=(
         'shield:Pillar 1 - Ambient Shield & Runtime Defense'
-        'vault:Pillar 2 - Zero-Knowledge Keystore & Team Mesh'
+        'vault:Pillar 2 - Encrypted Local Vault & Team Mesh'
         'audit:Pillar 3 - Repository Auditing & Remediation'
         'init:One-command 10-second workstation & AI agent setup wizard'
         'scan:High-speed codebase and directory scanner'
-        'hook:Attach sub-millisecond line interceptor to active shell'
+        'hook:Attach interactive line interceptor to active shell'
         'doctor:Diagnostics, latency verification & health check'
         'completions:Generate shell tab completion script'
-        'ghost:Zero-Knowledge LLM Context Virtualization (Ghost Tokens)'
+        'ghost:LLM Context Virtualization (Ghost Tokens)'
         'immune:Autonomous self-healing key revocation circuit-breaker'
     )
 
@@ -50,7 +50,7 @@ _secretguard() {
     local -a vault_cmds
     vault_cmds=(
         'init:Initialize local encrypted vault'
-        'set:Store encrypted secret in hardware vault'
+        'set:Store encrypted secret in local vault'
         'get:Retrieve secret on demand'
         'run:Inject secrets into child process in-memory'
         'list:List secret identifiers'
@@ -125,7 +125,7 @@ complete -F _secretguard_completions secretguard
 complete -c secretguard -f
 
 complete -c secretguard -n "__fish_use_subcommand" -a "shield" -d "Pillar 1: Ambient Shield & Runtime Defense"
-complete -c secretguard -n "__fish_use_subcommand" -a "vault"  -d "Pillar 2: Zero-Knowledge Keystore & Team Mesh"
+complete -c secretguard -n "__fish_use_subcommand" -a "vault"  -d "Pillar 2: Encrypted Local Vault & Team Mesh"
 complete -c secretguard -n "__fish_use_subcommand" -a "audit"  -d "Pillar 3: Repository Auditing & Remediation"
 complete -c secretguard -n "__fish_use_subcommand" -a "init"   -d "10-Second 3-Pillar Setup Wizard"
 complete -c secretguard -n "__fish_use_subcommand" -a "scan"   -d "High-speed codebase scanner"

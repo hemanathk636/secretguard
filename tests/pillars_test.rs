@@ -43,7 +43,7 @@ fn test_pillar_help_screens() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(combined.contains("SecretGuard Vault — Pillar 2: Zero-Knowledge Keystore & Team Mesh"));
+    assert!(combined.contains("SecretGuard Vault — Pillar 2: Encrypted Local Vault & Team Mesh"));
     assert!(combined.contains("init"));
     assert!(combined.contains("mesh"));
     assert!(combined.contains("canary"));
