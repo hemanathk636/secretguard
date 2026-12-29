@@ -222,8 +222,8 @@ pub mod win32 {
     pub const FILE_ATTRIBUTE_DEVICE: u32 = 0x00000040;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
     pub const FILE_TYPE_DISK: u32 = 0x0001;
-    pub const FILE_RENAME_INFO_CLASS: i32 = 3;
-    pub const FILE_RENAME_INFO_EX_CLASS: i32 = 22;
+    pub const FILE_RENAME_INFO_CLASS: u32 = 3;
+    pub const FILE_RENAME_INFO_EX_CLASS: u32 = 22;
     pub const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
     pub const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
     pub const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -348,7 +348,7 @@ pub mod win32 {
         ) -> i32;
         pub fn SetFileInformationByHandle(
             hFile: *mut c_void,
-            FileInformationClass: i32,
+            FileInformationClass: u32,
             lpFileInformation: *const c_void,
             dwBufferSize: u32,
         ) -> i32;
@@ -2180,7 +2180,7 @@ fn set_rename_info_on_handle(
     h_source: *mut c_void,
     parent_handle: *mut c_void,
     leaf_utf16: &[u16],
-    info_class: i32,
+    info_class: u32,
     flags: u32,
 ) -> Result<(), RenameError> {
     let filename_offset = std::mem::offset_of!(win32::FILE_RENAME_INFO, file_name);
