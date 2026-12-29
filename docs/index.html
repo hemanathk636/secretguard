@@ -535,7 +535,7 @@
         <div class="hero-badge"><span class="dot-live" aria-hidden="true"></span> v1.0.3 · Rust CLI · MIT / Apache-2.0 · Offline-first</div>
         <h1>The local-first credential protection layer for developers and AI coding agents.</h1>
         <p class="hero-lead">
-          SecretGuard protects API keys and tokens before they enter shell history, screen shares, or LLM prompt context—combining terminal protection, cooperative AI-agent/MCP mediation, an encrypted local vault, and offline artifact scanning in one binary.
+          SecretGuard reduces accidental credential exposure across supported interactive shell, output-masking, and participating AI-agent/MCP workflows. Protection depends on the integration and execution path; unsupported native agent tools and non-interactive subprocesses can bypass these controls.
         </p>
         <div class="btn-row">
           <a class="btn btn-primary" href="#quickstart">Get Started</a>
@@ -608,10 +608,9 @@
           <article class="card">
             <span class="card-kicker k-emerald">Pillar 3 · Storage &amp; Response</span>
             <h3>Local Credential Vault</h3>
-            <p>AES-256-GCM + Argon2id local keystore with restrictive OS file permissions, parent-caller checked env injection, P2P team mesh, and local key quarantine.</p>
+            <p>AES-256-GCM + Argon2id local keystore with restrictive OS file permissions, parent-caller checked env injection, and local key quarantine. <em>(Experimental P2P team mesh lives under Advanced Features.)</em></p>
             <div class="cmd-list">
               <span class="cmd-pill">vault</span>
-              <span class="cmd-pill">mesh</span>
               <span class="cmd-pill">canary</span>
               <span class="cmd-pill">immune</span>
               <span class="cmd-pill">audit-ledger</span>
@@ -822,7 +821,7 @@
       <div class="container">
         <span class="section-eyebrow">Real Demonstration</span>
         <h2 class="section-title">Captured output. Redacted by default.</h2>
-        <p class="section-sub">Real output captured from running <code>secretguard scan</code> against a disposable directory containing a synthetic AWS-style example key.</p>
+        <p class="section-sub">Real output captured from running <code>secretguard scan</code> against a disposable directory containing a synthetic AWS-style example key. <code>17 ms</code> is one captured example run, not a performance guarantee.</p>
         <div class="grid-2">
           <div class="terminal-box">
             <div class="terminal-bar"><span>secretguard scan (real captured output)</span><button class="copy-btn" data-copy="demo-scan">Copy cmd</button></div>
@@ -876,7 +875,7 @@ secretguard mcp-server</pre>
               <tr><td><strong>Interactive shell command &amp; history guard</strong></td><td>Out of scope</td><td>Included (<code>hook</code>, <code>audit history</code>, <code>clean-history</code>)</td></tr>
               <tr><td><strong>Live stdout/stderr redaction</strong></td><td>Out of scope</td><td>Included (<code>wrap</code>)</td></tr>
               <tr><td><strong>AI-agent / MCP policy &amp; decoy tokens</strong></td><td>Out of scope</td><td>Included (<code>ghost</code>, <code>firewall</code>, <code>mcp-server</code>, <code>broker</code>)</td></tr>
-              <tr><td><strong>Encrypted local vault &amp; env injection</strong></td><td>Out of scope</td><td>Included (<code>vault</code>, <code>mesh</code>)</td></tr>
+              <tr><td><strong>Encrypted local vault &amp; env injection</strong></td><td>Out of scope</td><td>Included (<code>vault</code>)</td></tr>
               <tr><td><strong>Offline archive, Docker/OCI &amp; package scan</strong></td><td>Supported in tools like Trivy</td><td>Included (<code>artifact</code>, <code>docker</code>, <code>package</code>, SARIF 2.1.0)</td></tr>
             </tbody>
           </table>
@@ -922,13 +921,12 @@ secretguard mcp-server</pre>
             </div>
           </div>
           <div class="card">
-            <span class="card-kicker k-emerald">Source Build &amp; First Scan</span>
+            <span class="card-kicker k-emerald">Source Build (crates.io v1.0.0)</span>
             <h3>Prerequisites: <code>Rust &gt;= 1.88</code> + C++ linker</h3>
-            <p>Windows requires VS 2022 C++ Build Tools (<code>link.exe</code>); Linux requires <code>build-essential</code>; macOS requires Xcode CLT. Source builds are separate from signed release binaries.</p>
+            <p><strong>Note:</strong> crates.io currently publishes <code>v1.0.0</code>, not <code>v1.0.3</code> or <code>main</code>. Prefer the verified <code>v1.0.3</code> release installers for the latest release. Windows requires VS 2022 C++ Build Tools (<code>link.exe</code>); Linux requires <code>build-essential</code>; macOS requires Xcode CLT.</p>
             <div class="terminal-box" style="margin-top:14px">
-              <div class="terminal-bar"><span>Cargo + first 5 minutes</span><button class="copy-btn" data-copy="inst-cargo">Copy</button></div>
-              <pre id="inst-cargo">cargo install secretguard --locked
-secretguard --version
+              <div class="terminal-bar"><span>Verify &amp; first scan (after installing v1.0.3)</span><button class="copy-btn" data-copy="inst-cargo">Copy</button></div>
+              <pre id="inst-cargo">secretguard --version
 secretguard doctor
 secretguard scan .</pre>
             </div>
@@ -946,7 +944,7 @@ secretguard scan .</pre>
           <details class="faq-item"><summary>Does SecretGuard send my credentials or source code to external servers?</summary><p>No for core features. Scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run 100% offline with zero telemetry.</p></details>
           <details class="faq-item"><summary>Which AI agents and integrations are supported today?</summary><p>Verified stdio MCP integration documentation covers Cursor, Claude Desktop, and Devin Desktop via <code>secretguard mcp-server</code>. See <code>docs/MCP_INTEGRATION.md</code> for setup and limitations.</p></details>
           <details class="faq-item"><summary>Can I use SecretGuard in GitHub Actions and CI/CD?</summary><p>Yes. SecretGuard ships <code>action.yml</code> and offline <code>artifact scan</code>, <code>docker image</code>, and <code>package scan</code> subcommands with text, JSON, and SARIF 2.1.0 output and strict <code>0</code> / <code>1</code> / <code>2</code> exit codes.</p></details>
-          <details class="faq-item"><summary>Are any features experimental?</summary><p>Yes—the local TLS secret swapper (<code>secretguard tun</code>) is experimental. Cross-platform independent tester validation is ongoing.</p></details>
+          <details class="faq-item"><summary>Are any features experimental?</summary><p>Yes—both the local TLS secret swapper (<code>secretguard tun</code>) and the P2P team vault mesh (<code>secretguard mesh</code>) are experimental. Cross-platform independent tester validation is ongoing.</p></details>
           <details class="faq-item"><summary>Is SecretGuard open source and how do I report a security issue?</summary><p>Yes, dual-licensed under MIT and Apache-2.0. See <code>CONTRIBUTING.md</code> for local checks and <code>SECURITY.md</code> for vulnerability reporting.</p></details>
         </div>
       </div>

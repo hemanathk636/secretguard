@@ -26,8 +26,8 @@ Most secret scanners run at `git commit` or in CI—**after** an API key has alr
 | Pillar | What It Protects | Key Commands |
 | :--- | :--- | :--- |
 | **1. Terminal Secret Shield** | Reduces accidental leaks in interactive shells, live stdout/stderr, clipboards, and screen shares. | `hook`, `wrap`, `clipboard`, `screen`, `radar`, `audit history` |
-| **2. AI Coding Agent Guard** | Keeps raw secrets out of LLM prompt context and mediates MCP/command execution with deny-first policy. | `ghost`, `firewall`, `mcp-server`, `protect-agent`, `broker`, `policy` |
-| **3. Local Credential Vault** | Encrypts credentials locally (AES-256-GCM + Argon2id), supports P2P team sync, and quarantines leaked keys. | `vault`, `mesh`, `canary`, `immune`, `panic`, `audit-ledger` |
+| **2. AI Coding Agent Guard** | Helps reduce raw secret exposure in participating AI-agent/MCP workflows with deny-first policy and decoy tokens. Unsupported native tools can bypass mediation. | `ghost`, `firewall`, `mcp-server`, `protect-agent`, `broker`, `policy` |
+| **3. Local Credential Vault** | Encrypts credentials locally (AES-256-GCM + Argon2id) and quarantines leaked keys locally. | `vault`, `canary`, `immune`, `panic`, `audit-ledger` |
 
 > **100% local-first.** Core scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run offline with zero telemetry. Outbound network calls happen only when you explicitly invoke upstream key checks/revocation (`immune`/`panic`), delegated broker calls, or verified release downloads.
 
@@ -53,6 +53,8 @@ Execution Time:      17 ms
 🚨 Found 1 exposed credential(s) across 1 group(s)!
 ```
 
+*Note: `17 ms` is one captured example run on a single-line synthetic file, not a performance guarantee across arbitrary repositories.*
+
 When a secret is detected, SecretGuard masks the raw value by default, reports the rule ID, severity, confidence, and file location, and blocks operations on fail-closed paths (such as `artifact scan`, `docker image`, `package scan`, and the Git pre-commit hook).
 
 ---
@@ -67,7 +69,7 @@ Tools like **Gitleaks** and **Trivy** excel at finding secrets and vulnerabiliti
 | **Interactive shell command & history guard** | Out of scope | Included (`hook`, `audit history`, `clean-history`) |
 | **Live stdout/stderr redaction** | Out of scope | Included (`wrap`) |
 | **AI-agent / MCP policy mediation & decoy tokens** | Out of scope | Included (`ghost`, `firewall`, `mcp-server`, `broker`) |
-| **Encrypted local vault & env injection** | Out of scope | Included (`vault`, `mesh`) |
+| **Encrypted local vault & env injection** | Out of scope | Included (`vault`) |
 | **Offline archive, Docker/OCI & package scanning** | Supported in scanners like Trivy | Included (`artifact scan`, `docker image`, `package scan`, SARIF 2.1.0) |
 
 ---
@@ -121,11 +123,11 @@ irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 
 
 **Prebuilt archives:** Download the archive and `.sha256` checksum from [GitHub Releases](https://github.com/hemanathk636/secretguard/releases/latest).
 
-**Cargo source build (separate from verified release binaries):**
+**Cargo source build (older crates.io release — currently `v1.0.0`):**
 ```bash
 cargo install secretguard --locked
 ```
-*`cargo install` builds from crates.io source and is not covered by offline Minisign signatures or GitHub OIDC SLSA provenance verification.*
+*Warning: The published crates.io package is currently **`v1.0.0`**, not `v1.0.3` or `main`. Use the verified release installers or prebuilt `v1.0.3` archives above for the current release. `cargo install` is also not covered by offline Minisign signatures or GitHub OIDC SLSA provenance verification.*
 
 ### First 5 Minutes (After Prerequisites)
 
@@ -179,6 +181,10 @@ Offline pre-release scanning with **text, JSON, and SARIF 2.1.0** output:
 - **Container images:** `secretguard docker image <TAR>` (offline Docker/OCI layer & history inspection, including deleted layers)
 - **Packages:** `secretguard package scan <FILE>` (npm `.tgz`, Python `.whl`, Java `.jar`)
 - **GitHub Actions:** Use `action.yml` and see [docs/CI_CD_INTEGRATION.md](docs/CI_CD_INTEGRATION.md).
+
+### Experimental & Advanced Features
+- **P2P Team Vault Mesh (`secretguard mesh`):** Experimental encrypted team-secret sharing stored in `.secretguard/mesh.vault` (separate from the primary local vault).
+- **Local TLS Secret Swapper (`secretguard tun`):** Experimental loopback token-replacement workflow.
 
 ### AI Coding Agents & MCP
 Verified integration documentation covers **Cursor**, **Claude Desktop**, and **Devin Desktop** via stdio MCP (`secretguard mcp-server`). See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for exact setup and policy boundaries.
