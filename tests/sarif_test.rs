@@ -396,3 +396,88 @@ fn test_cli_fail_on_none_still_exits_2_on_missing_input() {
         .expect("run secretguard");
     assert_eq!(status.code(), Some(2));
 }
+
+#[test]
+fn test_cli_output_bare_relative_and_absolute_paths_preserve_exit_codes() {
+    let dir = TempDir::new("bare_out");
+    let bin = env!("CARGO_BIN_EXE_secretguard");
+
+    // Clean directory target (no findings -> exit 0)
+    let clean_dir = dir.0.join("clean_dir");
+    fs::create_dir(&clean_dir).unwrap();
+    fs::write(clean_dir.join("hello.txt"), "safe content\n").unwrap();
+
+    // Bare relative filename ("bare.sarif")
+    let st_bare = Command::new(bin)
+        .current_dir(&dir.0)
+        .args([
+            "artifact",
+            "scan",
+            clean_dir.to_str().unwrap(),
+            "--format",
+            "sarif",
+            "--output",
+            "bare.sarif",
+        ])
+        .status()
+        .expect("bare output");
+    assert_eq!(st_bare.code(), Some(0));
+    assert!(dir.0.join("bare.sarif").exists());
+
+    // Explicit relative filename ("./rel.sarif")
+    let st_rel = Command::new(bin)
+        .current_dir(&dir.0)
+        .args([
+            "artifact",
+            "scan",
+            clean_dir.to_str().unwrap(),
+            "--format",
+            "sarif",
+            "--output",
+            "./rel.sarif",
+        ])
+        .status()
+        .expect("rel output");
+    assert_eq!(st_rel.code(), Some(0));
+    assert!(dir.0.join("rel.sarif").exists());
+
+    // Absolute filename with secret finding -> exit 1
+    let leaky_dir = dir.0.join("leaky_dir");
+    fs::create_dir(&leaky_dir).unwrap();
+    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    fs::write(leaky_dir.join("cfg.env"), format!("AWS={}\n", aws)).unwrap();
+    let abs_out = dir.0.join("abs.sarif");
+    let st_abs = Command::new(bin)
+        .args([
+            "artifact",
+            "scan",
+            leaky_dir.to_str().unwrap(),
+            "--format",
+            "sarif",
+            "--output",
+            abs_out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("abs output");
+    assert_eq!(st_abs.code(), Some(1));
+    let content = fs::read_to_string(&abs_out).unwrap();
+    assert!(!content.contains("IOSFODNN7EXAMPLE"));
+    assert!(content.contains("SG001"));
+
+    // Bare relative filename with finding -> exit 1 (not exit 2 from fsync(""))
+    let st_bare_leak = Command::new(bin)
+        .current_dir(&dir.0)
+        .args([
+            "artifact",
+            "scan",
+            leaky_dir.to_str().unwrap(),
+            "--format",
+            "sarif",
+            "--output",
+            "bare_leak.sarif",
+        ])
+        .status()
+        .expect("bare leak output");
+    assert_eq!(st_bare_leak.code(), Some(1));
+    assert!(dir.0.join("bare_leak.sarif").exists());
+}

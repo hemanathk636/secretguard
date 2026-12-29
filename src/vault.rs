@@ -2043,23 +2043,27 @@ pub fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), St
             )
         })?;
 
-        // Propagate parent directory sync errors to guarantee journal commitment
-        if let Some(parent) = target_path.parent() {
-            let dir = fs::File::open(parent).map_err(|e| {
-                format!(
-                    "Failed to open parent directory '{}' for fsync: {}",
-                    parent.display(),
-                    e
-                )
-            })?;
-            dir.sync_all().map_err(|e| {
-                format!(
-                    "Failed to fsync parent directory '{}' after vault replacement: {}",
-                    parent.display(),
-                    e
-                )
-            })?;
-        }
+        // Propagate parent directory sync errors to guarantee journal commitment.
+        // Bare relative filenames (e.g. "report.sarif") return Some("") from Path::parent(),
+        // so normalize empty parents to "." before opening for fsync.
+        let parent = match target_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = fs::File::open(parent).map_err(|e| {
+            format!(
+                "Failed to open parent directory '{}' for fsync: {}",
+                parent.display(),
+                e
+            )
+        })?;
+        dir.sync_all().map_err(|e| {
+            format!(
+                "Failed to fsync parent directory '{}' after vault replacement: {}",
+                parent.display(),
+                e
+            )
+        })?;
         Ok(())
     }
     #[cfg(windows)]
