@@ -565,3 +565,94 @@ fn test_docker_metadata_findings_respect_max_findings_cap() {
         err
     );
 }
+
+#[test]
+fn test_docker_metadata_preserves_exact_rule_ids_multiple_rules_and_sarif_consistency() {
+    use secretguard::patterns::Severity;
+    use secretguard::sarif::{sarif_from_docker_image, FailOnThreshold};
+
+    let engine = SecretGuardEngine::new();
+    let aws_fake = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let gh_fake = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+    let cfg = serde_json::json!({
+        "config": {
+            "Env": [format!("COMBO={} {}", aws_fake, gh_fake)],
+            "Labels": {
+                "com.example.dup": format!("{} {}", aws_fake, aws_fake)
+            }
+        },
+        "history": []
+    })
+    .to_string();
+    let img = build_docker_save_tar(&cfg, &[], &["meta-exact:1"]);
+    let rep = DockerScanner::scan_image_bytes(
+        "meta-exact.tar",
+        &img,
+        ArtifactFormat::Tar,
+        &ArtifactScanLimits::default(),
+        &engine,
+    )
+    .expect("scan metadata image");
+
+    let env_findings: Vec<_> = rep.findings.iter().filter(|f| f.source == "env").collect();
+    assert!(
+        env_findings.len() >= 2,
+        "expected distinct findings for both rules on one Env line, got: {:?}",
+        env_findings
+    );
+    assert!(
+        env_findings
+            .iter()
+            .all(|f| !f.rule_id.starts_with("SG_DOCKER_")),
+        "classified metadata matches must preserve exact rule_id instead of SG_DOCKER_*, got: {:?}",
+        env_findings
+    );
+    let rule_ids: std::collections::HashSet<&str> =
+        env_findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert!(
+        rule_ids.contains("SG001"),
+        "missing SG001 in {:?}",
+        rule_ids
+    );
+    assert!(
+        rule_ids.contains("SG004"),
+        "missing SG004 in {:?}",
+        rule_ids
+    );
+    assert!(
+        env_findings
+            .iter()
+            .any(|f| f.severity == Severity::Critical),
+        "expected Critical severity preserved"
+    );
+
+    // Same-rule duplicates on one Label line must deduplicate to a single finding
+    let label_findings: Vec<_> = rep
+        .findings
+        .iter()
+        .filter(|f| f.entry_path.contains("config.Labels["))
+        .collect();
+    assert_eq!(
+        label_findings.len(),
+        1,
+        "same rule repeated on one line must deduplicate, got: {:?}",
+        label_findings
+    );
+
+    // JSON & SARIF must carry the exact rule IDs and leak zero raw secrets
+    let json = serde_json::to_string(&rep).expect("json");
+    assert!(!json.contains(&aws_fake));
+    assert!(!json.contains(&gh_fake));
+
+    let sarif_log = sarif_from_docker_image(&rep, true);
+    let sarif_json = serde_json::to_string(&sarif_log).expect("sarif json");
+    assert!(sarif_json.contains("SG001"));
+    assert!(sarif_json.contains("SG004"));
+    assert!(!sarif_json.contains(&aws_fake));
+    assert!(!sarif_json.contains(&gh_fake));
+    assert_eq!(
+        FailOnThreshold::Critical.exit_code(rep.findings.iter().map(|f| f.severity)),
+        1,
+        "--fail-on critical must fail on Critical metadata finding"
+    );
+}

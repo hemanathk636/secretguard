@@ -236,6 +236,46 @@ struct MetadataTarget<'a> {
     line: usize,
 }
 
+fn push_or_upgrade_metadata_finding(
+    findings: &mut Vec<DockerImageFinding>,
+    seen: &mut HashSet<(String, String, String, usize)>,
+    budget: &SharedScanBudget,
+    max_findings: usize,
+    finding: DockerImageFinding,
+) -> Result<(), String> {
+    let key = (
+        finding.source.clone(),
+        finding.entry_path.clone(),
+        finding.rule_id.clone(),
+        finding.line,
+    );
+    if seen.insert(key) {
+        let counter = budget.clone_findings();
+        let next = counter.get().saturating_add(1);
+        if next > max_findings {
+            return Err(format!(
+                "Docker image scan exceeded maximum findings limit ({}). Aborting to fail closed.",
+                max_findings
+            ));
+        }
+        counter.set(next);
+        findings.push(finding);
+    } else if let Some(existing) = findings.iter_mut().find(|f| {
+        f.source == finding.source
+            && f.entry_path == finding.entry_path
+            && f.rule_id == finding.rule_id
+            && f.line == finding.line
+    }) {
+        if finding.severity > existing.severity {
+            existing.severity = finding.severity;
+        }
+        if finding.confidence > existing.confidence {
+            existing.confidence = finding.confidence;
+        }
+    }
+    Ok(())
+}
+
 fn scan_metadata_line(
     engine: &SecretGuardEngine,
     text: &str,
@@ -249,44 +289,62 @@ fn scan_metadata_line(
     if !res.has_secret {
         return Ok(());
     }
-    let rule_name = sanitize_display_path(
-        &res.matched_rules
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "Sensitive Credential".to_string()),
-    );
-    let rule_id = format!("SG_DOCKER_{}", target.source.to_ascii_uppercase());
     let safe_path = sanitize_display_path(&target.entry_path);
-    let key = (
-        target.source.to_string(),
-        safe_path.clone(),
-        rule_name.clone(),
-        target.line,
-    );
-    if seen.insert(key) {
-        let counter = budget.clone_findings();
-        let next = counter.get().saturating_add(1);
-        if next > max_findings {
-            return Err(format!(
-                "Docker image scan exceeded maximum findings limit ({}). Aborting to fail closed.",
-                max_findings
-            ));
+    let redacted_snippet = sanitize_display_path(&res.sanitized_text);
+
+    if !res.findings.is_empty() {
+        for fm in &res.findings {
+            let rule_id = sanitize_display_path(&fm.rule_id);
+            let rule_name = sanitize_display_path(&fm.rule_name);
+            push_or_upgrade_metadata_finding(
+                findings,
+                seen,
+                budget,
+                max_findings,
+                DockerImageFinding {
+                    source: target.source.to_string(),
+                    layer_index: target.layer_index,
+                    layer_digest: target.layer_digest.map(|s| s.to_string()),
+                    entry_path: safe_path.clone(),
+                    line: target.line,
+                    rule_id,
+                    rule_name,
+                    severity: fm.severity,
+                    confidence: fm.confidence,
+                    redacted_snippet: redacted_snippet.clone(),
+                    deleted_in_later_layer: false,
+                    deleted_by_layer: None,
+                },
+            )?;
         }
-        counter.set(next);
-        findings.push(DockerImageFinding {
-            source: target.source.to_string(),
-            layer_index: target.layer_index,
-            layer_digest: target.layer_digest.map(|s| s.to_string()),
-            entry_path: safe_path,
-            line: target.line,
-            rule_id,
-            rule_name,
-            severity: Severity::Critical,
-            confidence: Confidence::High,
-            redacted_snippet: sanitize_display_path(&res.sanitized_text),
-            deleted_in_later_layer: false,
-            deleted_by_layer: None,
-        });
+    } else {
+        let rule_name = sanitize_display_path(
+            &res.matched_rules
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Sensitive Credential".to_string()),
+        );
+        let rule_id = format!("SG_DOCKER_{}", target.source.to_ascii_uppercase());
+        push_or_upgrade_metadata_finding(
+            findings,
+            seen,
+            budget,
+            max_findings,
+            DockerImageFinding {
+                source: target.source.to_string(),
+                layer_index: target.layer_index,
+                layer_digest: target.layer_digest.map(|s| s.to_string()),
+                entry_path: safe_path,
+                line: target.line,
+                rule_id,
+                rule_name,
+                severity: Severity::Critical,
+                confidence: Confidence::High,
+                redacted_snippet,
+                deleted_in_later_layer: false,
+                deleted_by_layer: None,
+            },
+        )?;
     }
     Ok(())
 }
