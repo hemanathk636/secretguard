@@ -2911,3 +2911,68 @@ fn test_windows_atomic_replace_handle_based_and_no_acl_policy() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_unix_atomic_replace_rejects_symlinked_parent_and_handles_bare_paths() {
+    use secretguard::vault::atomic_replace_file_with_acl_policy;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("sg_unix_dirfd_{}_{}", std::process::id(), nanos));
+    let real_dir = root.join("real");
+    let link_dir = root.join("sym");
+    fs::create_dir_all(&real_dir).expect("create real dir");
+    symlink(&real_dir, &link_dir).expect("create dir symlink");
+
+    // 1. Symlinked parent directory must be rejected before rename and temp file cleaned up
+    let tmp_sym = link_dir.join(".tmp.sym");
+    let tgt_sym = link_dir.join("out.enc");
+    fs::write(&tmp_sym, "should-not-replace").unwrap();
+    let res = atomic_replace_file_with_acl_policy(&tmp_sym, &tgt_sym, false);
+    assert!(res.is_err(), "symlinked parent must fail closed");
+    assert!(!tmp_sym.exists(), "temp file must be cleaned up on failure");
+    assert!(
+        !real_dir.join("out.enc").exists(),
+        "target must not be created"
+    );
+
+    // 2. Non-existent parent cleans up temp file and fails closed
+    let missing_parent_tgt = root.join("no_such_dir").join("out.enc");
+    let tmp_missing = real_dir.join(".tmp.missing");
+    fs::write(&tmp_missing, "payload").unwrap();
+    let res = atomic_replace_file_with_acl_policy(&tmp_missing, &missing_parent_tgt, false);
+    assert!(res.is_err(), "missing parent must fail closed");
+    assert!(
+        !tmp_missing.exists(),
+        "temp file must be cleaned up on failure"
+    );
+
+    // 3. Same-dir absolute replacement succeeds via pinned dir_fd + renameat
+    let abs_tmp = real_dir.join(".tmp.abs");
+    let abs_tgt = real_dir.join("out.enc");
+    fs::write(&abs_tmp, "v1").unwrap();
+    atomic_replace_file_with_acl_policy(&abs_tmp, &abs_tgt, false).expect("abs replace v1");
+    assert_eq!(fs::read_to_string(&abs_tgt).unwrap(), "v1");
+    assert!(!abs_tmp.exists());
+
+    // 4. Bare relative filename in CWD works cleanly (restore CWD safely)
+    let prev_cwd = std::env::current_dir().expect("get cwd");
+    std::env::set_current_dir(&real_dir).expect("chdir");
+    fs::write(".tmp.bare", "bare-v1").unwrap();
+    let bare_res =
+        atomic_replace_file_with_acl_policy(Path::new(".tmp.bare"), Path::new("bare.sarif"), false);
+    std::env::set_current_dir(&prev_cwd).expect("restore cwd");
+    bare_res.expect("bare replace must succeed");
+    assert_eq!(
+        fs::read_to_string(real_dir.join("bare.sarif")).unwrap(),
+        "bare-v1"
+    );
+    assert!(!real_dir.join(".tmp.bare").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
