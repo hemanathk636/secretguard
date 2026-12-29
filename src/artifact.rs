@@ -39,6 +39,7 @@ pub struct ArtifactScanLimits {
     pub max_entries: usize,
     pub max_depth: usize,
     pub max_compression_ratio: u64,
+    pub max_findings: usize,
 }
 
 impl Default for ArtifactScanLimits {
@@ -50,6 +51,7 @@ impl Default for ArtifactScanLimits {
             max_entries: 10_000,
             max_depth: 3,
             max_compression_ratio: 100,
+            max_findings: 10_000,
         }
     }
 }
@@ -170,11 +172,12 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
-/// Shared uncompressed-byte and entry-count budget across multi-stage scans (e.g., Docker/OCI layers).
+/// Shared uncompressed-byte, entry-count, and findings budget across multi-stage scans (e.g., Docker/OCI layers).
 #[derive(Clone)]
 pub(crate) struct SharedScanBudget {
     bytes_read: Rc<Cell<u64>>,
     entries_seen: Rc<Cell<usize>>,
+    findings_recorded: Rc<Cell<usize>>,
 }
 
 impl SharedScanBudget {
@@ -182,6 +185,7 @@ impl SharedScanBudget {
         Self {
             bytes_read: Rc::new(Cell::new(0)),
             entries_seen: Rc::new(Cell::new(0)),
+            findings_recorded: Rc::new(Cell::new(0)),
         }
     }
 
@@ -191,6 +195,10 @@ impl SharedScanBudget {
 
     pub(crate) fn clone_entries(&self) -> Rc<Cell<usize>> {
         Rc::clone(&self.entries_seen)
+    }
+
+    pub(crate) fn clone_findings(&self) -> Rc<Cell<usize>> {
+        Rc::clone(&self.findings_recorded)
     }
 }
 
@@ -205,6 +213,7 @@ struct ScanState<'a, 'b> {
     seen: HashSet<(String, String, usize)>,
     total_bytes_read: Rc<Cell<u64>>,
     total_entries_seen: Rc<Cell<usize>>,
+    total_findings_recorded: Rc<Cell<usize>>,
     observer: Option<&'b mut EntryObserver<'b>>,
     scan_contents: bool,
 }
@@ -219,6 +228,7 @@ impl<'a, 'b> ScanState<'a, 'b> {
             seen: HashSet::new(),
             total_bytes_read: Rc::new(Cell::new(0)),
             total_entries_seen: Rc::new(Cell::new(0)),
+            total_findings_recorded: Rc::new(Cell::new(0)),
             observer: None,
             scan_contents: true,
         }
@@ -239,20 +249,44 @@ impl<'a, 'b> ScanState<'a, 'b> {
             seen: HashSet::new(),
             total_bytes_read: budget.clone_bytes(),
             total_entries_seen: budget.clone_entries(),
+            total_findings_recorded: budget.clone_findings(),
             observer,
             scan_contents,
         }
     }
 
-    fn record_finding(&mut self, finding: ArtifactFinding) {
+    fn record_finding(&mut self, mut finding: ArtifactFinding) -> Result<(), String> {
+        finding.entry_path = sanitize_display_path(&finding.entry_path);
+        finding.rule_name = sanitize_display_path(&finding.rule_name);
+        finding.redacted_snippet = sanitize_display_path(&finding.redacted_snippet);
         let key = (
             finding.entry_path.clone(),
             finding.rule_id.clone(),
             finding.line,
         );
         if self.seen.insert(key) {
+            let next = self.total_findings_recorded.get().saturating_add(1);
+            if next > self.limits.max_findings {
+                return Err(format!(
+                    "Artifact scan exceeded maximum findings limit ({}). Aborting to fail closed.",
+                    self.limits.max_findings
+                ));
+            }
+            self.total_findings_recorded.set(next);
             self.findings.push(finding);
+        } else if let Some(existing) = self.findings.iter_mut().find(|f| {
+            f.entry_path == finding.entry_path
+                && f.rule_id == finding.rule_id
+                && f.line == finding.line
+        }) {
+            if finding.severity > existing.severity {
+                existing.severity = finding.severity;
+            }
+            if finding.confidence > existing.confidence {
+                existing.confidence = finding.confidence;
+            }
         }
+        Ok(())
     }
 
     fn check_entry_budget(&mut self) -> Result<(), String> {
@@ -360,7 +394,7 @@ impl<'a, 'b> ScanState<'a, 'b> {
                 severity,
                 confidence: Confidence::High,
                 redacted_snippet: "[SENSITIVE_FILE_INCLUDED]".to_string(),
-            });
+            })?;
         }
 
         // 2. Recursive nested archive inspection.
@@ -431,10 +465,10 @@ impl<'a, 'b> ScanState<'a, 'b> {
                 severity: Severity::Critical,
                 confidence: Confidence::High,
                 redacted_snippet: "[REDACTED_PRIVATE_KEY_BLOCK]".to_string(),
-            });
+            })?;
         }
 
-        // 5. Line-by-line detection reusing SecretGuardEngine.
+        // 5. Line-by-line detection reusing SecretGuardEngine, preserving exact rule metadata & severity.
         for (idx, line) in text.lines().enumerate() {
             let line_no = idx + 1;
             if pem_lines.contains(&line_no) {
@@ -442,20 +476,34 @@ impl<'a, 'b> ScanState<'a, 'b> {
             }
             let res = self.engine.scan_and_sanitize(line);
             if res.has_secret {
-                let rule_name = res
-                    .matched_rules
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "Detected Secret".to_string());
-                self.record_finding(ArtifactFinding {
-                    entry_path: display_path.to_string(),
-                    line: line_no,
-                    rule_id: "SG_ART".to_string(),
-                    rule_name,
-                    severity: Severity::High,
-                    confidence: Confidence::High,
-                    redacted_snippet: res.sanitized_text,
-                });
+                if !res.findings.is_empty() {
+                    for fm in &res.findings {
+                        self.record_finding(ArtifactFinding {
+                            entry_path: display_path.to_string(),
+                            line: line_no,
+                            rule_id: fm.rule_id.clone(),
+                            rule_name: fm.rule_name.clone(),
+                            severity: fm.severity,
+                            confidence: fm.confidence,
+                            redacted_snippet: res.sanitized_text.clone(),
+                        })?;
+                    }
+                } else {
+                    let rule_name = res
+                        .matched_rules
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Detected Secret".to_string());
+                    self.record_finding(ArtifactFinding {
+                        entry_path: display_path.to_string(),
+                        line: line_no,
+                        rule_id: "SG_ART".to_string(),
+                        rule_name,
+                        severity: Severity::High,
+                        confidence: Confidence::High,
+                        redacted_snippet: res.sanitized_text,
+                    })?;
+                }
             }
         }
 
@@ -612,7 +660,7 @@ fn scan_zip_reader<R: Read + io::Seek>(
                     severity: Severity::Medium,
                     confidence: Confidence::High,
                     redacted_snippet: "[PATH_REJECTED]".to_string(),
-                });
+                })?;
                 continue;
             }
         };
@@ -679,7 +727,7 @@ fn scan_tar_reader<R: Read>(
                     severity: Severity::Medium,
                     confidence: Confidence::High,
                     redacted_snippet: "[PATH_REJECTED]".to_string(),
-                });
+                })?;
                 continue;
             }
         };
@@ -750,7 +798,7 @@ fn scan_directory_recursive(
                 severity: Severity::Medium,
                 confidence: Confidence::High,
                 redacted_snippet: "[CONTROL_CHAR_PATH]".to_string(),
-            });
+            })?;
             safe
         } else {
             raw_rel
@@ -917,7 +965,7 @@ pub(crate) fn scan_artifact_bytes_with_budget(
     state.stats.findings_count = state.findings.len();
     let clean = state.findings.is_empty();
     Ok(ArtifactScanReport {
-        target: name.to_string(),
+        target: sanitize_display_path(name),
         format,
         status: if clean {
             "clean".to_string()
@@ -975,7 +1023,7 @@ pub fn scan_artifact_path(
         state.stats.findings_count = state.findings.len();
         let clean = state.findings.is_empty();
         return Ok(ArtifactScanReport {
-            target: path.display().to_string(),
+            target: sanitize_display_path(&path.display().to_string()),
             format: ArtifactFormat::Directory,
             status: if clean {
                 "clean".to_string()
@@ -1032,7 +1080,10 @@ impl ArtifactScanner {
             process::exit(0);
         }
         if args[0] != "scan" {
-            eprintln!("Unknown artifact subcommand: '{}'. Expected: scan", args[0]);
+            eprintln!(
+                "Unknown artifact subcommand: '{}'. Expected: scan",
+                sanitize_display_path(&args[0])
+            );
             process::exit(2);
         }
         let opts = match crate::sarif::parse_scan_cli_options(&args[1..], USAGE) {
@@ -1086,7 +1137,10 @@ impl ArtifactScanner {
                 let content = match rendered {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("❌ Failed to serialize report: {}", e);
+                        eprintln!(
+                            "❌ Failed to serialize report: {}",
+                            sanitize_display_path(&e.to_string())
+                        );
                         process::exit(2);
                     }
                 };

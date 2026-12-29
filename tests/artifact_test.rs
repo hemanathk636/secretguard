@@ -577,3 +577,111 @@ fn test_zip_symlink_and_special_unix_mode_skipped() {
     assert_eq!(report.stats.symlinks_skipped, 2);
     assert_eq!(report.stats.entries_scanned, 1);
 }
+
+#[test]
+fn test_preserves_exact_rule_id_severity_and_multiple_rules_on_one_line() {
+    let engine = SecretGuardEngine::new();
+    let limits = ArtifactScanLimits::default();
+    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let gh = format!("{}_{}", "ghp", "1234567890abcdefghijklmnopqrstuvwxyz");
+    let line = format!("AWS={} GH={}\n", aws, gh);
+    let bytes = build_zip(&[("app/config.env", line.as_bytes())]);
+
+    let report = scan_artifact_bytes("multi.zip", &bytes, ArtifactFormat::Zip, &limits, &engine)
+        .expect("scan ok");
+    assert!(!report.clean);
+    assert!(
+        report.findings.len() >= 2,
+        "expected both rules preserved on single line, got: {:?}",
+        report.findings
+    );
+
+    let aws_finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "SG001")
+        .expect("expected SG001 preserved (not collapsed to SG_ART)");
+    assert_eq!(aws_finding.severity, secretguard::Severity::Critical);
+    assert!(!aws_finding.redacted_snippet.contains(&aws));
+
+    let gh_finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "SG004")
+        .expect("expected SG004 preserved (not dropped on same line)");
+    assert_eq!(gh_finding.severity, secretguard::Severity::Critical);
+    assert!(!gh_finding.redacted_snippet.contains(&gh));
+}
+
+#[test]
+fn test_fail_on_critical_blocks_critical_line_level_secret_via_cli() {
+    let tmp = TempDirGuard::new("artifact-crit-gate");
+    let zip_path = tmp.0.join("crit.zip");
+    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let bytes = build_zip(&[(
+        "config.env",
+        format!("AWS_ACCESS_KEY_ID={}\n", aws).as_bytes(),
+    )]);
+    std::fs::write(&zip_path, bytes).expect("write zip");
+
+    let bin = env!("CARGO_BIN_EXE_secretguard");
+    let status = std::process::Command::new(bin)
+        .args([
+            "artifact",
+            "scan",
+            zip_path.to_str().unwrap(),
+            "--format",
+            "sarif",
+            "--fail-on",
+            "critical",
+        ])
+        .status()
+        .expect("run secretguard");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "--fail-on critical must block Critical line-level secrets (exit 1)"
+    );
+}
+
+#[test]
+fn test_max_findings_cap_fails_closed() {
+    let engine = SecretGuardEngine::new();
+    let limits = ArtifactScanLimits {
+        max_findings: 2,
+        ..ArtifactScanLimits::default()
+    };
+    let aws1 = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws2 = format!("{}{}", "AKIA", "1234567890ABCDEF");
+    let aws3 = format!("{}{}", "AKIA", "ZZZZZZZZZZZZZZZZ");
+    let body = format!("A={}\nB={}\nC={}\n", aws1, aws2, aws3);
+    let bytes = build_zip(&[("many.env", body.as_bytes())]);
+
+    let err = scan_artifact_bytes("many.zip", &bytes, ArtifactFormat::Zip, &limits, &engine)
+        .expect_err("exceeding max_findings must fail closed");
+    assert!(
+        err.contains("maximum findings limit"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_json_sanitizes_bidi_in_target_and_entry_path() {
+    let engine = SecretGuardEngine::new();
+    let limits = ArtifactScanLimits::default();
+    let bidi_name = "dir/evil\u{202E}gpj.txt";
+    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let bytes = build_zip(&[(bidi_name, format!("KEY={}\n", aws).as_bytes())]);
+    let report = scan_artifact_bytes(
+        "target\u{202E}.zip",
+        &bytes,
+        ArtifactFormat::Zip,
+        &limits,
+        &engine,
+    )
+    .expect("scan ok");
+    let json = serde_json::to_string(&report).expect("serialize");
+    assert!(!json.contains('\u{202E}'));
+    assert!(json.contains("\\u{202E}") || json.contains("\\\\u{202E}"));
+}
