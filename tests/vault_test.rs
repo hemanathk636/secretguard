@@ -2864,7 +2864,7 @@ fn test_windows_atomic_replace_handle_based_and_no_acl_policy() {
     fs::create_dir_all(&dir).expect("create temp dir");
     let target = dir.join("output.sarif");
 
-    // 1. First-time creation via FileRenameInfoEx + RootDirectory handle
+    // 1. First-time creation via FileRenameInfoEx with RootDirectory = NULL and anchored ancestor handles
     let tmp1 = dir.join(".tmp.1");
     fs::write(&tmp1, "first").unwrap();
     atomic_replace_file_with_acl_policy(&tmp1, &target, false).expect("first replace");
