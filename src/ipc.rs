@@ -43,6 +43,21 @@ pub const IPC_AUTH_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 const IPC_WORKER_POOL_SIZE: usize = 16;
 /// Fixed bounded queue capacity for pending accepted IPC connections
 const IPC_QUEUE_CAPACITY: usize = 16;
+/// Short absolute deadline for busy-rejection responses written on the accept loop
+const IPC_REJECT_WRITE_TIMEOUT_MS: u64 = 100;
+/// Fallback valid JSON error frame emitted if serde_json serialization ever fails
+const IPC_SERIALIZATION_ERROR_FRAME: &str =
+    "{\"Error\":{\"code\":-32603,\"message\":\"Internal IPC response serialization failed.\"}}\n";
+
+fn serialize_ipc_frame(msg: &IpcMessage) -> String {
+    match serde_json::to_string(msg) {
+        Ok(mut json) => {
+            json.push('\n');
+            json
+        }
+        Err(_) => IPC_SERIALIZATION_ERROR_FRAME.to_string(),
+    }
+}
 
 /// IPC Message payload exchange
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1066,7 +1081,7 @@ fn process_tcp_stream(server: &IpcServer, stream: TcpStream) {
 /// accounting, and safe non-blocking rejection when capacity is exceeded.
 fn run_bounded_ipc_pool<S, I, F>(server: &IpcServer, incoming: I, handler: F)
 where
-    S: Read + Write + Send,
+    S: Read + DeadlineWrite + Send,
     I: Iterator<Item = S>,
     F: Fn(&IpcServer, S) + Sync,
 {
@@ -1079,7 +1094,7 @@ fn run_bounded_ipc_pool_with_ready<S, I, F>(
     handler: F,
     ready: Option<mpsc::SyncSender<()>>,
 ) where
-    S: Read + Write + Send,
+    S: Read + DeadlineWrite + Send,
     I: Iterator<Item = S>,
     F: Fn(&IpcServer, S) + Sync,
 {
@@ -1148,10 +1163,10 @@ fn run_bounded_ipc_pool_with_ready<S, I, F>(
                     code: -32000,
                     message: "Server busy: IPC worker pool capacity exceeded.".to_string(),
                 };
-                if let Ok(json) = serde_json::to_string(&err_msg) {
-                    let _ = writeln!(rejected, "{}", json);
-                    let _ = rejected.flush();
-                }
+                let frame = serialize_ipc_frame(&err_msg);
+                let reject_deadline =
+                    Instant::now() + Duration::from_millis(IPC_REJECT_WRITE_TIMEOUT_MS);
+                let _ = write_all_with_deadline(&mut rejected, frame.as_bytes(), reject_deadline);
             }
         }
         drop(tx);
@@ -1174,8 +1189,10 @@ impl DeadlineRead for std::os::unix::net::UnixStream {
     fn wait_and_read(&mut self, buf: &mut [u8], remaining: Duration) -> std::io::Result<usize> {
         use std::os::unix::io::AsRawFd;
 
-        // macOS XNU can reject SO_RCVTIMEO via setsockopt with EINVAL (os error 22) on Unix
-        // domain sockets; use non-blocking poll(2) + read(2) for deterministic deadlines.
+        // Socket-state contract: UnixStream is intentionally kept in non-blocking mode for the
+        // entire lifetime of the connection after entering DeadlineRead/DeadlineWrite. macOS XNU
+        // can reject SO_RCVTIMEO/SO_SNDTIMEO via setsockopt with EINVAL (os error 22) on Unix domain
+        // sockets; poll(2) + non-blocking read/write enforces deterministic absolute deadlines.
         self.set_nonblocking(true)?;
         let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
         let mut pfd = libc::pollfd {
@@ -1194,6 +1211,12 @@ impl DeadlineRead for std::os::unix::net::UnixStream {
                 "IPC request deadline exceeded",
             ));
         }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "IPC socket descriptor invalid",
+            ));
+        }
         match self.read(buf) {
             Ok(n) => Ok(n),
             Err(e) if e.kind() == ErrorKind::WouldBlock => Err(std::io::Error::new(
@@ -1203,6 +1226,115 @@ impl DeadlineRead for std::os::unix::net::UnixStream {
             Err(e) => Err(e),
         }
     }
+}
+
+trait DeadlineWrite: Write {
+    fn wait_and_write(&mut self, buf: &[u8], remaining: Duration) -> std::io::Result<usize>;
+}
+
+impl DeadlineWrite for TcpStream {
+    fn wait_and_write(&mut self, buf: &[u8], remaining: Duration) -> std::io::Result<usize> {
+        self.set_write_timeout(Some(remaining))?;
+        self.write(buf)
+    }
+}
+
+#[cfg(unix)]
+impl DeadlineWrite for std::os::unix::net::UnixStream {
+    fn wait_and_write(&mut self, buf: &[u8], remaining: Duration) -> std::io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+
+        // Socket-state contract: keep UnixStream non-blocking and drive writes via poll(POLLOUT)
+        // so partial writes, backpressure, and disconnects respect the absolute deadline on both
+        // Linux and macOS (avoiding XNU SO_SNDTIMEO EINVAL and silent WouldBlock truncation).
+        self.set_nonblocking(true)?;
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: self.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+
+        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC write deadline exceeded",
+            ));
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "IPC socket descriptor invalid",
+            ));
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+            && (pfd.revents & libc::POLLOUT) == 0
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "IPC peer disconnected",
+            ));
+        }
+        match self.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Err(std::io::Error::new(
+                ErrorKind::Interrupted,
+                "Spurious poll wakeup",
+            )),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Writes an entire IPC frame while enforcing a single absolute `deadline` that is never reset
+/// on partial writes, spurious `WouldBlock`, or `EINTR` wakeups.
+fn write_all_with_deadline<W: DeadlineWrite>(
+    writer: &mut W,
+    data: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC write deadline exceeded",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC write deadline exceeded",
+            ));
+        }
+
+        match writer.wait_and_write(&data[written..], remaining) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "Failed to write complete IPC frame",
+                ));
+            }
+            Ok(n) => {
+                written += n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "IPC write deadline exceeded",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -1307,7 +1439,7 @@ fn read_bounded_ipc_line_with_deadline<R: DeadlineRead>(
 }
 
 /// Handles a single IPC client stream with bounded request size, absolute deadline, and explicit error responses.
-fn handle_ipc_stream<S: DeadlineRead + Write>(
+fn handle_ipc_stream<S: DeadlineRead + DeadlineWrite>(
     server: &IpcServer,
     mut stream: S,
     peer_pid: Option<u32>,
@@ -1322,9 +1454,8 @@ fn handle_ipc_stream<S: DeadlineRead + Write>(
                     message: "Invalid IPC JSON request.".to_string(),
                 },
             };
-            let resp_json = serde_json::to_string(&resp_msg).unwrap_or_default();
-            let _ = writeln!(stream, "{}", resp_json);
-            let _ = stream.flush();
+            let frame = serialize_ipc_frame(&resp_msg);
+            let _ = write_all_with_deadline(&mut stream, frame.as_bytes(), deadline);
         }
         Ok(None) => {}
         Err(e) => {
@@ -1332,9 +1463,17 @@ fn handle_ipc_stream<S: DeadlineRead + Write>(
                 code: -32600,
                 message: format!("IPC request rejected: {}", e),
             };
-            let resp_json = serde_json::to_string(&resp_msg).unwrap_or_default();
-            let _ = writeln!(stream, "{}", resp_json);
-            let _ = stream.flush();
+            let frame = serialize_ipc_frame(&resp_msg);
+            // If reading failed because the request deadline expired, allow a short strictly bounded
+            // window (IPC_REJECT_WRITE_TIMEOUT_MS) to deliver the -32600 error frame instead of
+            // silently dropping it.
+            let now = Instant::now();
+            let err_deadline = if now >= deadline {
+                now + Duration::from_millis(IPC_REJECT_WRITE_TIMEOUT_MS)
+            } else {
+                deadline
+            };
+            let _ = write_all_with_deadline(&mut stream, frame.as_bytes(), err_deadline);
         }
     }
 }
@@ -1584,16 +1723,17 @@ fn get_unix_domain_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u
     None
 }
 
-fn exchange_ipc_message<S: Read + Write + DeadlineRead>(
+fn exchange_ipc_message<S: Read + DeadlineRead + DeadlineWrite>(
     stream: &mut S,
     msg: &IpcMessage,
     timeout: Duration,
 ) -> Result<IpcMessage, String> {
-    let json_req = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-    writeln!(stream, "{}", json_req).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
     let deadline = Instant::now() + timeout;
+    let mut frame = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    frame.push('\n');
+    write_all_with_deadline(stream, frame.as_bytes(), deadline)
+        .map_err(|e| format!("Failed to write IPC request: {}", e))?;
+
     let line = read_bounded_ipc_line_with_deadline(stream, MAX_IPC_REQUEST_BYTES, deadline)
         .map_err(|e| format!("Failed to read IPC response: {}", e))?
         .ok_or_else(|| "Empty IPC response".to_string())?;
@@ -2699,5 +2839,231 @@ mod tests {
             elapsed
         );
         let _ = server_handle.join();
+    }
+
+    struct MockDeadlineWriter {
+        script: std::collections::VecDeque<std::io::Result<usize>>,
+        written: Vec<u8>,
+        flushed: bool,
+        delay: Duration,
+    }
+
+    impl Write for MockDeadlineWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            match self.script.pop_front() {
+                Some(Ok(n)) => {
+                    let take = n.min(buf.len());
+                    self.written.extend_from_slice(&buf[..take]);
+                    Ok(take)
+                }
+                Some(Err(e)) => Err(e),
+                None => {
+                    self.written.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed = true;
+            Ok(())
+        }
+    }
+
+    impl DeadlineWrite for MockDeadlineWriter {
+        fn wait_and_write(&mut self, buf: &[u8], _remaining: Duration) -> std::io::Result<usize> {
+            self.write(buf)
+        }
+    }
+
+    #[test]
+    fn test_serialize_ipc_frame_fallback_is_valid_json_error() {
+        let parsed: IpcMessage =
+            serde_json::from_str(IPC_SERIALIZATION_ERROR_FRAME.trim()).expect("valid error frame");
+        match parsed {
+            IpcMessage::Error { code, message } => {
+                assert_eq!(code, -32603);
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected Error variant, got {:?}", other),
+        }
+        assert!(IPC_SERIALIZATION_ERROR_FRAME.ends_with('\n'));
+    }
+
+    #[test]
+    fn test_write_all_with_deadline_partial_interrupted_and_errors() {
+        use std::collections::VecDeque;
+
+        // Partial writes + Interrupted + WouldBlock recovery
+        let mut mock = MockDeadlineWriter {
+            script: VecDeque::from([
+                Ok(2),
+                Err(std::io::Error::new(ErrorKind::Interrupted, "eintr")),
+                Ok(3),
+                Err(std::io::Error::new(ErrorKind::Interrupted, "spurious")),
+                Ok(100),
+            ]),
+            written: Vec::new(),
+            flushed: false,
+            delay: Duration::ZERO,
+        };
+        let payload = b"{\"ok\":true}\n";
+        write_all_with_deadline(&mut mock, payload, Instant::now() + Duration::from_secs(2))
+            .expect("partial + interrupted writes must assemble full frame");
+        assert_eq!(mock.written, payload);
+        assert!(mock.flushed);
+
+        // Zero-byte write must return WriteZero
+        let mut zero = MockDeadlineWriter {
+            script: VecDeque::from([Ok(0)]),
+            written: Vec::new(),
+            flushed: false,
+            delay: Duration::ZERO,
+        };
+        let err =
+            write_all_with_deadline(&mut zero, b"abc\n", Instant::now() + Duration::from_secs(1))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+
+        // BrokenPipe must propagate immediately
+        let mut pipe = MockDeadlineWriter {
+            script: VecDeque::from([Err(std::io::Error::new(ErrorKind::BrokenPipe, "gone"))]),
+            written: Vec::new(),
+            flushed: false,
+            delay: Duration::ZERO,
+        };
+        let err =
+            write_all_with_deadline(&mut pipe, b"abc\n", Instant::now() + Duration::from_secs(1))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+
+        // Trickle writes must still expire at the single absolute deadline
+        let mut trickle = MockDeadlineWriter {
+            script: (0..20).map(|_| Ok(1)).collect(),
+            written: Vec::new(),
+            flushed: false,
+            delay: Duration::from_millis(40),
+        };
+        let err = write_all_with_deadline(
+            &mut trickle,
+            b"0123456789abcdefghij\n",
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(trickle.written.len() < 21);
+
+        // WouldBlock from underlying writer maps to TimedOut
+        let mut wb = MockDeadlineWriter {
+            script: VecDeque::from([Err(std::io::Error::new(ErrorKind::WouldBlock, "full"))]),
+            written: Vec::new(),
+            flushed: false,
+            delay: Duration::ZERO,
+        };
+        let err =
+            write_all_with_deadline(&mut wb, b"abc\n", Instant::now() + Duration::from_secs(1))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uds_large_response_with_delayed_reader_and_stalled_peer_isolation() {
+        use std::os::unix::net::UnixStream;
+
+        // 1. Large 512 KiB response over non-blocking UDS with delayed reader
+        let (mut writer, mut reader) = UnixStream::pair().expect("UnixStream::pair");
+        writer.set_nonblocking(true).expect("set_nonblocking");
+        let payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| b'a' + (i % 26) as u8)
+            .chain(std::iter::once(b'\n'))
+            .collect();
+        let payload_len = payload.len();
+
+        let writer_handle = std::thread::spawn(move || {
+            write_all_with_deadline(
+                &mut writer,
+                &payload,
+                Instant::now() + Duration::from_secs(5),
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(150));
+        let mut received = Vec::with_capacity(payload_len);
+        reader
+            .read_to_end(&mut received)
+            .expect("read complete payload");
+        writer_handle
+            .join()
+            .expect("join writer")
+            .expect("write_all_with_deadline succeeded");
+        assert_eq!(received.len(), payload_len);
+        assert_eq!(received.last(), Some(&b'\n'));
+
+        // 2. Stalled non-reading peer times out cleanly while a sibling peer completes immediately
+        let (mut stalled_w, _stalled_r) = UnixStream::pair().expect("stalled pair");
+        stalled_w.set_nonblocking(true).expect("set_nonblocking");
+        let big = vec![b'x'; 2 * 1024 * 1024];
+        let stalled_thread = std::thread::spawn(move || {
+            let start = Instant::now();
+            let res = write_all_with_deadline(
+                &mut stalled_w,
+                &big,
+                start + Duration::from_millis(IPC_REJECT_WRITE_TIMEOUT_MS),
+            );
+            (res, start.elapsed())
+        });
+
+        let (mut fast_w, mut fast_r) = UnixStream::pair().expect("fast pair");
+        fast_w.set_nonblocking(true).expect("set_nonblocking");
+        write_all_with_deadline(
+            &mut fast_w,
+            b"fast\n",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("fast sibling must succeed");
+        drop(fast_w);
+        let mut fast_buf = String::new();
+        fast_r.read_to_string(&mut fast_buf).expect("read fast");
+        assert_eq!(fast_buf, "fast\n");
+
+        let (stalled_res, elapsed) = stalled_thread.join().expect("join stalled");
+        assert_eq!(stalled_res.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled write took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn test_tcp_exchange_shares_single_total_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(600));
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let req = IpcMessage::Error {
+            code: -1,
+            message: "ping".to_string(),
+        };
+        let start = Instant::now();
+        let res = exchange_ipc_message(&mut client, &req, Duration::from_millis(250));
+        let elapsed = start.elapsed();
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "shared deadline should expire near 250ms, elapsed: {:?}",
+            elapsed
+        );
+        let _ = server.join();
     }
 }
