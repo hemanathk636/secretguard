@@ -77,6 +77,13 @@ else
   esac
 
   RELEASE_BASE="${SECRETGUARD_RELEASE_BASE_URL:-https://github.com/${EXPECTED_REPO}/releases/download}"
+  case "$RELEASE_BASE" in
+    https://*) ;;
+    *)
+      echo "::error::Release base URL must use https://; failing closed." >&2
+      exit 1
+      ;;
+  esac
   RELEASE_URL="${RELEASE_BASE}/${VERSION}"
   DOWNLOAD_FILE="${WORK_DIR}/${TARBALL}"
   CHECKSUM_FILE="${WORK_DIR}/${TARBALL}.sha256"
@@ -87,12 +94,12 @@ else
     exit 1
   fi
 
-  HTTP_CODE="$(curl -sS -L -w '%{http_code}' -o "$DOWNLOAD_FILE" "${RELEASE_URL}/${TARBALL}" 2>"$CURL_ERR" || echo "000")"
+  HTTP_CODE="$(curl -sS -L --proto '=https' --proto-redir '=https' --tlsv1.2 -w '%{http_code}' -o "$DOWNLOAD_FILE" "${RELEASE_URL}/${TARBALL}" 2>"$CURL_ERR" || echo "000")"
   if [ "$HTTP_CODE" != "200" ]; then
     echo "::error::Failed to download release archive ${TARBALL} (HTTP ${HTTP_CODE}); failing closed (silent fallback prohibited)." >&2
     exit 1
   else
-    CS_CODE="$(curl -sS -L -w '%{http_code}' -o "$CHECKSUM_FILE" "${RELEASE_URL}/${TARBALL}.sha256" 2>"$CURL_ERR" || echo "000")"
+    CS_CODE="$(curl -sS -L --proto '=https' --proto-redir '=https' --tlsv1.2 -w '%{http_code}' -o "$CHECKSUM_FILE" "${RELEASE_URL}/${TARBALL}.sha256" 2>"$CURL_ERR" || echo "000")"
     if [ "$CS_CODE" != "200" ] || [ ! -s "$CHECKSUM_FILE" ]; then
       echo "::error::Missing or unavailable SHA-256 checksum file (HTTP ${CS_CODE}); failing closed."
       exit 1
