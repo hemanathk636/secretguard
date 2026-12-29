@@ -109,14 +109,33 @@ write_mock_curl() {
 #!/usr/bin/env bash
 out=""
 url=""
+saw_proto=0
+saw_proto_redir=0
+saw_tls12=0
 while [ \$# -gt 0 ]; do
   case "\$1" in
     -o) out="\$2"; shift 2 ;;
     -w) shift 2 ;;
+    --proto)
+      [ "\$2" = "=https" ] && saw_proto=1
+      shift 2
+      ;;
+    --proto-redir)
+      [ "\$2" = "=https" ] && saw_proto_redir=1
+      shift 2
+      ;;
+    --tlsv1.2)
+      saw_tls12=1
+      shift
+      ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
   esac
 done
+if [ "\$saw_proto" -ne 1 ] || [ "\$saw_proto_redir" -ne 1 ] || [ "\$saw_tls12" -ne 1 ]; then
+  echo "mock curl missing required --proto '=https' --proto-redir '=https' --tlsv1.2" >&2
+  exit 99
+fi
 if [[ "\$url" == *.sha256 ]]; then
   if [ -n "$cs_src" ] && [ -f "$cs_src" ]; then
     cp "$cs_src" "\$out"
@@ -308,5 +327,15 @@ case_explicit_source() {
 }
 run_case "explicit_build_from_source" 0 case_explicit_source
 [ -f "${TEST_ROOT}/case_explicit_build_from_source/cargo_called" ] || exit 1
+
+# 12. Non-HTTPS release base URL -> fail closed before download, NO fallback
+case_http_base_url() {
+  export SECRETGUARD_RELEASE_BASE_URL="http://127.0.0.1:9/unused"
+  write_mock_curl 200 "${FIXTURE_DIR}/${TARBALL}" 200 "${FIXTURE_DIR}/${TARBALL}.sha256"
+  write_mock_gh_strict "hemanathk636/secretguard" "refs/tags/v1.0.0" 0
+}
+run_case "http_base_url_rejected" 1 case_http_base_url
+unset SECRETGUARD_RELEASE_BASE_URL
+[ ! -f "${TEST_ROOT}/case_http_base_url_rejected/cargo_called" ] || exit 1
 
 echo "ALL_ACTION_INTEGRITY_TESTS_PASSED"
