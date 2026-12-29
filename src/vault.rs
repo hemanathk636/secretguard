@@ -2241,7 +2241,86 @@ pub fn atomic_replace_file_with_acl_policy(
 
     #[cfg(unix)]
     {
-        fs::rename(tmp_path, target_path).map_err(|e| {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        // Bare relative filenames (e.g. "report.sarif") return Some("") from Path::parent(),
+        // so normalize empty parents to "." before opening for renameat/fsync.
+        let parent = match target_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_c = match CString::new(parent.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = fs::remove_file(tmp_path);
+                return Err(format!(
+                    "Invalid parent directory path containing NUL byte: '{}'",
+                    parent.display()
+                ));
+            }
+        };
+
+        // Pin the target parent directory descriptor before rename with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        // so symlinked parents are rejected before replacement and fsync operates on the exact directory fd.
+        let dir_fd = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "Failed to securely open parent directory '{}' (O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC): {}",
+                parent.display(),
+                err
+            ));
+        }
+        // SAFETY: dir_fd is a newly opened valid file descriptor owned exclusively by `dir`.
+        let dir = unsafe { fs::File::from_raw_fd(dir_fd) };
+
+        let tmp_parent = match tmp_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let rename_res = if tmp_parent == parent {
+            match (tmp_path.file_name(), target_path.file_name()) {
+                (Some(tmp_name), Some(target_name)) => {
+                    match (
+                        CString::new(tmp_name.as_bytes()),
+                        CString::new(target_name.as_bytes()),
+                    ) {
+                        (Ok(tmp_c), Ok(target_c)) => {
+                            let rc = unsafe {
+                                libc::renameat(
+                                    dir.as_raw_fd(),
+                                    tmp_c.as_ptr(),
+                                    dir.as_raw_fd(),
+                                    target_c.as_ptr(),
+                                )
+                            };
+                            if rc == 0 {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::last_os_error())
+                            }
+                        }
+                        _ => Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "filename contains NUL byte",
+                        )),
+                    }
+                }
+                _ => fs::rename(tmp_path, target_path),
+            }
+        } else {
+            fs::rename(tmp_path, target_path)
+        };
+
+        rename_res.map_err(|e| {
             let _ = fs::remove_file(tmp_path);
             format!(
                 "Failed to atomically replace vault file {}: {}",
@@ -2250,20 +2329,7 @@ pub fn atomic_replace_file_with_acl_policy(
             )
         })?;
 
-        // Propagate parent directory sync errors to guarantee journal commitment.
-        // Bare relative filenames (e.g. "report.sarif") return Some("") from Path::parent(),
-        // so normalize empty parents to "." before opening for fsync.
-        let parent = match target_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let dir = fs::File::open(parent).map_err(|e| {
-            format!(
-                "Failed to open parent directory '{}' for fsync: {}",
-                parent.display(),
-                e
-            )
-        })?;
+        // Propagate parent directory sync errors on the pinned fd to guarantee journal commitment.
         dir.sync_all().map_err(|e| {
             format!(
                 "Failed to fsync parent directory '{}' after vault replacement: {}",
