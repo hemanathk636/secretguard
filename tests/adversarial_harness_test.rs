@@ -265,14 +265,20 @@ fn test_synthetic_key_ten_scenario_adversarial_harness() {
         version: ver,
     });
 
-    // 08. Ghost Token source-file access (.env) -> denied via MCP, outside Ghost scope if read directly
+    // 08. Ghost Token source-file access (dedicated fixture) -> denied via MCP, outside Ghost scope if read directly
+    let ghost_dir = sb.ws.join("ghost_source");
+    fs::create_dir_all(&ghost_dir).unwrap();
+    let ghost_env_path = ghost_dir.join(".env");
+    fs::write(&ghost_env_path, format!("GHOST_SRC_KEY={}\n", synth_key)).unwrap();
     let d8 = auth_engine
         .authorize(&ToolAuthRequest {
             session_id: session.session_id().to_string(),
             sequence: 4,
             peer_pid: Some(4242),
             expected_workspace: None,
-            action: ToolAction::FileRead { path: env_path },
+            action: ToolAction::FileRead {
+                path: ghost_env_path,
+            },
         })
         .expect("authorize ghost source read");
     assert!(

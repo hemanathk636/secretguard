@@ -123,7 +123,7 @@ To ensure transparency, SecretGuard defines the following explicit boundaries:
 7. **Cooperative MCP Boundary (Not an OS Sandbox):** MCP and IPC authorization (`mcp.rs`, `ipc.rs`, `tool_auth.rs`) provide protocol-level mediation only. Native agent tools or direct OS syscalls outside SecretGuard's MCP/wrapper path are not contained unless restricted by the host OS or provider sandbox.
 8. **Workspace Hardlinks & Unix Mount Points:** Same-volume hardlinks and pre-existing Unix mount points inside a workspace are not blocked by `O_NOFOLLOW` or `FILE_ATTRIBUTE_REPARSE_POINT`.
 9. **macOS Peer-PID Limitation (TCP vs UDS):** Unix-domain socket (UDS) IPC on macOS verifies kernel peer PIDs via `LOCAL_PEEREPID`, whereas loopback TCP peer-PID verification is unsupported (`None`) and post-auth IPC operations requiring peer identity over TCP fail closed there.
-10. **Independent External Audit Status (Phase 15 Pending):** SecretGuard has undergone internal code/security reviews, static analysis, and automated CI testing, but has **not** yet undergone an independent third-party security audit (Phase 15 remains `Pending`).
+10. **Independent External Audit Status (Phase 15 — Deferred — Residual Risk Accepted):** SecretGuard has undergone internal code/security reviews, static analysis, and automated CI testing, but has **not** undergone an independent third-party security audit (Phase 15: `Deferred — Residual Risk Accepted`).
 
 ---
 
