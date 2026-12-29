@@ -242,16 +242,19 @@ fn scan_metadata_line(
     target: MetadataTarget<'_>,
     findings: &mut Vec<DockerImageFinding>,
     seen: &mut HashSet<(String, String, String, usize)>,
-) {
+    budget: &SharedScanBudget,
+    max_findings: usize,
+) -> Result<(), String> {
     let res = engine.scan_and_sanitize(text);
     if !res.has_secret {
-        return;
+        return Ok(());
     }
-    let rule_name = res
-        .matched_rules
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "Sensitive Credential".to_string());
+    let rule_name = sanitize_display_path(
+        &res.matched_rules
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Sensitive Credential".to_string()),
+    );
     let rule_id = format!("SG_DOCKER_{}", target.source.to_ascii_uppercase());
     let safe_path = sanitize_display_path(&target.entry_path);
     let key = (
@@ -261,6 +264,15 @@ fn scan_metadata_line(
         target.line,
     );
     if seen.insert(key) {
+        let counter = budget.clone_findings();
+        let next = counter.get().saturating_add(1);
+        if next > max_findings {
+            return Err(format!(
+                "Docker image scan exceeded maximum findings limit ({}). Aborting to fail closed.",
+                max_findings
+            ));
+        }
+        counter.set(next);
         findings.push(DockerImageFinding {
             source: target.source.to_string(),
             layer_index: target.layer_index,
@@ -276,6 +288,7 @@ fn scan_metadata_line(
             deleted_by_layer: None,
         });
     }
+    Ok(())
 }
 
 pub struct DockerScanner;
@@ -502,7 +515,9 @@ impl DockerScanner {
                         },
                         &mut findings,
                         &mut seen_meta,
-                    );
+                        &budget,
+                        limits.max_findings,
+                    )?;
                 }
             }
             if let Some(ref labels) = runtime.labels {
@@ -522,7 +537,9 @@ impl DockerScanner {
                         },
                         &mut findings,
                         &mut seen_meta,
-                    );
+                        &budget,
+                        limits.max_findings,
+                    )?;
                 }
             }
             if let Some(ref cmd) = runtime.cmd {
@@ -539,7 +556,9 @@ impl DockerScanner {
                     },
                     &mut findings,
                     &mut seen_meta,
-                );
+                    &budget,
+                    limits.max_findings,
+                )?;
             }
             if let Some(ref ep) = runtime.entrypoint {
                 let joined = ep.join(" ");
@@ -555,7 +574,9 @@ impl DockerScanner {
                     },
                     &mut findings,
                     &mut seen_meta,
-                );
+                    &budget,
+                    limits.max_findings,
+                )?;
             }
         }
 
@@ -586,7 +607,9 @@ impl DockerScanner {
                     },
                     &mut findings,
                     &mut seen_meta,
-                );
+                    &budget,
+                    limits.max_findings,
+                )?;
             }
         }
 
@@ -755,7 +778,7 @@ impl DockerScanner {
                             out.push_str(&format!(
                                 "\n   ⚠️  [{:?}] {} ({} | {}:{}) — {}{}",
                                 f.severity,
-                                f.rule_name,
+                                sanitize_display_path(&f.rule_name),
                                 layer_tag,
                                 sanitize_display_path(&f.entry_path),
                                 f.line,

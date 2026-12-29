@@ -533,3 +533,35 @@ fn test_docker_image_sanitizes_control_chars_in_repo_tags_and_label_keys() {
     );
     assert!(!json.contains('\u{009B}'));
 }
+
+#[test]
+fn test_docker_metadata_findings_respect_max_findings_cap() {
+    let engine = SecretGuardEngine::new();
+    let aws1 = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws2 = format!("{}{}", "AKIA", "1234567890ABCDEF");
+    let aws3 = format!("{}{}", "AKIA", "ZZZZZZZZZZZZZZZZ");
+    let cfg = serde_json::json!({
+        "config": {
+            "Env": [
+                format!("A={}", aws1),
+                format!("B={}", aws2),
+                format!("C={}", aws3)
+            ]
+        },
+        "history": []
+    })
+    .to_string();
+    let img = build_docker_save_tar(&cfg, &[], &["cap:1"]);
+    let tight = ArtifactScanLimits {
+        max_findings: 2,
+        ..ArtifactScanLimits::default()
+    };
+    let err =
+        DockerScanner::scan_image_bytes("cap.tar", &img, ArtifactFormat::Tar, &tight, &engine)
+            .expect_err("exceeding max_findings in Docker metadata must fail closed");
+    assert!(
+        err.contains("maximum findings limit"),
+        "expected max_findings error, got: {}",
+        err
+    );
+}

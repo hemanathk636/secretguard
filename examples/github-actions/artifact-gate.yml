@@ -31,8 +31,7 @@ jobs:
           tar -czf dist/release-bundle.tar.gz README.md
 
       - name: Scan release artifact and fail on Medium+
-        # Replace with the post-Stage-G commit SHA from main after merge (full 40-char SHA).
-        uses: hemanathk636/secretguard@9225ce1a9785ed0d60448fffc1cc7427c524d5d1
+        uses: hemanathk636/secretguard@5126d77ee9184cf6f17fcaadb876b8d3c10b0bd8
         with:
           mode: "artifact"
           path: "dist/release-bundle.tar.gz"

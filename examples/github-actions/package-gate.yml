@@ -25,8 +25,7 @@ jobs:
           toolchain: "1.100.0"
 
       - name: Scan built package archive before publishing
-        # Replace with the post-Stage-G commit SHA from main after merge (full 40-char SHA).
-        uses: hemanathk636/secretguard@9225ce1a9785ed0d60448fffc1cc7427c524d5d1
+        uses: hemanathk636/secretguard@5126d77ee9184cf6f17fcaadb876b8d3c10b0bd8
         with:
           mode: "package"
           path: "dist/my-package-1.0.0.tgz"
