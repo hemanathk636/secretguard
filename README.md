@@ -264,6 +264,8 @@ SecretGuard is open source under MIT / Apache-2.0. See [CONTRIBUTING.md](CONTRIB
 | [THREAT_MODEL.md](THREAT_MODEL.md) | Trust boundaries, defended threats, and out-of-scope risks |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, release trust, and Windows verification |
 | [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) | AI coding agent & MCP server setup |
+| [docs/FIRST_RUN_GUIDE.md](docs/FIRST_RUN_GUIDE.md) | Install, synthetic test, agent setup, recovery & uninstall |
+| [docs/INDEPENDENT_TESTING.md](docs/INDEPENDENT_TESTING.md) | Independent tester protocol & sanitized reporting template |
 | [docs/CI_CD_INTEGRATION.md](docs/CI_CD_INTEGRATION.md) | GitHub Actions, SARIF, and release-gate workflows |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute and run checks locally |
 | [CHANGELOG.md](CHANGELOG.md) | Release history (`v1.0.3` latest stable) |

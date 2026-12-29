@@ -6,12 +6,12 @@ This document outlines the security assumptions, design principles, trust bounda
 
 ## 1. Core Security Objectives
 
-SecretGuard is engineered as a **local-first developer security firewall and zero-knowledge keystore**. Its primary objectives are:
+SecretGuard is engineered as a **local-first credential protection layer and encrypted local vault**. Its primary objectives are:
 
-1. **Pre-Execution Interception:** Prevent raw credentials (API keys, database URLs, tokens, private keys) from being executed in interactive terminal sessions, logged to shell history, or displayed in output streams.
+1. **Pre-Execution Interception:** Help reduce raw credentials (API keys, database URLs, tokens, private keys) executed in interactive terminal sessions, logged to shell history, or displayed in output streams. (Non-interactive shells and subprocesses are not intercepted by shell hooks.)
 2. **Pre-Commit Containment:** Stop accidental commits of sensitive files (`.env`, `.pem`, credentials) before they enter local or remote Git commit history.
-3. **AI Agent Context Air-Gapping:** Protect developer secrets from being ingested by LLMs, AI coding assistants (Cursor, Claude Code, Copilot, Aider), and MCP tool calls through polymorphic "Ghost Tokens".
-4. **Local Keystore Confidentiality:** Store workstation secrets in an authenticated, encrypted, zero-knowledge local vault without reliance on cloud infrastructure.
+3. **Cooperative AI-Agent / MCP Mediation:** Help reduce accidental secret exposure in participating MCP and tool-call workflows using Ghost Token decoys and deny-first policy. Native agent tools outside participating MCP/wrapper paths can bypass mediation unless restricted separately by the host or OS sandbox.
+4. **Local Keystore Confidentiality:** Store workstation secrets in an authenticated, encrypted local vault (local software encryption with restrictive OS file permissions; not hardware-isolated) without reliance on cloud infrastructure.
 
 ---
 
@@ -37,7 +37,7 @@ SecretGuard is engineered as a **local-first developer security firewall and zer
                                                          │
                                                          ▼
                                        ┌───────────────────────────────────┐
-                                       │   ZERO-KNOWLEDGE LOCAL VAULT (v4) │
+                                       │   ENCRYPTED LOCAL VAULT (v4)      │
                                        ├───────────────────────────────────┤
                                        │ • 256-bit CSPRNG (OsRng)          │
                                        │ • Argon2id (64 MiB, t=3, p=1)     │

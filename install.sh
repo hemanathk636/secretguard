@@ -23,7 +23,12 @@ case "$OS" in
   linux)
     case "$ARCH" in
       x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
-      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+      aarch64|arm64)
+        echo "❌ Unsupported platform: Linux $ARCH (no aarch64-unknown-linux-gnu release binary is currently published)." >&2
+        echo "   Published binaries: linux/x86_64, macos/arm64, macos/x86_64, windows/x86_64." >&2
+        echo "   On Linux ARM64, build from source with Rust >= 1.88 (cargo build --release --locked)." >&2
+        exit 1
+        ;;
       *) echo "❌ Unsupported architecture: $ARCH" >&2; exit 1 ;;
     esac
     ;;

@@ -617,6 +617,29 @@ class TestInstallShSecurity(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(tmp, "cargo_called")))
 
 
+    def test_rejects_unsupported_linux_arm64_before_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serve = os.path.join(tmp, "srv")
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(serve)
+            os.makedirs(mock_bin)
+            marker = os.path.join(tmp, "curl_called")
+            _write_sh_shim(mock_bin, "uname", 'if [ "$1" = "-s" ]; then echo Linux; else echo aarch64; fi\n')
+            _write_sh_shim(mock_bin, "curl", f'echo called > "{marker}"\nexit 1\n')
+            proc = self._run_sh(
+                serve,
+                mock_bin,
+                inst_dir,
+                extra_env={"SECRETGUARD_VERSION": "v1.0.3"},
+                pinned_pubkey=DUMMY_PUBKEY,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Unsupported platform: Linux aarch64", proc.stderr or "")
+            self.assertFalse(os.path.exists(marker), "curl must not run for unsupported Linux ARM64")
+            self.assertFalse(os.path.exists(os.path.join(inst_dir, "secretguard")))
+
+
 class TestUnixScriptHardeningContracts(unittest.TestCase):
     def test_install_sh_enforces_dual_layer_and_no_fallbacks(self):
         with open(INSTALL_SH, "r", encoding="utf-8") as f:
