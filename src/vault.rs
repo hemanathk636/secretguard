@@ -2275,14 +2275,10 @@ pub fn atomic_replace_file_with_acl_policy(
     }
     #[cfg(windows)]
     {
-        let leaf_name = match extract_single_relative_leaf(target_path) {
-            Ok(name) => name,
-            Err(e) => {
-                let _ = fs::remove_file(tmp_path);
-                return Err(e);
-            }
-        };
-        let leaf_utf16: Vec<u16> = leaf_name.encode_utf16().collect();
+        if let Err(e) = extract_single_relative_leaf(target_path) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(e);
+        }
 
         // Anchor entire ancestor hierarchy of target_path (omitting FILE_SHARE_DELETE and rejecting reparse points).
         // Hold _ancestor_guards open throughout the entire replacement operation.
@@ -2305,16 +2301,13 @@ pub fn atomic_replace_file_with_acl_policy(
                 return Err(e);
             }
         };
-        let parent_handle = match _ancestor_guards.0.last().copied() {
-            Some(h) => h,
-            None => {
-                let _ = fs::remove_file(tmp_path);
-                return Err(format!(
-                    "Security Error: Missing anchored parent directory handle for '{}'.",
-                    abs_target.display()
-                ));
-            }
-        };
+        if _ancestor_guards.0.is_empty() {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "Security Error: Missing anchored parent directory handle for '{}'.",
+                abs_target.display()
+            ));
+        }
 
         // Pre-check existing target handle with FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
         // to reject file symlinks, directory symlinks, and junctions explicitly.
@@ -2383,18 +2376,22 @@ pub fn atomic_replace_file_with_acl_policy(
             return Err(e);
         }
 
-        // Option B2: FileRenameInfoEx with REPLACE_IF_EXISTS | POSIX_SEMANTICS relative to anchored parent handle.
+        // Option B2: FileRenameInfoEx with REPLACE_IF_EXISTS | POSIX_SEMANTICS using canonical
+        // RootDirectory = NULL and full abs_target path while _ancestor_guards hold every ancestor
+        // directory open without FILE_SHARE_DELETE (avoids kernelbase ERROR_INVALID_PARAMETER on
+        // non-null RootDirectory for local same-directory renames).
         // Retains the temporary file's restricted DACL (matching Unix rename(2) security semantics).
         // Conservative fallback to FileRenameInfo ONLY on ERROR_INVALID_PARAMETER (87) or ERROR_NOT_SUPPORTED (50)
         // for pre-Windows-10-1607 (build 14393) systems. Legacy fallback lacks POSIX open-handle replacement.
+        let target_utf16 = &target_w[..target_w.len().saturating_sub(1)];
         let ex_flags =
             win32::FILE_RENAME_FLAG_REPLACE_IF_EXISTS | win32::FILE_RENAME_FLAG_POSIX_SEMANTICS;
         let mut last_err = 0u32;
         for attempt in 0..5 {
             match set_rename_info_on_handle(
                 h_tmp,
-                parent_handle,
-                &leaf_utf16,
+                std::ptr::null_mut(),
+                target_utf16,
                 win32::FILE_RENAME_INFO_EX_CLASS,
                 ex_flags,
             ) {
@@ -2410,8 +2407,8 @@ pub fn atomic_replace_file_with_acl_policy(
                     // Legacy pre-14393 Windows fallback (no POSIX semantics).
                     match set_rename_info_on_handle(
                         h_tmp,
-                        parent_handle,
-                        &leaf_utf16,
+                        std::ptr::null_mut(),
+                        target_utf16,
                         win32::FILE_RENAME_INFO_CLASS,
                         1, // BOOLEAN ReplaceIfExists = TRUE
                     ) {
