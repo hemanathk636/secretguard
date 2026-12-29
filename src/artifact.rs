@@ -408,9 +408,13 @@ impl<'a, 'b> ScanState<'a, 'b> {
             }
             self.stats.nested_archives_scanned += 1;
             return match nested_fmt {
-                ArtifactFormat::Zip => {
-                    scan_zip_reader(self, Cursor::new(bytes), display_path, depth + 1)
-                }
+                ArtifactFormat::Zip => scan_zip_reader(
+                    self,
+                    Cursor::new(bytes),
+                    display_path,
+                    display_path,
+                    depth + 1,
+                ),
                 ArtifactFormat::Tar => {
                     let bounded = BoundedReader::new(
                         Cursor::new(bytes),
@@ -420,7 +424,7 @@ impl<'a, 'b> ScanState<'a, 'b> {
                         self.limits.max_compression_ratio,
                         display_path.to_string(),
                     );
-                    scan_tar_reader(self, bounded, display_path, depth + 1)
+                    scan_tar_reader(self, bounded, display_path, display_path, depth + 1)
                 }
                 ArtifactFormat::TarGz => {
                     let gz = GzDecoder::new(Cursor::new(bytes));
@@ -432,7 +436,7 @@ impl<'a, 'b> ScanState<'a, 'b> {
                         self.limits.max_compression_ratio,
                         display_path.to_string(),
                     );
-                    scan_tar_reader(self, bounded, display_path, depth + 1)
+                    scan_tar_reader(self, bounded, display_path, display_path, depth + 1)
                 }
                 ArtifactFormat::Directory => Ok(()),
             };
@@ -623,16 +627,32 @@ fn scan_zip_reader<R: Read + io::Seek>(
     state: &mut ScanState<'_, '_>,
     reader: R,
     prefix: &str,
+    archive_label: &str,
     depth: usize,
 ) -> Result<(), String> {
-    let mut archive = ZipArchive::new(reader)
-        .map_err(|e| format!("Invalid or corrupted ZIP archive '{}': {}", prefix, e))?;
+    let raw_label = if prefix.is_empty() {
+        archive_label
+    } else {
+        prefix
+    };
+    let err_label = sanitize_display_path(raw_label);
+    let mut archive = ZipArchive::new(reader).map_err(|e| {
+        if err_label.is_empty() {
+            format!("Invalid or corrupted ZIP archive: {}", e)
+        } else {
+            format!("Invalid or corrupted ZIP archive '{}': {}", err_label, e)
+        }
+    })?;
 
     for i in 0..archive.len() {
         state.check_entry_budget()?;
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed reading ZIP entry #{} in '{}': {}", i, prefix, e))?;
+        let mut entry = archive.by_index(i).map_err(|e| {
+            if err_label.is_empty() {
+                format!("Failed reading ZIP entry #{}: {}", i, e)
+            } else {
+                format!("Failed reading ZIP entry #{} in '{}': {}", i, err_label, e)
+            }
+        })?;
         if entry.is_dir() {
             continue;
         }
@@ -646,7 +666,13 @@ fn scan_zip_reader<R: Read + io::Seek>(
         }
         let raw_name = entry
             .name()
-            .map_err(|e| format!("Invalid ZIP entry name at #{} in '{}': {}", i, prefix, e))?
+            .map_err(|e| {
+                if err_label.is_empty() {
+                    format!("Invalid ZIP entry name at #{}: {}", i, e)
+                } else {
+                    format!("Invalid ZIP entry name at #{} in '{}': {}", i, err_label, e)
+                }
+            })?
             .into_owned();
         let clean_name = match sanitize_entry_path(&raw_name) {
             Ok(n) => n,
@@ -681,17 +707,33 @@ fn scan_tar_reader<R: Read>(
     state: &mut ScanState<'_, '_>,
     reader: R,
     prefix: &str,
+    archive_label: &str,
     depth: usize,
 ) -> Result<(), String> {
+    let raw_label = if prefix.is_empty() {
+        archive_label
+    } else {
+        prefix
+    };
+    let err_label = sanitize_display_path(raw_label);
     let mut archive = TarArchive::new(reader);
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("Invalid or corrupted TAR archive '{}': {}", prefix, e))?;
+    let entries = archive.entries().map_err(|e| {
+        if err_label.is_empty() {
+            format!("Invalid or corrupted TAR archive: {}", e)
+        } else {
+            format!("Invalid or corrupted TAR archive '{}': {}", err_label, e)
+        }
+    })?;
 
     for item in entries {
         state.check_entry_budget()?;
-        let mut entry =
-            item.map_err(|e| format!("Failed reading TAR entry in '{}': {}", prefix, e))?;
+        let mut entry = item.map_err(|e| {
+            if err_label.is_empty() {
+                format!("Failed reading TAR entry: {}", e)
+            } else {
+                format!("Failed reading TAR entry in '{}': {}", err_label, e)
+            }
+        })?;
         let etype = entry.header().entry_type();
         if etype.is_dir() {
             continue;
@@ -712,7 +754,13 @@ fn scan_tar_reader<R: Read>(
         }
         let raw_name = entry
             .path()
-            .map_err(|e| format!("Invalid TAR entry path in '{}': {}", prefix, e))?
+            .map_err(|e| {
+                if err_label.is_empty() {
+                    format!("Invalid TAR entry path: {}", e)
+                } else {
+                    format!("Invalid TAR entry path in '{}': {}", err_label, e)
+                }
+            })?
             .to_string_lossy()
             .to_string();
         let clean_name = match sanitize_entry_path(&raw_name) {
@@ -934,7 +982,7 @@ pub(crate) fn scan_artifact_bytes_with_budget(
         opts.scan_contents,
     );
     match format {
-        ArtifactFormat::Zip => scan_zip_reader(&mut state, Cursor::new(bytes), "", 0)?,
+        ArtifactFormat::Zip => scan_zip_reader(&mut state, Cursor::new(bytes), "", name, 0)?,
         ArtifactFormat::Tar => {
             let bounded = BoundedReader::new(
                 Cursor::new(bytes),
@@ -944,7 +992,7 @@ pub(crate) fn scan_artifact_bytes_with_budget(
                 limits.max_compression_ratio,
                 name.to_string(),
             );
-            scan_tar_reader(&mut state, bounded, "", 0)?;
+            scan_tar_reader(&mut state, bounded, "", name, 0)?;
         }
         ArtifactFormat::TarGz => {
             let gz = GzDecoder::new(Cursor::new(bytes));
@@ -956,7 +1004,7 @@ pub(crate) fn scan_artifact_bytes_with_budget(
                 limits.max_compression_ratio,
                 name.to_string(),
             );
-            scan_tar_reader(&mut state, bounded, "", 0)?;
+            scan_tar_reader(&mut state, bounded, "", name, 0)?;
         }
         ArtifactFormat::Directory => {
             return Err("Directory format requires a filesystem path.".to_string());

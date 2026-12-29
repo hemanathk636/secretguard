@@ -2976,3 +2976,71 @@ fn test_unix_atomic_replace_rejects_symlinked_parent_and_handles_bare_paths() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_format_security_violation_avoids_double_prefix() {
+    use secretguard::vault::format_security_violation;
+
+    let already_prefixed =
+        "Security Violation: Process 'python3' (PID 42) is classified as untrusted or blocked.";
+    assert_eq!(
+        format_security_violation(already_prefixed),
+        already_prefixed,
+        "Existing Security Violation prefix must not be doubled"
+    );
+
+    let with_leading_ws = "  Security Violation: Policy denied request.";
+    assert_eq!(
+        format_security_violation(with_leading_ws),
+        "Security Violation: Policy denied request."
+    );
+
+    let bare_reason = "Environment injection denied for calling parent process 'python3'.";
+    assert_eq!(
+        format_security_violation(bare_reason),
+        format!("Security Violation: {}", bare_reason),
+        "Bare denial reason must receive a single Security Violation prefix"
+    );
+}
+
+#[test]
+fn test_vault_list_displays_actual_secretguard_dir_path() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sg_vault_list_path_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let expected_vault = temp_dir.join("vault.enc");
+
+    let bin = env!("CARGO_BIN_EXE_secretguard");
+    let output = std::process::Command::new(bin)
+        .args(["vault", "list"])
+        .env("SECRETGUARD_DIR", &temp_dir)
+        .env_remove("SECRETGUARD_VAULT_PATH")
+        .env_remove("SECRETGUARD_MASTER_KEY_PATH")
+        .output()
+        .expect("run secretguard vault list");
+
+    assert!(
+        output.status.success(),
+        "vault list failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&expected_vault.display().to_string()),
+        "Expected vault list to print actual resolved vault path '{}', got:\n{}",
+        expected_vault.display(),
+        stdout
+    );
+    assert!(
+        !stdout.contains("~/.secretguard/vault.enc"),
+        "vault list must not print hardcoded ~/.secretguard/vault.enc when SECRETGUARD_DIR is set"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

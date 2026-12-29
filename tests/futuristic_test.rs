@@ -125,7 +125,7 @@ fn test_immune_engine_containment_live_network() {
 fn test_shell_completions_generation() {
     let zsh = CompletionsGenerator::generate_zsh();
     assert!(zsh.contains("#compdef secretguard"));
-    assert!(zsh.contains("ghost:Zero-Knowledge LLM Context Virtualization"));
+    assert!(zsh.contains("ghost:LLM Context Virtualization (Ghost Tokens)"));
     assert!(zsh.contains("immune:Autonomous self-healing"));
 
     let bash = CompletionsGenerator::generate_bash();

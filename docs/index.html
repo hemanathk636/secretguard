@@ -3,2015 +3,1152 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SecretGuard — Local-First Credential Protection for Terminal, Git &amp; AI Agents</title>
-  <meta name="description" content="Native Rust terminal secret interceptor, encrypted local vault, git history scrubber, and AI agent security gateway. Core local scanning runs offline." />
-  <meta name="keywords" content="terminal secret interceptor, prevent api keys bash history, zsh history secret scanner, stop leaking api keys terminal, claude code secret protection, ai agent security, rust cli privacy tool, shannon entropy detector, tls secret swapper, git time machine, p2p team vault" />
+  <title>SecretGuard — Local-First Credential Protection for Developers &amp; AI Agents</title>
+  <meta name="description" content="The local-first credential protection layer for developers and AI coding agents. Terminal hooks, cooperative MCP policy mediation, encrypted local vault, and offline artifact scanning in Rust." />
   <meta name="author" content="Hemanath" />
   <link rel="canonical" href="https://hemanathk636.github.io/secretguard/" />
-
-  <!-- Open Graph / Facebook -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://hemanathk636.github.io/secretguard/" />
-  <meta property="og:title" content="SecretGuard v1.0.3 — Help Keep API Keys Out of Shell History" />
-  <meta property="og:description" content="Native Rust terminal hook, encrypted local vault, git history scrubber, and AI agent security gateway. Core local scanning runs offline." />
-  <meta property="og:image" content="https://hemanathk636.github.io/secretguard/og-preview.png" />
-
-  <!-- Twitter Card -->
+  <meta property="og:title" content="SecretGuard — Local-First Credential Protection for Developers &amp; AI Agents" />
+  <meta property="og:description" content="Terminal secret protection, cooperative AI-agent/MCP mediation, encrypted local vault, and offline artifact scanning. Core local features run offline." />
+  <meta property="og:image" content="https://hemanathk636.github.io/secretguard/assets/hero-banner.jpg" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:url" content="https://hemanathk636.github.io/secretguard/" />
-  <meta name="twitter:title" content="SecretGuard v1.0.3 — Help Keep API Keys Out of Shell History" />
-  <meta name="twitter:description" content="Native Rust terminal hook, encrypted local vault, git history scrubber, and AI agent security gateway. Core local scanning runs offline." />
-
-  <!-- Schema.org Structured Data for Search Engines & AI Knowledge Indexers -->
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "name": "SecretGuard",
-    "headline": "Native Rust Terminal Secret Interceptor & AI Agent Security Gateway",
-    "description": "A native Rust interactive terminal line-hook, encrypted local vault, git history scrubber, and AI agent security gateway that helps keep recognized API keys and tokens out of interactive shell history files (.zsh_history, .bash_history) and agent configs.",
-    "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "macOS, Linux, Windows",
-    "offers": {
-      "@type": "Offer",
-      "price": "0",
-      "priceCurrency": "USD"
-    },
-    "author": {
-      "@type": "Person",
-      "name": "Hemanath",
-      "url": "https://github.com/hemanathk636"
-    },
-    "url": "https://hemanathk636.github.io/secretguard/",
-    "codeRepository": "https://github.com/hemanathk636/secretguard",
-    "softwareVersion": "1.0.3",
-    "keywords": "terminal secret scanner, zsh secret interceptor, bash history secret leak, claude code security, ai agent secret leak, shannon entropy scanner, rust cli security, prevent api key leak, tls secret swapper, git time machine, encrypted local vault",
-    "featureList": [
-      "Interactive terminal pre-exec line interception for Zsh, Bash, and PowerShell",
-      "Shannon entropy analysis detecting high-entropy random keys",
-      "Experimental TLS Secret Swapper (local loopback token replacement)",
-      "Git Time-Machine history scrubber with backup branch and dry-run",
-      "Experimental P2P Team Secret Mesh with ChaCha20-Poly1305",
-      "AI coding agent workspace protection for Claude Code, Cursor, and Aider",
-      "Trojan Source & invisible zero-width prompt injection scanner",
-      "OS Clipboard Privacy Guardian with auto-clear timer",
-      "Experimental honeytoken decoy canary tripwires",
-      "Repository, shell history, and Dockerfile credential scanning",
-      "Core local scanning runs offline (optional HTTPS only for explicit verification/broker actions)"
-    ]
-  }
-  </script>
-
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet">
-
+  <meta name="twitter:title" content="SecretGuard — Local-First Credential Protection" />
+  <meta name="twitter:description" content="Protect terminals, AI coding agents, and stored credentials with one local-first Rust CLI." />
+  <meta name="twitter:image" content="https://hemanathk636.github.io/secretguard/assets/hero-banner.jpg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #07080b;
-      --surface: #0d1017;
-      --surface-elevated: #131722;
-      --surface-hover: #1a202e;
-      --border: #1c2230;
-      --border-subtle: rgba(255, 255, 255, 0.06);
-      --border-active: rgba(96, 165, 250, 0.35);
-      --text-main: #f1f5f9;
-      --text-secondary: #8b949e;
-      --text-tertiary: #4b5563;
-      --accent: #3b82f6;
-      --accent-glow: rgba(59, 130, 246, 0.15);
-      --mint: #10b981;
-      --mint-glow: rgba(16, 185, 129, 0.15);
-      --purple: #a855f7;
-      --danger: #f43f5e;
-      --code-font: 'JetBrains Mono', monospace;
-      --mouse-x: 50%;
-      --mouse-y: 50%;
+      --bg: #080a0f;
+      --bg-elev: #0e121a;
+      --surface: #121722;
+      --surface-hover: #181f2e;
+      --border: #232b3b;
+      --border-strong: #334155;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --blue: #60a5fa;
+      --blue-bg: rgba(59, 130, 246, 0.12);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --emerald: #34d399;
+      --emerald-bg: rgba(52, 211, 153, 0.12);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.12);
+      --rose: #fb7185;
+      --radius: 12px;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; overflow-x: clip; }
     body {
-      background-color: var(--bg);
-      color: var(--text-main);
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
       line-height: 1.6;
-      letter-spacing: -0.012em;
-      overflow-x: hidden;
-      position: relative;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
     }
+    a { color: inherit; }
+    :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 4px; }
 
-    /* Ambient Spotlight */
-    .spotlight {
-      position: fixed;
-      top: 0; left: 0; right: 0; bottom: 0;
-      background: radial-gradient(850px circle at var(--mouse-x) var(--mouse-y), rgba(59, 130, 246, 0.06), transparent 80%);
-      pointer-events: none;
-      z-index: 0;
-    }
-
-    .bg-grid {
-      position: fixed;
-      top: 0; left: 0; right: 0; bottom: 0;
-      background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
-      background-size: 32px 32px;
-      pointer-events: none;
-      z-index: 0;
-    }
-
-    .container {
-      max-width: 1180px;
-      margin: 0 auto;
-      padding: 0 24px;
-      position: relative;
-      z-index: 1;
-    }
-
-    /* Top Announcement Bar */
-    .announcement-bar {
-      border-bottom: 1px solid var(--border);
-      background: rgba(13, 16, 23, 0.85);
-      backdrop-filter: blur(12px);
-      padding: 10px 16px;
-      text-align: center;
-      font-size: 0.84rem;
-      color: var(--text-secondary);
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    .announcement-bar a {
-      color: #60a5fa;
-      text-decoration: underline;
-      font-weight: 600;
-    }
-    .announcement-badge {
-      background: rgba(59, 130, 246, 0.15);
-      color: #93c5fd;
-      border: 1px solid rgba(59, 130, 246, 0.3);
-      padding: 2px 8px;
-      border-radius: 9999px;
-      font-size: 0.74rem;
-      font-weight: 700;
+    .container { max-width: 1160px; margin: 0 auto; padding: 0 24px; }
+    .section { padding: 88px 0; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+    .section-eyebrow {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      letter-spacing: 0.08em;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      color: var(--blue);
+      margin-bottom: 12px;
+      display: block;
     }
-    .kbd-hint {
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 2px 6px;
-      font-family: var(--code-font);
-      font-size: 0.72rem;
-      color: var(--text-tertiary);
+    .section-title {
+      font-size: clamp(1.75rem, 3.2vw, 2.45rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.18;
+      margin-bottom: 14px;
+    }
+    .section-sub {
+      color: var(--text-muted);
+      font-size: 1.04rem;
+      max-width: 680px;
+      margin-bottom: 42px;
     }
 
-    /* Navigation */
-    nav {
-      height: 64px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      border-bottom: 1px solid var(--border);
-      background: rgba(7, 8, 11, 0.88);
-      backdrop-filter: blur(16px);
+    /* Header & Nav */
+    .site-header {
       position: sticky;
       top: 0;
       z-index: 100;
+      background: rgba(8, 10, 15, 0.88);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
     }
-    .nav-brand {
+    .nav-inner {
       display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
       align-items: center;
       gap: 10px;
-      font-size: 1.05rem;
       font-weight: 800;
+      font-size: 1.02rem;
       letter-spacing: -0.02em;
-      color: var(--text-main);
       text-decoration: none;
     }
-    .brand-icon {
-      width: 24px;
-      height: 24px;
-      stroke: #60a5fa;
-      stroke-width: 2.2;
-      fill: none;
-    }
-    .nav-items {
+    .brand svg { width: 22px; height: 22px; stroke: var(--blue); fill: none; stroke-width: 2; }
+    .nav-links {
       display: flex;
       align-items: center;
-      gap: 20px;
+      gap: 24px;
+      list-style: none;
     }
-    .nav-link {
-      color: var(--text-secondary);
+    .nav-links a {
       text-decoration: none;
-      font-size: 0.86rem;
+      font-size: 0.88rem;
       font-weight: 500;
+      color: var(--text-muted);
       transition: color 0.15s;
     }
-    .nav-link:hover { color: var(--text-main); }
-    .btn-nav {
+    .nav-links a:hover { color: var(--text); }
+    .nav-cta {
+      padding: 7px 14px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text) !important;
+      font-weight: 600 !important;
+    }
+    .nav-cta:hover { background: var(--surface-hover); }
+    .menu-toggle {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    /* Buttons */
+    .btn-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: center; }
+    .btn {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 14px;
-      border-radius: 6px;
-      background: var(--surface-elevated);
-      border: 1px solid var(--border);
-      color: var(--text-main);
-      text-decoration: none;
-      font-size: 0.84rem;
+      padding: 12px 20px;
+      border-radius: 9px;
+      font-size: 0.94rem;
       font-weight: 600;
-      transition: all 0.15s;
+      text-decoration: none;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.15s, background 0.15s, border-color 0.15s;
     }
-    .btn-nav:hover {
-      background: var(--surface-hover);
-      border-color: var(--border-active);
-    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-secondary { background: var(--surface); color: var(--text); border-color: var(--border-strong); }
+    .btn-secondary:hover { background: var(--surface-hover); }
+    .btn-ghost { color: var(--text-muted); padding: 12px 14px; }
+    .btn-ghost:hover { color: var(--text); }
 
     /* Hero */
     .hero {
-      padding: 72px 0 48px;
+      padding: 72px 0 64px;
       text-align: center;
+      background: radial-gradient(900px 420px at 50% 0%, rgba(59, 130, 246, 0.12), transparent 70%);
     }
-    .release-tag {
+    .hero-badge {
       display: inline-flex;
       align-items: center;
       gap: 8px;
       padding: 5px 14px;
-      border-radius: 9999px;
-      background: rgba(255, 255, 255, 0.04);
+      border-radius: 999px;
       border: 1px solid var(--border);
-      color: var(--text-secondary);
-      font-size: 0.8rem;
-      font-weight: 500;
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      font-family: var(--mono);
+      font-size: 0.78rem;
       margin-bottom: 24px;
-      font-family: var(--code-font);
     }
-    .status-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--mint);
-      box-shadow: 0 0 8px var(--mint);
-    }
-    
-    h1 {
-      font-size: clamp(2.3rem, 5.2vw, 4.1rem);
-      font-weight: 900;
+    .dot-live { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
+    .hero h1 {
+      font-size: clamp(2.1rem, 4.9vw, 3.65rem);
+      font-weight: 800;
       letter-spacing: -0.04em;
-      line-height: 1.12;
-      margin-bottom: 18px;
-      color: var(--text-main);
-    }
-    .gradient-text {
-      color: #93c5fd;
+      line-height: 1.1;
+      max-width: 880px;
+      margin: 0 auto 20px;
     }
     .hero-lead {
-      font-size: clamp(1.02rem, 1.7vw, 1.18rem);
-      color: var(--text-secondary);
-      max-width: 760px;
-      margin: 0 auto 36px;
-      line-height: 1.6;
-    }
-
-    /* Pillar Summary Badges */
-    .hero-pillars {
-      display: flex;
-      justify-content: center;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin-bottom: 36px;
-    }
-    .pillar-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 0.82rem;
-      font-weight: 600;
-      padding: 6px 14px;
-      border-radius: 8px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--text-secondary);
-    }
-    .pillar-pill strong { color: var(--text-main); }
-
-    /* Install Box - Unified & Easy Download */
-    .install-all-box {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 20px;
-      max-width: 860px;
-      margin: 0 auto 56px;
-      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
-    }
-    .install-box-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 14px;
-      padding-bottom: 10px;
-      border-bottom: 1px solid var(--border);
-    }
-    .install-box-title {
-      font-size: 0.88rem;
-      font-weight: 700;
-      color: var(--text-main);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .install-row {
-      display: grid;
-      grid-template-columns: 140px 1fr auto;
-      gap: 12px;
-      align-items: center;
-      background: #080a0f;
-      border: 1px solid rgba(255, 255, 255, 0.04);
-      border-radius: 6px;
-      padding: 9px 14px;
-      margin-bottom: 8px;
-      transition: all 0.15s;
-    }
-    .install-row:last-child { margin-bottom: 0; }
-    .install-row:hover {
-      border-color: var(--border-active);
-    }
-    @media (max-width: 720px) {
-      .install-row { grid-template-columns: 1fr; gap: 8px; }
-    }
-    .platform-pill {
-      font-size: 0.76rem;
-      font-weight: 600;
-      color: #cbd5e1;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--border);
-      padding: 3px 8px;
-      border-radius: 4px;
-      width: fit-content;
-      font-family: var(--code-font);
-    }
-    .install-cmd-code {
-      font-family: var(--code-font);
-      font-size: 0.85rem;
-      color: #93c5fd;
-      overflow-x: auto;
-      white-space: nowrap;
-    }
-    .copy-btn-sm {
-      background: var(--surface-elevated);
-      border: 1px solid var(--border);
-      color: var(--text-main);
-      font-size: 0.76rem;
-      font-weight: 600;
-      padding: 5px 12px;
-      border-radius: 4px;
-      cursor: pointer;
-      transition: all 0.15s;
-      white-space: nowrap;
-    }
-    .copy-btn-sm:hover {
-      background: var(--surface-hover);
-      border-color: var(--border-active);
-    }
-
-    /* Section Headlines */
-    .section-headline {
-      font-size: clamp(1.8rem, 3.2vw, 2.4rem);
-      font-weight: 800;
-      letter-spacing: -0.03em;
-      margin-bottom: 10px;
-      text-align: center;
-      color: var(--text-main);
-    }
-    .section-subhead {
-      font-size: 0.98rem;
-      color: var(--text-secondary);
-      text-align: center;
+      font-size: clamp(1rem, 1.8vw, 1.16rem);
+      color: var(--text-muted);
       max-width: 680px;
-      margin: 0 auto 32px;
-      line-height: 1.55;
+      margin: 0 auto 30px;
     }
-
-    /* Filter Tabs for 3 Pillars */
-    .filter-bar {
-      display: flex;
-      justify-content: center;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 32px;
-    }
-    .filter-btn {
-      background: var(--surface);
+    .hero-media {
+      margin: 44px auto 0;
+      max-width: 920px;
+      border-radius: 16px;
       border: 1px solid var(--border);
-      color: var(--text-secondary);
-      padding: 8px 18px;
-      border-radius: 9999px;
-      font-size: 0.84rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.2s;
-    }
-    .filter-btn:hover {
-      background: var(--surface-hover);
-      color: var(--text-main);
-      border-color: var(--border-active);
-    }
-    .filter-btn.active {
-      background: rgba(59, 130, 246, 0.15);
-      color: #93c5fd;
-      border-color: #3b82f6;
-      box-shadow: 0 0 16px rgba(59, 130, 246, 0.2);
-    }
-
-    /* Commands Grid */
-    .commands-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 18px;
-      margin-bottom: 48px;
-    }
-    @media (max-width: 880px) {
-      .commands-grid { grid-template-columns: 1fr; }
-    }
-    .cmd-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
       overflow: hidden;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      transition: border-color 0.2s, transform 0.2s;
+      background: #0d1117;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
     }
-    .cmd-card:hover {
-      transform: translateY(-2px);
-      border-color: var(--border-active);
+    .hero-media img { display: block; width: 100%; height: auto; }
+
+    /* Grids & Cards */
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+    .card, .terminal-box, .table-wrap, .arch-shell, .lifecycle-step { min-width: 0; }
+    .card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
     }
-    .cmd-card.featured {
-      grid-column: span 2;
-      border-color: rgba(96, 165, 250, 0.3);
-    }
-    @media (max-width: 880px) {
-      .cmd-card.featured { grid-column: span 1; }
-    }
-    .cmd-card-header {
-      padding: 20px 22px 14px;
-    }
-    .cmd-badge {
-      display: inline-flex;
-      align-items: center;
+    .card-kicker {
+      display: inline-block;
+      font-family: var(--mono);
       font-size: 0.72rem;
       font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 6px;
+      margin-bottom: 14px;
       text-transform: uppercase;
       letter-spacing: 0.05em;
-      padding: 3px 8px;
-      border-radius: 4px;
-      margin-bottom: 10px;
-      font-family: var(--code-font);
     }
-    .badge-pillar1 {
-      background: rgba(59, 130, 246, 0.12);
-      border: 1px solid rgba(59, 130, 246, 0.3);
-      color: #93c5fd;
-    }
-    .badge-pillar2 {
-      background: rgba(168, 85, 247, 0.12);
-      border: 1px solid rgba(168, 85, 247, 0.3);
-      color: #c084fc;
-    }
-    .badge-pillar3 {
-      background: rgba(16, 185, 129, 0.12);
-      border: 1px solid rgba(16, 185, 129, 0.3);
-      color: #34d399;
-    }
-
-    .cmd-card-title {
-      font-size: 1.15rem;
-      font-weight: 700;
-      color: var(--text-main);
-      margin-bottom: 6px;
-      letter-spacing: -0.015em;
-    }
-    .cmd-card-desc {
-      font-size: 0.88rem;
-      color: var(--text-secondary);
-      line-height: 1.55;
-    }
-    .cmd-terminal-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 16px;
-      background: rgba(255, 255, 255, 0.02);
-      border-top: 1px solid var(--border);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.03);
-      font-size: 0.72rem;
-      color: var(--text-tertiary);
-      font-family: var(--code-font);
-    }
-    .cmd-terminal-box {
-      background: #050608;
-      padding: 16px 18px;
-      font-family: var(--code-font);
-      font-size: 0.82rem;
-      line-height: 1.7;
-      color: #8b949e;
-      white-space: pre-wrap;
-      word-break: break-word;
-      overflow-x: auto;
-    }
-    .cmd-terminal-action {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 10px 18px;
-      background: rgba(255, 255, 255, 0.02);
-      border-top: 1px solid var(--border);
-    }
-    .cmd-syntax {
-      font-family: var(--code-font);
-      font-size: 0.82rem;
-      color: #93c5fd;
-      font-weight: 500;
-    }
-
-    /* Cheatsheet Table */
-    .cheatsheet-table-wrap {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow-x: auto;
-      margin-bottom: 96px;
-      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.4);
-    }
-    .cheatsheet-header {
-      padding: 18px 24px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-    .cheatsheet-title {
-      font-size: 1.05rem;
-      font-weight: 700;
-      color: var(--text-main);
-    }
-
-    /* Live Interactive Sandbox */
-    .sandbox-wrap {
-      max-width: 900px;
-      margin: 0 auto 96px;
-    }
-    .sandbox-window {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.4);
-    }
-    .sandbox-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 12px 18px;
-      background: rgba(255, 255, 255, 0.02);
-      border-bottom: 1px solid var(--border);
-    }
-    .mac-dots {
-      display: flex;
-      gap: 6px;
-    }
-    .mac-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: rgba(255, 255, 255, 0.15);
-    }
-    
-    .sandbox-main {
-      padding: 24px;
-    }
-    .sandbox-subhead {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 10px;
-      font-size: 0.86rem;
-      color: var(--text-secondary);
-    }
-    .sandbox-input {
-      width: 100%;
-      background: #080a0f;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 12px 16px;
-      font-family: var(--code-font);
-      font-size: 0.88rem;
-      color: var(--text-main);
-      outline: none;
-      transition: border-color 0.15s;
-      margin-bottom: 14px;
-    }
-    .sandbox-input:focus {
-      border-color: var(--border-active);
-    }
-    .preset-row {
+    .k-blue { background: var(--blue-bg); color: var(--blue); }
+    .k-indigo { background: var(--indigo-bg); color: var(--indigo); }
+    .k-emerald { background: var(--emerald-bg); color: var(--emerald); }
+    .k-amber { background: var(--amber-bg); color: var(--amber); }
+    .card h3 { font-size: 1.12rem; font-weight: 700; margin-bottom: 10px; letter-spacing: -0.015em; }
+    .card p { color: var(--text-muted); font-size: 0.94rem; }
+    .cmd-list {
+      margin-top: 14px;
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 18px;
+      gap: 6px;
     }
-    .preset-chip {
-      background: var(--surface-elevated);
-      border: 1px solid var(--border);
-      color: var(--text-secondary);
-      font-size: 0.78rem;
-      font-family: var(--code-font);
-      padding: 6px 12px;
-      border-radius: 4px;
-      cursor: pointer;
-      transition: all 0.15s;
-    }
-    .preset-chip:hover {
-      background: var(--surface-hover);
-      color: var(--text-main);
-      border-color: var(--border-active);
-    }
-
-    /* Shannon Entropy Meter */
-    .entropy-bar-wrap {
-      background: #080a0f;
-      border: 1px solid var(--border);
+    .cmd-pill {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      padding: 3px 8px;
       border-radius: 6px;
-      padding: 12px 16px;
-      margin-bottom: 18px;
-    }
-    .entropy-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-family: var(--code-font);
-      font-size: 0.78rem;
-      margin-bottom: 8px;
-    }
-    .entropy-track {
-      height: 6px;
-      background: rgba(255, 255, 255, 0.08);
-      border-radius: 999px;
-      overflow: hidden;
-    }
-    .entropy-fill {
-      height: 100%;
-      border-radius: 999px;
-      transition: width 0.3s ease, background 0.3s ease;
-    }
-
-    .telemetry-card {
-      background: #080a0f;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 16px;
-      font-family: var(--code-font);
-      font-size: 0.84rem;
-    }
-    .telemetry-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 6px 0;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-    }
-    .telemetry-label { color: var(--text-tertiary); }
-    .badge-danger {
-      background: rgba(244, 63, 94, 0.12);
-      border: 1px solid rgba(244, 63, 94, 0.3);
-      color: var(--danger);
-      padding: 2px 8px;
-      border-radius: 4px;
-      font-weight: 600;
-    }
-    .badge-mint {
-      background: rgba(16, 185, 129, 0.12);
-      border: 1px solid rgba(16, 185, 129, 0.3);
-      color: var(--mint);
-      padding: 2px 8px;
-      border-radius: 4px;
-      font-weight: 600;
-    }
-
-    /* Comparison Table */
-    .comparison-wrap {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow-x: auto;
-      margin-bottom: 96px;
+      color: var(--text);
     }
-    table { width: 100%; border-collapse: collapse; text-align: left; }
-    th, td {
-      padding: 15px 18px;
-      border-bottom: 1px solid var(--border);
-      font-size: 0.86rem;
-      vertical-align: middle;
-    }
-    th {
-      color: var(--text-tertiary);
-      font-size: 0.75rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      background: rgba(255, 255, 255, 0.015);
-    }
-    tr:last-child td { border-bottom: none; }
-    .col-feature { font-weight: 600; color: var(--text-main); min-width: 190px; }
-    .col-competitor { color: var(--text-secondary); min-width: 200px; }
-    .col-target {
-      color: var(--text-main);
-      font-weight: 600;
-      background: rgba(59, 130, 246, 0.03);
-      min-width: 230px;
-      border-left: 1px solid rgba(59, 130, 246, 0.15);
-      border-right: 1px solid rgba(59, 130, 246, 0.15);
-    }
-    th.col-target {
-      color: #93c5fd;
-      background: rgba(59, 130, 246, 0.06);
-    }
-    .text-check { color: var(--mint); font-weight: 600; }
-    .text-cross { color: #f87171; }
-    .text-warn { color: #eab308; }
 
-    /* Speed Bars */
-    .perf-chart {
-      background: var(--surface);
+    /* Interactive Architecture Canvas */
+    .arch-shell {
+      background: #05070b;
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 16px;
       padding: 24px;
-      margin-bottom: 96px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      background-image: radial-gradient(rgba(148, 163, 184, 0.08) 1px, transparent 1px);
+      background-size: 24px 24px;
     }
-    .perf-row { margin-bottom: 18px; }
-    .perf-row:last-child { margin-bottom: 0; }
-    .perf-label {
+    .arch-toolbar {
       display: flex;
+      flex-wrap: wrap;
+      align-items: center;
       justify-content: space-between;
-      font-size: 0.84rem;
-      font-family: var(--code-font);
-      margin-bottom: 6px;
+      gap: 12px;
+      margin-bottom: 16px;
     }
-    .perf-track {
-      height: 7px;
-      background: #141824;
-      border-radius: 999px;
+    .arch-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+    .arch-legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .arch-reset {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+    .arch-reset:hover { background: var(--surface-hover); }
+
+    .arch-desktop-wrap { position: relative; width: 100%; overflow: hidden; }
+    .arch-svg { width: 100%; height: auto; display: block; }
+    .arch-node { cursor: pointer; transition: opacity 0.2s; }
+    .arch-node rect.node-bg { transition: stroke 0.2s, fill 0.2s; }
+    .arch-node:hover rect.node-bg, .arch-node.is-selected rect.node-bg { fill: #161e2e; stroke-width: 2; }
+    .arch-node.is-dimmed { opacity: 0.28; }
+    .arch-edge { cursor: pointer; transition: opacity 0.2s, stroke-width 0.2s; outline: none; }
+    .arch-edge:focus-visible path.edge-line { stroke-width: 3; }
+    .arch-edge.is-dimmed { opacity: 0.14; }
+    .arch-edge.is-highlighted path.edge-line { stroke-width: 2.6; }
+    .arch-edge-label { pointer-events: all; }
+    .arch-edge-pill { cursor: pointer; transition: opacity 0.2s; }
+    .arch-edge-pill.is-dimmed { opacity: 0.18; }
+
+    .arch-mobile-list { display: none; flex-direction: column; gap: 12px; }
+    .arch-m-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+      color: inherit;
+      font-family: inherit;
+    }
+    .arch-m-card.is-selected { border-color: var(--blue); background: var(--surface); }
+    .arch-m-meta { font-family: var(--mono); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+    .arch-m-title { font-weight: 700; font-size: 0.96rem; margin-bottom: 4px; }
+    .arch-m-desc { font-size: 0.85rem; color: var(--text-muted); }
+
+    .arch-inspector {
+      margin-top: 18px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px 24px;
+      align-items: start;
+    }
+    .arch-inspector-title { font-size: 1.04rem; font-weight: 700; margin-bottom: 4px; }
+    .arch-inspector-body { color: var(--text-muted); font-size: 0.92rem; }
+    .arch-inspector-meta {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--text-dim);
+      text-align: right;
+    }
+
+    .lifecycle-grid {
+      margin-top: 28px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    .lifecycle-step {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .lifecycle-num { font-family: var(--mono); font-size: 0.74rem; color: var(--blue); margin-bottom: 4px; }
+    .lifecycle-step strong { display: block; font-size: 0.94rem; margin-bottom: 4px; }
+    .lifecycle-step span { font-size: 0.85rem; color: var(--text-muted); }
+
+    /* Code Blocks */
+    .terminal-box {
+      background: #0a0d14;
+      border: 1px solid var(--border);
+      border-radius: 12px;
       overflow: hidden;
     }
-    .perf-bar { height: 100%; border-radius: 999px; }
+    .terminal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: #101520;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+    .copy-btn {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      padding: 4px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--surface-hover); }
+    pre {
+      padding: 18px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+    code { font-family: var(--mono); font-size: 0.88em; }
+    .c-dim { color: #64748b; }
+    .c-green { color: #34d399; }
+    .c-amber { color: #fbbf24; }
+    .c-blue { color: #60a5fa; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elev); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { padding: 14px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { background: #101520; font-weight: 600; color: var(--text); font-size: 0.84rem; }
+    tr:last-child td { border-bottom: none; }
+    td { color: var(--text-muted); }
+    td strong { color: var(--text); }
 
     /* FAQ */
-    .faq-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-      margin-bottom: 96px;
-    }
-    @media (max-width: 768px) { .faq-grid { grid-template-columns: 1fr; } }
-    .faq-card {
-      background: var(--surface);
+    .faq-list { display: grid; gap: 12px; max-width: 860px; }
+    details.faq-item {
+      background: var(--bg-elev);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 22px;
+      border-radius: 10px;
+      padding: 16px 20px;
     }
-    .faq-q {
-      font-size: 0.94rem;
+    details.faq-item summary {
+      cursor: pointer;
       font-weight: 600;
-      margin-bottom: 6px;
-      color: var(--text-main);
-    }
-    .faq-a {
-      font-size: 0.86rem;
-      color: var(--text-secondary);
-      line-height: 1.55;
-    }
-
-    /* Final CTA Card */
-    .cta-card {
-      background: linear-gradient(180deg, #0d1017 0%, #07090e 100%);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 56px 24px;
-      text-align: center;
-      margin-bottom: 96px;
-    }
-    .cta-install-box {
+      font-size: 0.98rem;
+      list-style: none;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      max-width: 620px;
-      margin: 0 auto;
-      background: #080a0f;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 16px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     }
-    .cta-cmd-text {
-      font-family: var(--code-font);
-      font-size: 0.88rem;
-      color: #93c5fd;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .copy-pill {
-      background: var(--surface-elevated);
-      border: 1px solid var(--border);
-      color: var(--text-main);
-      font-size: 0.8rem;
-      font-weight: 600;
-      padding: 6px 14px;
-      border-radius: 5px;
-      cursor: pointer;
-      transition: all 0.15s;
-      flex-shrink: 0;
-    }
-    .copy-pill:hover {
-      background: var(--surface-hover);
-      border-color: var(--border-active);
-    }
+    details.faq-item summary::-webkit-details-marker { display: none; }
+    details.faq-item summary::after { content: '+'; color: var(--blue); font-family: var(--mono); font-size: 1.15rem; }
+    details.faq-item[open] summary::after { content: '−'; }
+    details.faq-item p { margin-top: 12px; color: var(--text-muted); font-size: 0.92rem; }
 
-    /* Toast */
-    .toast {
-      position: fixed;
-      bottom: 24px;
-      right: 24px;
-      background: var(--mint);
-      color: #000;
-      font-weight: 700;
-      font-size: 0.84rem;
-      padding: 9px 16px;
-      border-radius: 6px;
-      box-shadow: 0 8px 20px rgba(16, 185, 129, 0.3);
-      transform: translateY(100px);
-      opacity: 0;
-      transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-      z-index: 1000;
+    /* Doc links & CTA */
+    .doc-links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+    .doc-chip {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      padding: 8px 14px;
+      border-radius: 8px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      text-decoration: none;
+      color: var(--blue);
     }
-    .toast.show {
-      transform: translateY(0);
-      opacity: 1;
+    .doc-chip:hover { border-color: var(--blue); background: var(--surface); }
+
+    .cta-box {
+      text-align: center;
+      padding: 56px 24px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      background: linear-gradient(180deg, rgba(37, 99, 235, 0.08), rgba(8, 10, 15, 0.9));
     }
+    .cta-box h2 { font-size: clamp(1.65rem, 3vw, 2.2rem); font-weight: 800; margin-bottom: 12px; letter-spacing: -0.03em; }
+    .cta-box p { color: var(--text-muted); max-width: 580px; margin: 0 auto 28px; }
 
     /* Footer */
     footer {
       border-top: 1px solid var(--border);
-      padding: 36px 0;
-      text-align: center;
-      font-size: 0.82rem;
-      color: var(--text-tertiary);
+      padding: 40px 0;
+      color: var(--text-dim);
+      font-size: 0.86rem;
     }
-    footer a { color: var(--text-secondary); text-decoration: none; }
-    footer a:hover { color: var(--text-main); }
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 20px;
+      align-items: center;
+    }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 20px; }
+    .footer-links a { text-decoration: none; color: var(--text-muted); }
+    .footer-links a:hover { color: var(--text); }
+
+    /* Responsive */
+    @media (max-width: 960px) {
+      .grid-3, .lifecycle-grid { grid-template-columns: repeat(2, 1fr); }
+      .arch-desktop-wrap { display: none; }
+      .arch-mobile-list { display: flex; }
+      .arch-inspector { grid-template-columns: 1fr; }
+      .arch-inspector-meta { text-align: left; }
+    }
+    @media (max-width: 720px) {
+      .section { padding: 64px 0; }
+      .grid-3, .grid-2, .lifecycle-grid { grid-template-columns: 1fr; }
+      .nav-links {
+        display: none;
+        position: absolute;
+        top: 64px;
+        left: 0;
+        right: 0;
+        flex-direction: column;
+        align-items: flex-start;
+        padding: 16px 24px 20px;
+        background: var(--bg-elev);
+        border-bottom: 1px solid var(--border);
+        gap: 14px;
+      }
+      .nav-links.is-open { display: flex; }
+      .menu-toggle { display: inline-flex; align-items: center; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
   </style>
 </head>
 <body>
-  <div class="spotlight"></div>
-  <div class="bg-grid"></div>
-
-  <!-- Top Announcement Bar -->
-  <div class="announcement-bar">
-    <span class="announcement-badge">v1.0.3 Released</span>
-    <span>🚀 <strong>SecretGuard v1.0.3 is live!</strong> Signed &amp; SLSA-attested binaries, masked <code>audit history</code> by default, honest <code>doctor</code> diagnostics, and hardened password redaction.</span>
-    <span class="kbd-hint">Press C to copy install</span>
-  </div>
-
-  <!-- Navigation -->
-  <nav>
-    <div class="container" style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
-      <a href="#" class="nav-brand">
-        <svg class="brand-icon" viewBox="0 0 24 24">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-          <path d="M9 12l2 2 4-4"/>
-        </svg>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/><rect x="9.5" y="10.5" width="5" height="4" rx="1"/></svg>
         <span>SecretGuard</span>
       </a>
-      <div class="nav-items">
-        <a href="#install" class="nav-link">Install</a>
-        <a href="#commands" class="nav-link">Commands</a>
-        <a href="#cheatsheet" class="nav-link">Cheat Sheet</a>
-        <a href="#playground" class="nav-link">Sandbox</a>
-        <a href="#comparison" class="nav-link">Compare</a>
-        <a href="#benchmarks" class="nav-link">Speed</a>
-        <a href="https://github.com/hemanathk636/secretguard" target="_blank" class="btn-nav">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/>
-          </svg>
-          Star on GitHub
-        </a>
-      </div>
+      <button class="menu-toggle" id="menuToggle" type="button" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+      <ul class="nav-links" id="navLinks">
+        <li><a href="#pillars">Pillars</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#demo">Demo</a></li>
+        <li><a href="#security">Security</a></li>
+        <li><a href="#quickstart">Quickstart</a></li>
+        <li><a href="#faq">FAQ</a></li>
+        <li><a class="nav-cta" href="https://github.com/hemanathk636/secretguard" rel="noopener">GitHub</a></li>
+      </ul>
     </div>
-  </nav>
+  </header>
 
-  <!-- Hero Section -->
-  <section class="hero container">
-    <div class="release-tag">
-      <span class="status-dot"></span>
-      Local-First Native Rust • Terminal Secret Interceptor &amp; AI Agent Security Gateway
-    </div>
-
-    <h1>
-      Stop Leaking Secrets to Your Terminal. <br />
-      <span class="gradient-text">Redacted Before Shell History.</span>
-    </h1>
-
-    <p class="hero-lead">
-      The millisecond you paste an API key or password into your terminal, it gets permanently etched into your <code>~/.zsh_history</code>.
-      SecretGuard catches credentials before they ever touch your disk — and shields your AI coding agents, git trees, and CI/CD pipelines.
-    </p>
-
-    <!-- 3 Pillars Highlights in Hero -->
-    <div class="hero-pillars">
-      <div class="pillar-pill">
-        <span>🛡️</span>
-        <span><strong>Pillar 1:</strong> Ambient Shield &amp; Runtime Defense</span>
-      </div>
-      <div class="pillar-pill">
-        <span>🔐</span>
-        <span><strong>Pillar 2:</strong> Zero-Knowledge Keystore &amp; Team Mesh</span>
-      </div>
-      <div class="pillar-pill">
-        <span>⚡</span>
-        <span><strong>Pillar 3:</strong> Repository Auditing &amp; Remediation</span>
-      </div>
-    </div>
-
-    <!-- ALL INSTALL COMMANDS VISIBLE SIMULTANEOUSLY (1-Click Copy) -->
-    <div class="install-all-box" id="install">
-      <div class="install-box-header">
-        <div class="install-box-title">
-          <span>⚡ 1-Click Install &amp; Run:</span>
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-badge"><span class="dot-live" aria-hidden="true"></span> v1.0.3 · Rust CLI · MIT / Apache-2.0 · Offline-first</div>
+        <h1>The local-first credential protection layer for developers and AI coding agents.</h1>
+        <p class="hero-lead">
+          SecretGuard protects API keys and tokens before they enter shell history, screen shares, or LLM prompt context—combining terminal protection, cooperative AI-agent/MCP mediation, an encrypted local vault, and offline artifact scanning in one binary.
+        </p>
+        <div class="btn-row">
+          <a class="btn btn-primary" href="#quickstart">Get Started</a>
+          <a class="btn btn-secondary" href="https://github.com/hemanathk636/secretguard" rel="noopener">Explore on GitHub</a>
+          <a class="btn btn-ghost" href="#architecture">Explore Architecture →</a>
         </div>
-        <span class="kbd-hint">Press C to copy Homebrew</span>
+        <div class="hero-media">
+          <img src="assets/hero-banner.jpg" alt="SecretGuard architecture: Terminal and AI Agent connected through a Local Security Layer with an Encrypted Local Vault underneath" width="1280" height="720" />
+        </div>
       </div>
+    </section>
 
-      <!-- Homebrew -->
-      <div class="install-row">
-        <span class="platform-pill">Homebrew (macOS/Linux)</span>
-        <span class="install-cmd-code" id="cmd-brew">brew tap hemanathk636/tap &amp;&amp; brew install secretguard</span>
-        <button class="copy-btn-sm" onclick="copySnippet('cmd-brew')">Copy</button>
-      </div>
-
-      <!-- Cargo -->
-      <div class="install-row">
-        <span class="platform-pill">Cargo (Rust)</span>
-        <span class="install-cmd-code" id="cmd-cargo">cargo install secretguard</span>
-        <button class="copy-btn-sm" onclick="copySnippet('cmd-cargo')">Copy</button>
-      </div>
-
-      <!-- GitHub Action -->
-      <div class="install-row">
-        <span class="platform-pill">GitHub Action (CI/CD)</span>
-        <span class="install-cmd-code" id="cmd-action">- uses: hemanathk636/secretguard@v1.0.3</span>
-        <button class="copy-btn-sm" onclick="copySnippet('cmd-action')">Copy</button>
-      </div>
-
-      <!-- Standalone Shell / Curl -->
-      <div class="install-row">
-        <span class="platform-pill">Curl Installer (Linux/Unix)</span>
-        <span class="install-cmd-code" id="cmd-curl">curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash</span>
-        <button class="copy-btn-sm" onclick="copySnippet('cmd-curl')">Copy</button>
-      </div>
-
-      <!-- Windows PowerShell -->
-      <div class="install-row">
-        <span class="platform-pill">PowerShell (Windows)</span>
-        <span class="install-cmd-code" id="cmd-pwsh">irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex</span>
-        <button class="copy-btn-sm" onclick="copySnippet('cmd-pwsh')">Copy</button>
-      </div>
-
-      <!-- VS Code / Cursor -->
-      <div class="install-row">
-        <span class="platform-pill">VS Code / Cursor</span>
-        <span class="install-cmd-code" id="cmd-ide">code --install-extension editors/vscode</span>
-        <button class="copy-btn-sm" onclick="copySnippet('cmd-ide')">Copy</button>
-      </div>
-    </div>
-  </section>
-
-  <!-- 3-PILLAR INTERACTIVE COMMAND SHOWCASE -->
-  <section class="container" id="commands">
-    <h2 class="section-headline">Command Showcase &amp; Architecture</h2>
-    <p class="section-subhead">Organized across 3 core security pillars. Filter by domain or explore all 18 commands below.</p>
-
-    <!-- Filter Buttons -->
-    <div class="filter-bar">
-      <button class="filter-btn active" onclick="filterCategory('all', this)">All Commands (18)</button>
-      <button class="filter-btn" onclick="filterCategory('pillar1', this)">🛡️ Pillar 1: Ambient Defense (7)</button>
-      <button class="filter-btn" onclick="filterCategory('pillar2', this)">🔐 Pillar 2: Keystore &amp; Team Mesh (3)</button>
-      <button class="filter-btn" onclick="filterCategory('pillar3', this)">⚡ Pillar 3: Auditing &amp; Remediation (8)</button>
-    </div>
-
-    <div class="commands-grid">
-
-      <!-- ================= PILLAR 1: AMBIENT SHIELD & RUNTIME DEFENSE ================= -->
-
-      <!-- 1. hook (Featured) -->
-      <div class="cmd-card featured" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Ambient Shield • Set &amp; Forget</span>
-          <div class="cmd-card-title">1. Shell Pre-Exec Line Interceptor (`secretguard hook`)</div>
-          <div class="cmd-card-desc">
-            Attaches an interactive pre-exec hook into Zsh, Bash, or PowerShell. When you press Enter on a command containing a recognized secret, SecretGuard helps redact it before it reaches <code>~/.zsh_history</code>. <em>(Applies to interactive shells — non-interactive shells like <code>bash -c</code> bypass shell hooks.)</em>
+    <!-- Problem -->
+    <section class="section" id="problem">
+      <div class="container">
+        <span class="section-eyebrow">The Problem</span>
+        <h2 class="section-title">Most scanners run after the leak already happened.</h2>
+        <p class="section-sub">Commit hooks and CI checks are essential, but credentials often leak locally long before a commit is pushed.</p>
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-kicker k-blue">Terminal &amp; Logs</span>
+            <h3>Keys land in shell history &amp; output</h3>
+            <p>One pasted <code>curl</code> command or debug log writes live tokens to <code>~/.zsh_history</code>, <code>~/.bash_history</code>, or your screen share.</p>
+          </div>
+          <div class="card">
+            <span class="card-kicker k-indigo">AI Coding Agents</span>
+            <h3>Agents read plaintext <code>.env</code> files</h3>
+            <p>Coding assistants and MCP tools can accidentally pull raw keys into prompt context, tool responses, or shell commands.</p>
+          </div>
+          <div class="card">
+            <span class="card-kicker k-emerald">Release Artifacts</span>
+            <h3>Secrets slip into bundles &amp; layers</h3>
+            <p>Temporary config files, deleted Docker/OCI layers, and packaged <code>.tgz</code>/<code>.whl</code>/<code>.jar</code> artifacts frequently carry forgotten credentials.</p>
           </div>
         </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>terminal simulation</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ eval "$(secretguard hook zsh)"</span>
-<span style="color: #34d399;">✓ SecretGuard live interceptor attached to Zsh</span>
-
-<span style="color: #60a5fa;">$ curl -H "Authorization: Bearer &lt;YOUR_API_KEY&gt;" https://api.openai.com</span>
-<span style="color: #f87171;">⚠️  [SecretGuard] Intercepted exposed OpenAI API Key!</span>
-<span style="color: #8b949e;">🔒 Line safely saved to ~/.zsh_history as:</span>
-   <span style="color: #93c5fd;">curl -H "Authorization: Bearer [REDACTED]" https://api.openai.com</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-hook">eval "$(secretguard hook zsh)"</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-hook')">Copy Command</button>
-        </div>
       </div>
+    </section>
 
-      <!-- 2. agent-firewall -->
-      <div class="cmd-card" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: AI Agent Firewall</span>
-          <div class="cmd-card-title">2. AI Coding Agent Shield (`secretguard protect-agent`)</div>
-          <div class="cmd-card-desc">
-            Protects Claude Code, Cursor, and Aider workspaces. AI agents frequently dump executed shell commands into local session files like <code>.claude/settings.local.json</code>. This command sanitizes unmasked credentials and safeguards <code>.gitignore</code>.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>agent protection</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard protect-agent</span>
-Checking local AI agent configs in '.'...
-<span style="color: #f87171;">⚠️  Found unmasked API key in .claude/settings.local.json</span>
-<span style="color: #34d399;">🔒 Added '.claude/' to .gitignore automatically</span>
-<span style="color: #34d399;">✓ Agent workspace shielded from accidental Git push</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-agent">secretguard protect-agent</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-agent')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 3. TLS Swapper (tun) -->
-      <div class="cmd-card" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Experimental TLS Secret Swapper</span>
-          <div class="cmd-card-title">3. In-Flight TLS Secret Swapper (`secretguard tun`)</div>
-          <div class="cmd-card-desc">
-            Code and curl using safe mock placeholders (e.g. <code>mock_openai_token</code>). The local TLS proxy swaps mock tokens with real live credentials inside the encrypted outbound network packet without live keys ever touching your disk or terminal.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>in-flight tls swapper</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard tun swap mock_openai_token sk_live_actual_9843a</span>
-<span style="color: #34d399;">✓ Registered TLS secret swap rule: mock_openai_token -> sk_live_***</span>
-
-<span style="color: #60a5fa;">$ secretguard tun start --port 8443</span>
-<span style="color: #34d399;">🚀 Zero-Knowledge TLS Proxy listening on 127.0.0.1:8443</span>
-<span style="color: #8b949e;">[SWAP] Replaced mock token 'mock_openai_token' with live key in-flight</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-tun">secretguard tun start</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-tun')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 4. wrap / stdout cloaking -->
-      <div class="cmd-card" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Live Output Cloaking</span>
-          <div class="cmd-card-title">4. Screen Share Cloaking (`secretguard wrap`)</div>
-          <div class="cmd-card-desc">
-            Wraps any CLI tool, script, or dev server (e.g. <code>npm run dev</code>) to dynamically mask database connection strings, auth headers, and environment secrets from appearing on your screen during Zoom calls or live Twitch streams.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>stdout redaction</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard wrap npm run dev</span>
-[dotenv] Loaded environment variables:
-  DATABASE_URL="postgres://user:<span style="color: #34d399;">[REDACTED]</span>@db:5432/main"
-  OPENAI_API_KEY="<span style="color: #34d399;">[REDACTED]</span>"
-<span style="color: #34d399;">✓ Safe for screen sharing: sensitive output cloaked</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-wrap">secretguard wrap npm run dev</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-wrap')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 5. shield -->
-      <div class="cmd-card" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Screen-Share Blur</span>
-          <div class="cmd-card-title">5. Screen-Share Shield (`secretguard shield`)</div>
-          <div class="cmd-card-desc">
-            Actively detects running conferencing applications (Zoom, Microsoft Teams, Slack, Google Meet, OBS) and automatically triggers privacy protections and output masking across active terminal sessions.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>presentation privacy shield</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard shield auto</span>
-<span style="color: #34d399;">🛡️ Screen-Share Monitor started. Probing active conference apps...</span>
-<span style="color: #fbbf24;">[DETECT] Zoom / OBS stream detected in background</span>
-<span style="color: #34d399;">✓ Terminal obfuscation engaged automatically</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-shield">secretguard shield auto</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-shield')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 6. clipboard -->
-      <div class="cmd-card" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Clipboard Guardian</span>
-          <div class="cmd-card-title">6. OS Clipboard Guardian (`secretguard clipboard`)</div>
-          <div class="cmd-card-desc">
-            Watches system clipboard for copied API keys and tokens. Automatically zeroes or scrubs high-entropy credentials after an adjustable self-destruct timer (e.g. 30 seconds) to prevent clipboard theft by background apps.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>clipboard watcher</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard clipboard watch --timeout 30s</span>
-<span style="color: #34d399;">📋 Clipboard Guardian active (30s auto-destruct)</span>
-<span style="color: #f87171;">⚠️  Detected OpenAI API Key in clipboard: sk-proj-***</span>
-<span style="color: #8b949e;">⏱️  Auto-destruct countdown started (30s remaining)</span>
-<span style="color: #34d399;">✓ Clipboard safely sanitized</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-clip">secretguard clipboard watch</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-clip')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 7. radar -->
-      <div class="cmd-card" data-category="pillar1">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar1">Pillar 1: Trojan Source &amp; Prompt Injection</span>
-          <div class="cmd-card-title">7. Trojan Source &amp; Injection Radar (`secretguard radar`)</div>
-          <div class="cmd-card-desc">
-            Detects bidirectional Unicode overrides (CVE-2021-42574 Trojan Source attacks), zero-width characters, homoglyphs, and hidden prompt injections designed to hijack AI agents like Claude Code or Cursor.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>trojan source radar</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard radar ./src</span>
-Scanning 148 files for invisible characters &amp; prompt injections...
-<span style="color: #f87171;">🚨 [src/auth.rs:32] Found Bidi Unicode Override (U+202E): Code visually reversed!</span>
-<span style="color: #f87171;">🚨 [prompts/system.md:14] Hidden zero-width prompt injection detected!</span>
-<span style="color: #34d399;">Scanned in 1.4ms — 2 stealth threats intercepted</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-radar">secretguard radar .</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-radar')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- ================= PILLAR 2: ZERO-KNOWLEDGE KEYSTORE & TEAM MESH ================= -->
-
-      <!-- 8. vault (Featured) -->
-      <div class="cmd-card featured" data-category="pillar2">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar2">Pillar 2: Encrypted Local Vault</span>
-          <div class="cmd-card-title">8. Encrypted Local Vault (`secretguard vault`)</div>
-          <div class="cmd-card-desc">
-            An encrypted local file vault using AES-256-GCM (with optional Argon2id passphrase-protected v4 mode). <em>Not hardware-isolated/HSM-backed.</em> Designed to minimize plaintext <code>.env</code> persistence on disk; default mode co-locates <code>.master.key</code> beside <code>vault.enc</code> (0600) under the same OS user.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>vault management</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard vault set OPENAI_API_KEY</span>
-<span style="color: #34d399;">🔐 Vault auto-initialized. Encrypted &amp; stored with AES-256-GCM.</span>
-
-<span style="color: #60a5fa;">$ secretguard vault set STRIPE_SECRET_KEY sk_live_&lt;DEMO_KEY&gt;</span>
-<span style="color: #34d399;">✓ Encrypted key 'STRIPE_SECRET_KEY' stored in local encrypted vault</span>
-
-<span style="color: #60a5fa;">$ secretguard vault run -- npm start</span>
-<span style="color: #34d399;">🚀 Process launched with decrypted env variables piped directly into memory!</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-vault">secretguard vault init</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-vault')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 9. mesh -->
-      <div class="cmd-card" data-category="pillar2">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar2">Pillar 2: Serverless P2P Sync</span>
-          <div class="cmd-card-title">9. Serverless P2P Team Secret Mesh (`secretguard mesh`)</div>
-          <div class="cmd-card-desc">
-            Share encrypted dev environment secrets across engineering teams without third-party cloud servers. Uses ChaCha20-Poly1305 authenticated encryption and decentralized peer discovery to keep team secrets synchronized safely.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>team secret mesh</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard mesh init --cluster frontend-core</span>
-<span style="color: #34d399;">🕸️ Initialized P2P Mesh cluster 'frontend-core'</span>
-
-<span style="color: #60a5fa;">$ secretguard mesh add-peer 192.168.1.45:9099 --key peer_pub_key_8a</span>
-<span style="color: #34d399;">✓ Verified peer connection. Handshake established via ChaCha20-Poly1305.</span>
-<span style="color: #34d399;">✓ 8 team secrets synchronized across 3 active peers.</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-mesh">secretguard mesh init</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-mesh')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 10. canary -->
-      <div class="cmd-card" data-category="pillar2">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar2">Pillar 2: Breach Tripwires</span>
-          <div class="cmd-card-title">10. Honeytoken Canary Tripwires (`secretguard canary`)</div>
-          <div class="cmd-card-desc">
-            Plant synthetic decoy AWS, GitHub, or Stripe honeytokens inside test directories or dummy config files. The instant an unauthorized agent or attacker attempts to query or leak them, SecretGuard triggers an immediate containment alert.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>canary generator</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard canary plant --provider aws --file ./tests/fixtures/config.json</span>
-<span style="color: #34d399;">🐤 Decoy AWS Honeytoken planted: AKIA_CANARY_TRIPWIRE_8731</span>
-<span style="color: #8b949e;">Monitoring file for unauthorized read access...</span>
-<span style="color: #f87171;">🚨 ALERT: Rogue script attempted to read canary token!</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-canary">secretguard canary plant --provider aws</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-canary')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- ================= PILLAR 3: REPOSITORY AUDITING & REMEDIATION ================= -->
-
-      <!-- 11. time-machine (Featured) -->
-      <div class="cmd-card featured" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Surgical Git Remediation</span>
-          <div class="cmd-card-title">11. Cryptographic Git History Scrubber (`secretguard time-machine`)</div>
-          <div class="cmd-card-desc">
-            Accidentally committed an AWS secret or OpenAI token 10 commits ago? <code>time-machine</code> rewrites commit trees surgically, scrubs the leak across all branch histories, and maintains repo integrity in seconds without destructive git resets.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>git time-machine scrubber</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard time-machine scan</span>
-Scanning commit history (248 commits)...
-<span style="color: #f87171;">⚠️  Found leaked Stripe Live Key in commit 4f8a12e (8 days ago)</span>
-
-<span style="color: #60a5fa;">$ secretguard time-machine scrub --commit 4f8a12e</span>
-<span style="color: #34d399;">📦 Automatic safety backup created at .git/refs/original/</span>
-<span style="color: #34d399;">✓ Rewrote 8 commits. Replaced target secret with [REDACTED].</span>
-<span style="color: #34d399;">✓ Git repository sanitized cleanly in 0.42s!</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-timemachine">secretguard time-machine scan</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-timemachine')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 12. scan / Codebase Scanner -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Local Codebase Scanner</span>
-          <div class="cmd-card-title">12. High-Speed Codebase Scanner (`secretguard scan`)</div>
-          <div class="cmd-card-desc">
-            Recursively scans source trees, configuration files, and git diffs locally in native Rust. Includes structured <code>--json</code> output for CI/CD integration with GitHub Actions, GitLab CI, and CircleCI.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>codebase scan</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard scan ./src --json</span>
-{
-  "total_files": 142,
-  "lines_scanned": 18450,
-  "scan_duration_ms": 7.42,
-  "throughput_lines_sec": 2486522,
-  "findings": []
-}
-<span style="color: #34d399;">✓ 0 secrets found. Clean codebase.</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-scan">secretguard scan .</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-scan')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 13. verify / Key Status -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Zero-Privilege Key Inspector</span>
-          <div class="cmd-card-title">13. Key Status &amp; Scope Inspector (`secretguard verify`)</div>
-          <div class="cmd-card-desc">
-            Safely probes an API key (OpenAI, Stripe, GitHub, Anthropic) using zero-privilege status endpoints. Checks if the key is active, detects its exact granted scopes, and displays rate-limits without executing expensive operations.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>token status verifier</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard verify sk-proj-8712398a7sdf...</span>
-<span style="color: #34d399;">✓ Provider:  OpenAI API</span>
-<span style="color: #34d399;">✓ Status:    ACTIVE</span>
-<span style="color: #34d399;">✓ Scopes:    model.read, chat.completions</span>
-<span style="color: #34d399;">✓ Tier:      Tier 4 (Usage limit: $5,000 / mo)</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-verify">secretguard verify &lt;token&gt;</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-verify')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 14. blast-radius -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Blast Radius Graph</span>
-          <div class="cmd-card-title">14. Blast Radius Graph (`secretguard blast-radius`)</div>
-          <div class="cmd-card-desc">
-            Maps out the exact blast radius of a compromised token across your microservices, databases, and third-party SaaS connections, allowing incident responders to immediately isolate compromised nodes.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>footprint analyzer</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard blast-radius AKIA_PROD_DEPLOYER</span>
-Analyzing token permissions &amp; microservice footprint...
-<span style="color: #f87171;">⚠️  Vulnerable Services:</span>
-    ├── AWS S3: [prod-user-uploads, prod-backups] (Read/Write)
-    ├── AWS Lambda: [payment-processor] (Admin)
-    └── AWS RDS: [postgres-primary] (Full Snapshot Access)
-<span style="color: #f87171;">Criticality Score: 9.4/10 (High Severity Exposure)</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-blast">secretguard blast-radius &lt;key&gt;</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-blast')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 15. audit & clean-history -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Shell History Scanner</span>
-          <div class="cmd-card-title">15. Shell History Audit &amp; Cleanup (`secretguard audit`)</div>
-          <div class="cmd-card-desc">
-            Audits your existing <code>~/.zsh_history</code> or <code>~/.bash_history</code> files for past leaks. Run <code>secretguard clean-history</code> to atomically sanitize compromised lines with automatic timestamped backups.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>history audit</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard audit</span>
-Scanning ~/.zsh_history (4,820 commands)...
-<span style="color: #f87171;">⚠️  Line 142: AWS Access Key (AKIA...)</span>
-<span style="color: #f87171;">⚠️  Line 891: Database Password (postgres://admin:P@ss...)</span>
-<span style="color: #34d399;">Run 'secretguard clean-history' to safely sanitize these lines!</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-audit">secretguard audit</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-audit')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 16. compliance report -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: SOC 2 &amp; HIPAA Compliance</span>
-          <div class="cmd-card-title">16. Security &amp; Compliance Audit (`secretguard report`)</div>
-          <div class="cmd-card-desc">
-            Generates standardized security compliance reports in Markdown, JSON, and PDF covering SOC 2 Type II, HIPAA, PCI-DSS, and GDPR requirements for developer workstations and CI/CD pipelines.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>compliance report generator</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard report . --standard soc2</span>
-Auditing repository for SOC 2 Type II controls...
-<span style="color: #34d399;">✓ Control CC6.1: Key storage isolation PASSED</span>
-<span style="color: #34d399;">✓ Control CC6.6: Pre-commit hook validation PASSED</span>
-<span style="color: #34d399;">✓ Control CC6.7: Plaintext token absence PASSED</span>
-<span style="color: #34d399;">📄 Compliance Report written to ./audit_report_soc2.json</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-report">secretguard report .</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-report')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 17. docker -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Dockerfile X-Ray</span>
-          <div class="cmd-card-title">17. Container &amp; Dockerfile X-Ray (`secretguard docker`)</div>
-          <div class="cmd-card-desc">
-            Scans multi-stage Dockerfiles and container image manifests for leaked ARG, ENV, or embedded SSH credentials before building images that could get pushed to public registries.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>dockerfile scanner</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard docker Dockerfile</span>
-Inspecting Dockerfile layers and ARG/ENV instructions...
-<span style="color: #f87171;">⚠️  Line 8: [ARG GITHUB_TOKEN] - Secret persisted into image layer cache!</span>
-<span style="color: #8b949e;">Recommendation: Use '--mount=type=secret' instead of ARG.</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-docker">secretguard docker Dockerfile</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-docker')">Copy Command</button>
-        </div>
-      </div>
-
-      <!-- 18. panic -->
-      <div class="cmd-card" data-category="pillar3">
-        <div class="cmd-card-header">
-          <span class="cmd-badge badge-pillar3">Pillar 3: Emergency Kill-Switch</span>
-          <div class="cmd-card-title">18. Developer Panic Kill-Switch (`secretguard panic`)</div>
-          <div class="cmd-card-desc">
-            Emergency lockdown: instantly purges running shell history, zeroes memory-cached environment variables, terminates background test proxies, and locks hardware vaults in one atomic command.
-          </div>
-        </div>
-        <div class="cmd-terminal-top">
-          <div class="mac-dots"><span class="mac-dot"></span><span class="mac-dot"></span><span class="mac-dot"></span></div>
-          <span>emergency kill-switch</span>
-        </div>
-        <div class="cmd-terminal-box"><span style="color: #60a5fa;">$ secretguard panic --force</span>
-<span style="color: #f87171;">🚨 ENGAGING EMERGENCY SYSTEM LOCKDOWN</span>
-<span style="color: #34d399;">✓ Purged in-memory terminal buffers</span>
-<span style="color: #34d399;">✓ Terminated active TLS mock proxies</span>
-<span style="color: #34d399;">✓ Zeroed environment keystores</span>
-<span style="color: #34d399;">✓ Hardware vault securely locked</span></div>
-        <div class="cmd-terminal-action">
-          <span class="cmd-syntax" id="syntax-panic">secretguard panic --force</span>
-          <button class="copy-btn-sm" onclick="copySnippet('syntax-panic')">Copy Command</button>
-        </div>
-      </div>
-
-    </div>
-  </section>
-
-  <!-- QUICK DOWNLOAD & CLI CHEAT SHEET (Easy Download Reference) -->
-  <section class="container" id="cheatsheet">
-    <div class="cheatsheet-table-wrap">
-      <div class="cheatsheet-header">
-        <div>
-          <div class="cheatsheet-title">⚡ CLI Command Cheatsheet &amp; Download Reference</div>
-          <p style="font-size: 0.85rem; color: var(--text-secondary); margin-top: 4px;">
-            Copy and run any command instantly in your terminal. Zero dependencies, pure native Rust.
-          </p>
-        </div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th style="width: 220px;">COMMAND</th>
-            <th style="width: 130px;">PILLAR</th>
-            <th>PURPOSE &amp; CAPABILITY</th>
-            <th style="width: 120px; text-align: right;">ACTION</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-hook">secretguard hook zsh</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Attaches interactive pre-exec hook to help redact credentials before history write</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-hook')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-agent">secretguard protect-agent</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Shields Claude Code &amp; Cursor AI agent workspace configs from leaking</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-agent')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-tun">secretguard tun start</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Zero-Knowledge TLS Secret Swapper (in-flight network token replacement)</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-tun')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-wrap">secretguard wrap &lt;cmd&gt;</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Live screen share cloaking: hides tokens from stdout during Zoom calls</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-wrap')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-shield">secretguard shield auto</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Monitors conference apps (Zoom, Teams, Meet) and engages privacy mode</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-shield')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-clip">secretguard clipboard watch</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Auto-destruct timer for OS clipboard to prevent token theft by background apps</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-clip')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-radar">secretguard radar .</code></td>
-            <td><span class="cmd-badge badge-pillar1">Pillar 1</span></td>
-            <td>Trojan Source (CVE-2021-42574) and invisible prompt injection detector</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-radar')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-vault">secretguard vault set &lt;KEY&gt;</code></td>
-            <td><span class="cmd-badge badge-pillar2">Pillar 2</span></td>
-            <td>Encrypted local file vault (AES-256-GCM; optional Argon2id v4 mode)</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-vault')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-mesh">secretguard mesh init</code></td>
-            <td><span class="cmd-badge badge-pillar2">Pillar 2</span></td>
-            <td>Serverless P2P team secret sync using ChaCha20-Poly1305 encryption</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-mesh')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-canary">secretguard canary plant</code></td>
-            <td><span class="cmd-badge badge-pillar2">Pillar 2</span></td>
-            <td>Plants decoy honeytoken tripwires to detect repository breach attempts</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-canary')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-tm">secretguard time-machine scan</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Surgically rewrites Git commit history to scrub past secret leaks safely</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-tm')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-scan">secretguard scan . --json</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Blazing codebase scanner (2.4M lines/sec) with structured CI/CD telemetry</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-scan')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-verify">secretguard verify &lt;token&gt;</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Probes key validity, privileges, granted scopes and usage rate-limits</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-verify')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-blast">secretguard blast-radius &lt;key&gt;</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Maps out dependency graph and blast radius across microservices and DBs</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-blast')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-audit">secretguard audit</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Finds historical leaks in ~/.zsh_history and ~/.bash_history</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-audit')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-clean">secretguard clean-history</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Atomically cleans shell history with timestamped recovery backup</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-clean')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-report">secretguard report .</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Generates SOC 2 Type II, HIPAA, and GDPR compliance audit reports</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-report')">Copy</button></td>
-          </tr>
-          <tr>
-            <td><code style="color: #93c5fd;" id="cs-panic">secretguard panic --force</code></td>
-            <td><span class="cmd-badge badge-pillar3">Pillar 3</span></td>
-            <td>Emergency developer kill-switch: purges buffers, locks vaults, zeroizes keys</td>
-            <td style="text-align: right;"><button class="copy-btn-sm" onclick="copySnippet('cs-panic')">Copy</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- Live Interactive Sandbox -->
-  <section class="container" id="playground">
-    <h2 class="section-headline">Interactive Live Sandbox</h2>
-    <p class="section-subhead">Test any command line or select a preset to evaluate detection latency and redaction.</p>
-
-    <div class="sandbox-wrap">
-      <div class="sandbox-window">
-        <div class="sandbox-top">
-          <div class="mac-dots">
-            <span class="mac-dot"></span>
-            <span class="mac-dot"></span>
-            <span class="mac-dot"></span>
-          </div>
-          <span style="font-family: var(--code-font); font-size: 0.78rem; color: var(--text-tertiary);">dual-engine verification</span>
-          <span style="font-family: var(--code-font); font-size: 0.74rem; color: var(--mint); font-weight: 600;">MODE: LOCAL / OFFLINE</span>
-        </div>
-
-        <div class="sandbox-main">
-          <div class="sandbox-subhead">
-            <span>Type any command or select a preset:</span>
-            <span class="kbd-hint">Hotkeys: 1, 2, 3, 4, 5</span>
-          </div>
-          <input 
-            type="text" 
-            id="testInput" 
-            class="sandbox-input" 
-            value="curl -H 'Authorization: Bearer &lt;OPENAI_EXAMPLE_TOKEN&gt;' https://api.openai.com"
-          />
-
-          <div class="preset-row">
-            <button class="preset-chip" onclick="setPreset('openai')">1. OpenAI Key</button>
-            <button class="preset-chip" onclick="setPreset('aws')">2. AWS Key</button>
-            <button class="preset-chip" onclick="setPreset('postgres')">3. Postgres URI</button>
-            <button class="preset-chip" onclick="setPreset('github')">4. GitHub Token</button>
-            <button class="preset-chip" onclick="setPreset('clean')">5. Clean Git Command</button>
-          </div>
-
-          <!-- Shannon Entropy Gauge -->
-          <div class="entropy-bar-wrap">
-            <div class="entropy-header">
-              <span>Shannon Entropy Analysis:</span>
-              <span id="entropyScore" style="color: var(--mint); font-weight: 600;">H = 3.84 bits/symbol (High Entropy Secret Detected)</span>
+    <!-- Three Pillars -->
+    <section class="section" id="pillars">
+      <div class="container">
+        <span class="section-eyebrow">Three Product Pillars</span>
+        <h2 class="section-title">One local security layer. Three focused capabilities.</h2>
+        <p class="section-sub">Use only what you need—every pillar works independently and runs locally with zero telemetry.</p>
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-kicker k-blue">Pillar 1 · Terminal</span>
+            <h3>Terminal Secret Shield</h3>
+            <p>Interactive pre-exec hooks for Zsh, Bash, Fish, NuShell, and PowerShell, plus live stdout/stderr masking, clipboard auto-clear, and Trojan Source detection.</p>
+            <div class="cmd-list">
+              <span class="cmd-pill">hook</span>
+              <span class="cmd-pill">wrap</span>
+              <span class="cmd-pill">clipboard</span>
+              <span class="cmd-pill">radar</span>
+              <span class="cmd-pill">audit history</span>
             </div>
-            <div class="entropy-track">
-              <div id="entropyBar" class="entropy-fill" style="width: 78%; background: var(--danger);"></div>
+          </article>
+          <article class="card">
+            <span class="card-kicker k-indigo">Pillar 2 · AI Agents</span>
+            <h3>AI Coding Agent Guard</h3>
+            <p>Cooperative stdio MCP mediation with deny-first policy authorization, workspace-bound filesystem traversal, Ghost Token decoys, and firewall wrapper mode.</p>
+            <div class="cmd-list">
+              <span class="cmd-pill">mcp-server</span>
+              <span class="cmd-pill">ghost</span>
+              <span class="cmd-pill">firewall</span>
+              <span class="cmd-pill">broker</span>
+              <span class="cmd-pill">policy</span>
+            </div>
+          </article>
+          <article class="card">
+            <span class="card-kicker k-emerald">Pillar 3 · Storage &amp; Response</span>
+            <h3>Local Credential Vault</h3>
+            <p>AES-256-GCM + Argon2id local keystore with restrictive OS file permissions, parent-caller checked env injection, P2P team mesh, and local key quarantine.</p>
+            <div class="cmd-list">
+              <span class="cmd-pill">vault</span>
+              <span class="cmd-pill">mesh</span>
+              <span class="cmd-pill">canary</span>
+              <span class="cmd-pill">immune</span>
+              <span class="cmd-pill">audit-ledger</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Signature Interactive Architecture Visualization -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <span class="section-eyebrow">Architecture</span>
+        <h2 class="section-title">Inside SecretGuard</h2>
+        <p class="section-sub">One local security layer. Multiple protection boundaries. Your credentials stay under your control. Hover or click any component or connection below to inspect what runs and where.</p>
+
+        <div class="arch-shell">
+          <div class="arch-toolbar">
+            <div class="arch-legend">
+              <span><i class="swatch" style="background:var(--blue)"></i>Entry Points</span>
+              <span><i class="swatch" style="background:var(--indigo)"></i>Mediation &amp; Policy</span>
+              <span><i class="swatch" style="background:var(--emerald)"></i>Protection &amp; Vault</span>
+              <span><i class="swatch" style="background:var(--amber)"></i>Audit Records</span>
+            </div>
+            <button class="arch-reset" id="archReset" type="button">Reset Overview</button>
+          </div>
+
+          <!-- Desktop Interactive SVG -->
+          <div class="arch-desktop-wrap">
+            <svg class="arch-svg" viewBox="0 0 1160 520" role="img" aria-label="Interactive SecretGuard architecture diagram">
+              <defs>
+                <marker id="arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#60a5fa"/></marker>
+                <marker id="arr-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#818cf8"/></marker>
+                <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399"/></marker>
+                <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#fbbf24"/></marker>
+              </defs>
+
+              <!-- Curved Connectors -->
+              <g class="arch-edge" data-edge="e-term-detect" data-from="terminal" data-to="detect" tabindex="0" role="button" aria-label="Terminal to Detection and Redaction connection">
+                <path class="edge-line" d="M 240 88 C 390 88, 430 402, 600 402" fill="none" stroke="#60a5fa" stroke-width="1.6" stroke-opacity="0.72" marker-end="url(#arr-blue)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-agent-mcp" data-from="agent" data-to="mcp" tabindex="0" role="button" aria-label="AI Agent to MCP and IPC Gateway connection">
+                <path class="edge-line" d="M 240 245 C 280 245, 295 205, 335 205" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-mcp-session" data-from="mcp" data-to="session" tabindex="0" role="button" aria-label="MCP and IPC Gateway to AgentSessionManager connection">
+                <path class="edge-line" d="M 535 190 C 570 190, 575 110, 620 110" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-session-auth" data-from="session" data-to="auth" tabindex="0" role="button" aria-label="AgentSessionManager to ToolAuthorizationEngine connection">
+                <path class="edge-line" d="M 820 110 C 865 110, 875 195, 920 195" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-ci-detect" data-from="ci" data-to="detect" tabindex="0" role="button" aria-label="CI and Artifact Scanner to Detection and Redaction connection">
+                <path class="edge-line" d="M 240 412 C 390 412, 460 412, 600 412" fill="none" stroke="#60a5fa" stroke-width="1.6" stroke-opacity="0.72" marker-end="url(#arr-blue)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-auth-vault" data-from="auth" data-to="vault" tabindex="0" role="button" aria-label="ToolAuthorizationEngine to Encrypted Local Vault connection">
+                <path class="edge-line" d="M 1025 256 C 1025 295, 1025 322, 1025 360" fill="none" stroke="#34d399" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-emerald)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-auth-audit" data-from="auth" data-to="audit" tabindex="0" role="button" aria-label="ToolAuthorizationEngine to AuditLedger connection">
+                <path class="edge-line" d="M 920 228 C 875 228, 865 278, 820 278" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-amber)"/>
+              </g>
+
+              <g class="arch-edge" data-edge="e-detect-audit" data-from="detect" data-to="audit" tabindex="0" role="button" aria-label="Detection and Redaction to AuditLedger connection">
+                <path class="edge-line" d="M 710 360 C 710 342, 710 332, 710 320" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-opacity="0.72" marker-end="url(#arr-amber)"/>
+              </g>
+
+              <!-- Nodes -->
+              <g class="arch-node" data-node="terminal" tabindex="0" role="button" aria-label="Terminal and CLI node">
+                <rect class="node-bg" x="30" y="45" width="210" height="94" rx="12" fill="#0e131e" stroke="#2c4a7a" stroke-width="1.4"/>
+                <text x="48" y="71" fill="#60a5fa" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">ENTRY POINT</text>
+                <text x="48" y="96" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">Terminal / CLI</text>
+                <text x="48" y="117" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">hook · wrap · scan · doctor</text>
+              </g>
+
+              <g class="arch-node" data-node="agent" tabindex="0" role="button" aria-label="AI Agent and MCP Client node">
+                <rect class="node-bg" x="30" y="198" width="210" height="94" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="48" y="224" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">ENTRY POINT</text>
+                <text x="48" y="249" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">AI Agent / MCP Client</text>
+                <text x="48" y="270" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">stdio JSON-RPC (cooperative)</text>
+              </g>
+
+              <g class="arch-node" data-node="ci" tabindex="0" role="button" aria-label="CI and Artifact Scanner node">
+                <rect class="node-bg" x="30" y="362" width="210" height="92" rx="12" fill="#0e131e" stroke="#2c4a7a" stroke-width="1.4"/>
+                <text x="48" y="388" fill="#60a5fa" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">ENTRY POINT</text>
+                <text x="48" y="413" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">CI / Artifact Scanner</text>
+                <text x="48" y="434" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">zip · tar · Docker/OCI · SARIF</text>
+              </g>
+
+              <g class="arch-node" data-node="mcp" tabindex="0" role="button" aria-label="MCP and IPC Gateway node">
+                <rect class="node-bg" x="335" y="158" width="200" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="353" y="184" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">MEDIATION</text>
+                <text x="353" y="209" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">MCP &amp; IPC Gateway</text>
+                <text x="353" y="230" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">mcp.rs · ipc.rs (64 KiB cap)</text>
+              </g>
+
+              <g class="arch-node" data-node="session" tabindex="0" role="button" aria-label="AgentSessionManager node">
+                <rect class="node-bg" x="620" y="64" width="200" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="638" y="90" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">IDENTITY &amp; SESSION</text>
+                <text x="638" y="115" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14.5" font-weight="700">AgentSessionManager</text>
+                <text x="638" y="136" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">TTLs · replay &amp; revocation</text>
+              </g>
+
+              <g class="arch-node" data-node="auth" tabindex="0" role="button" aria-label="ToolAuthorizationEngine node">
+                <rect class="node-bg" x="920" y="164" width="210" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="938" y="190" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">AUTHORIZATION</text>
+                <text x="938" y="215" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14" font-weight="700">ToolAuthorizationEngine</text>
+                <text x="938" y="236" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">Deny-first · workspace_fs</text>
+              </g>
+
+              <g class="arch-node" data-node="audit" tabindex="0" role="button" aria-label="AuditLedger node">
+                <rect class="node-bg" x="620" y="236" width="200" height="84" rx="12" fill="#0e131e" stroke="#6b5220" stroke-width="1.4"/>
+                <text x="638" y="260" fill="#fbbf24" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">SECURITY RECORDS</text>
+                <text x="638" y="283" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">AuditLedger</text>
+                <text x="638" y="303" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">HMAC-SHA256 hash chain</text>
+              </g>
+
+              <g class="arch-node" data-node="detect" tabindex="0" role="button" aria-label="Detection and Redaction node">
+                <rect class="node-bg" x="600" y="362" width="220" height="92" rx="12" fill="#0e131e" stroke="#1e5e46" stroke-width="1.4"/>
+                <text x="618" y="388" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">PROTECTION</text>
+                <text x="618" y="413" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">Detection &amp; Redaction</text>
+                <text x="618" y="434" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">RegexSet · Entropy · [REDACTED]</text>
+              </g>
+
+              <g class="arch-node" data-node="vault" tabindex="0" role="button" aria-label="Encrypted Local Vault node">
+                <rect class="node-bg" x="920" y="362" width="210" height="92" rx="12" fill="#0e131e" stroke="#1e5e46" stroke-width="1.4"/>
+                <text x="938" y="388" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">LOCAL STORAGE</text>
+                <text x="938" y="413" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">Encrypted Local Vault</text>
+                <text x="938" y="434" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">AES-256-GCM · Argon2id</text>
+              </g>
+
+              <g class="arch-edge-pill" data-edge="e-term-detect">
+                <rect x="330" y="76" width="126" height="22" rx="11" fill="#0d121d" stroke="#25324a"/>
+                <text class="arch-edge-label" x="393" y="91" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Command / output</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-agent-mcp">
+                <rect x="249" y="212" width="78" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
+                <text class="arch-edge-label" x="288" y="227" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Tool request</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-mcp-session">
+                <rect x="528" y="136" width="88" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
+                <text class="arch-edge-label" x="572" y="151" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Peer PID auth</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-session-auth">
+                <rect x="822" y="114" width="96" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
+                <text class="arch-edge-label" x="870" y="129" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Session context</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-ci-detect">
+                <rect x="348" y="401" width="144" height="22" rx="11" fill="#0d121d" stroke="#25324a"/>
+                <text class="arch-edge-label" x="420" y="416" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Archive / layer bytes</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-auth-vault">
+                <rect x="964" y="298" width="122" height="22" rx="11" fill="#0d121d" stroke="#1e4437"/>
+                <text class="arch-edge-label" x="1025" y="313" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Allowed / denied</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-auth-audit">
+                <rect x="823" y="264" width="94" height="22" rx="11" fill="#0d121d" stroke="#4d3d19"/>
+                <text class="arch-edge-label" x="870" y="279" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Sanitized event</text>
+              </g>
+            </svg>
+          </div>
+
+          <!-- Mobile Stacked Architecture View -->
+          <div class="arch-mobile-list" id="archMobileList">
+            <button class="arch-m-card" type="button" data-node="terminal"><div class="arch-m-meta" style="color:var(--blue)">Entry Point</div><div class="arch-m-title">Terminal / CLI</div><div class="arch-m-desc">Interactive shell hooks, wrap, scan, and doctor.</div></button>
+            <button class="arch-m-card" type="button" data-node="agent"><div class="arch-m-meta" style="color:var(--indigo)">Entry Point</div><div class="arch-m-title">AI Agent / MCP Client</div><div class="arch-m-desc">Cooperative stdio JSON-RPC requests from MCP clients.</div></button>
+            <button class="arch-m-card" type="button" data-node="ci"><div class="arch-m-meta" style="color:var(--blue)">Entry Point</div><div class="arch-m-title">CI / Artifact Scanner</div><div class="arch-m-desc">Offline archive, Docker/OCI, and package scanning (SARIF 2.1.0).</div></button>
+            <button class="arch-m-card" type="button" data-node="mcp"><div class="arch-m-meta" style="color:var(--indigo)">Mediation</div><div class="arch-m-title">MCP &amp; IPC Gateway</div><div class="arch-m-desc">Bounded frames, constant-time bearer token auth, kernel peer PID binding.</div></button>
+            <button class="arch-m-card" type="button" data-node="session"><div class="arch-m-meta" style="color:var(--indigo)">Identity &amp; Session</div><div class="arch-m-title">AgentSessionManager</div><div class="arch-m-desc">CSPRNG session IDs, TTLs, revocation tombstones, replay checks.</div></button>
+            <button class="arch-m-card" type="button" data-node="auth"><div class="arch-m-meta" style="color:var(--indigo)">Authorization</div><div class="arch-m-title">ToolAuthorizationEngine</div><div class="arch-m-desc">Deny-first policy &amp; TOCTOU-resistant workspace_fs traversal.</div></button>
+            <button class="arch-m-card" type="button" data-node="detect"><div class="arch-m-meta" style="color:var(--emerald)">Protection</div><div class="arch-m-title">Detection &amp; Redaction</div><div class="arch-m-desc">RegexSet + Shannon entropy (H ≥ 3.6) with default redaction.</div></button>
+            <button class="arch-m-card" type="button" data-node="vault"><div class="arch-m-meta" style="color:var(--emerald)">Local Storage</div><div class="arch-m-title">Encrypted Local Vault</div><div class="arch-m-desc">AES-256-GCM + Argon2id, atomic replacement, OS file permissions.</div></button>
+            <button class="arch-m-card" type="button" data-node="audit"><div class="arch-m-meta" style="color:var(--amber)">Security Records</div><div class="arch-m-title">AuditLedger</div><div class="arch-m-desc">Tamper-evident HMAC-SHA256 hash chain with sanitized events.</div></button>
+          </div>
+
+          <div class="arch-inspector" id="archInspector" aria-live="polite">
+            <div>
+              <div class="arch-inspector-title" id="archTitle">Select a component or connection</div>
+              <p class="arch-inspector-body" id="archBody">Click any card or curved path above to inspect its verified source module, role, and boundary. Terminal scanning, MCP authorization, vault operations, and offline artifact scanning are distinct paths—not every command passes through every box.</p>
+            </div>
+            <div class="arch-inspector-meta" id="archMeta">Verified against ARCHITECTURE.md</div>
+          </div>
+        </div>
+
+        <div class="lifecycle-grid">
+          <div class="lifecycle-step"><div class="lifecycle-num">01 / INITIATE</div><strong>Operation Starts</strong><span>A developer terminal, CI pipeline, or participating MCP client triggers a supported command or tool call.</span></div>
+          <div class="lifecycle-step"><div class="lifecycle-num">02 / MEDIATE</div><strong>Relevant Path Applies</strong><span>Terminal scans invoke Detection &amp; Redaction directly; MCP calls pass through <code>mcp.rs</code> and <code>ipc.rs</code> with kernel peer PID checks.</span></div>
+          <div class="lifecycle-step"><div class="lifecycle-num">03 / SESSION</div><strong>Identity &amp; Context</strong><span><code>AgentSessionManager</code> validates session TTLs, revocation state, and monotonic sequence numbers.</span></div>
+          <div class="lifecycle-step"><div class="lifecycle-num">04 / EVALUATE</div><strong>Deny-First Policy</strong><span><code>ToolAuthorizationEngine</code> evaluates file, shell, and network rules alongside <code>workspace_fs</code> safe-open checks.</span></div>
+          <div class="lifecycle-step"><div class="lifecycle-num">05 / ENFORCE</div><strong>Allow or Deny</strong><span>Operations are allowed, redacted, or fail-closed denied according to policy and lock health.</span></div>
+          <div class="lifecycle-step"><div class="lifecycle-num">06 / RECORD</div><strong>Sanitized Audit Event</strong><span>Relevant security events are appended to the HMAC-SHA256 hash-chained <code>AuditLedger</code> without raw secret values.</span></div>
+        </div>
+
+        <div class="doc-links">
+          <a class="doc-chip" href="https://github.com/hemanathk636/secretguard/blob/main/ARCHITECTURE.md" rel="noopener">ARCHITECTURE.md</a>
+          <a class="doc-chip" href="https://github.com/hemanathk636/secretguard/blob/main/THREAT_MODEL.md" rel="noopener">THREAT_MODEL.md</a>
+          <a class="doc-chip" href="https://github.com/hemanathk636/secretguard/blob/main/SECURITY.md" rel="noopener">SECURITY.md</a>
+          <a class="doc-chip" href="https://github.com/hemanathk636/secretguard/blob/main/docs/MCP_INTEGRATION.md" rel="noopener">docs/MCP_INTEGRATION.md</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Real Demo -->
+    <section class="section" id="demo">
+      <div class="container">
+        <span class="section-eyebrow">Real Demonstration</span>
+        <h2 class="section-title">Captured output. Redacted by default.</h2>
+        <p class="section-sub">Real output captured from running <code>secretguard scan</code> against a disposable directory containing a synthetic AWS-style example key.</p>
+        <div class="grid-2">
+          <div class="terminal-box">
+            <div class="terminal-bar"><span>secretguard scan (real captured output)</span><button class="copy-btn" data-copy="demo-scan">Copy cmd</button></div>
+            <pre id="demo-scan"><span class="c-blue">$ secretguard scan /tmp/sg-readme-demo</span>
+🔍 SecretGuard Advanced Scanner: Inspecting '/tmp/sg-readme-demo'...
+
+<span class="c-amber">⚠️  [SG001 | Critical Severity | High Confidence]</span> /tmp/sg-readme-demo/.env:1 (AWS Access Key) [1x]
+   Reason:   Matched provider pattern: Amazon Web Services Access Key ID
+   Redacted: <span class="c-green">AWS_ACCESS_KEY_ID=[REDACTED]</span>
+
+────────────────────────────────────────────
+Files Scanned:       1
+Lines Scanned:       1
+Scan Status:         🚨 Findings (Exposed credentials detected)
+Execution Time:      17 ms
+🚨 Found 1 exposed credential(s) across 1 group(s)!</pre>
+          </div>
+          <div class="terminal-box">
+            <div class="terminal-bar"><span>artifact, docker, package &amp; vault workflows</span><button class="copy-btn" data-copy="demo-workflows">Copy</button></div>
+            <pre id="demo-workflows"><span class="c-dim"># Offline archive, Docker/OCI &amp; package scanning (0/1/2 exit codes)</span>
+secretguard artifact scan dist/release.zip
+secretguard docker image app-image.tar
+secretguard package scan my-pkg-1.0.0.tgz \
+  --format sarif --sarif-no-snippet --output pkg.sarif
+
+<span class="c-dim"># Encrypted local vault (prompts hidden; checks parent caller)</span>
+secretguard vault init
+secretguard vault set OPENAI_API_KEY
+secretguard vault run OPENAI_API_KEY -- python app.py
+
+<span class="c-dim"># AI coding agent stdio MCP server</span>
+secretguard mcp-server</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison -->
+    <section class="section" id="difference">
+      <div class="container">
+        <span class="section-eyebrow">Complementary Design</span>
+        <h2 class="section-title">How SecretGuard differs from commit &amp; CI scanners</h2>
+        <p class="section-sub">Keep using Gitleaks and Trivy for repositories and CI pipelines. SecretGuard adds local workstation protection before a secret reaches Git.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Capability</th><th>Typical Commit / CI Scanner (e.g., Gitleaks, Trivy)</th><th>SecretGuard</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Repo &amp; Git history scanning</strong></td><td>Core strength</td><td>Included (<code>scan</code>, <code>audit git</code>)</td></tr>
+              <tr><td><strong>Interactive shell command &amp; history guard</strong></td><td>Out of scope</td><td>Included (<code>hook</code>, <code>audit history</code>, <code>clean-history</code>)</td></tr>
+              <tr><td><strong>Live stdout/stderr redaction</strong></td><td>Out of scope</td><td>Included (<code>wrap</code>)</td></tr>
+              <tr><td><strong>AI-agent / MCP policy &amp; decoy tokens</strong></td><td>Out of scope</td><td>Included (<code>ghost</code>, <code>firewall</code>, <code>mcp-server</code>, <code>broker</code>)</td></tr>
+              <tr><td><strong>Encrypted local vault &amp; env injection</strong></td><td>Out of scope</td><td>Included (<code>vault</code>, <code>mesh</code>)</td></tr>
+              <tr><td><strong>Offline archive, Docker/OCI &amp; package scan</strong></td><td>Supported in tools like Trivy</td><td>Included (<code>artifact</code>, <code>docker</code>, <code>package</code>, SARIF 2.1.0)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security Boundaries -->
+    <section class="section" id="security">
+      <div class="container">
+        <span class="section-eyebrow">Security &amp; Trust</span>
+        <h2 class="section-title">Honest boundaries. Defensible claims.</h2>
+        <p class="section-sub">SecretGuard reduces accidental exposure; it does not replace OS-level security boundaries or claim certifications it does not hold.</p>
+        <div class="grid-3">
+          <div class="card"><span class="card-kicker k-emerald">Local-First</span><h3>Zero telemetry in core</h3><p>Scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run 100% offline. Network calls occur only when explicitly invoked.</p></div>
+          <div class="card"><span class="card-kicker k-emerald">Vault</span><h3>Local software encryption</h3><p>AES-256-GCM + Argon2id (64 MiB, t=3, p=1) with restrictive OS file permissions and atomic replacement—not HSM or hardware-isolated storage.</p></div>
+          <div class="card"><span class="card-kicker k-indigo">AI Agents</span><h3>Cooperative mediation</h3><p>Enforces deny-first policy on participating MCP/wrapper paths. It is not a kernel sandbox; native agent tools outside MCP can bypass it.</p></div>
+          <div class="card"><span class="card-kicker k-blue">Shell Hooks</span><h3>Interactive terminals only</h3><p>Pre-exec hooks guard interactive shells and do not intercept non-interactive <code>bash -c</code> commands or agent-spawned subprocesses.</p></div>
+          <div class="card"><span class="card-kicker k-amber">Detection</span><h3>Not exhaustive</h3><p>Regex + Shannon entropy (H ≥ 3.6) catches many common formats, but cannot guarantee detection of every secret or obfuscation technique.</p></div>
+          <div class="card"><span class="card-kicker k-amber">Audit Status</span><h3>No external audit claimed</h3><p>No independent third-party security audit or certification has been completed. Reviews to date are internal and automated.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quickstart -->
+    <section class="section" id="quickstart">
+      <div class="container">
+        <span class="section-eyebrow">Quickstart</span>
+        <h2 class="section-title">Up and scanning in minutes.</h2>
+        <p class="section-sub">Supported on macOS (Apple Silicon &amp; Intel), Linux (<code>x86_64</code>), and Windows (<code>x86_64</code> MSVC).</p>
+        <div class="grid-2">
+          <div class="card">
+            <span class="card-kicker k-blue">Verified Release Installers</span>
+            <h3>Prerequisites: <code>gh</code> + <code>minisign</code></h3>
+            <p>Both tools are mandatory. Installers verify the offline Minisign signature and GitHub OIDC SLSA provenance, failing closed on missing tools or errors.</p>
+            <div class="terminal-box" style="margin-top:14px">
+              <div class="terminal-bar"><span>macOS / Linux</span><button class="copy-btn" data-copy="inst-unix">Copy</button></div>
+              <pre id="inst-unix">curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash</pre>
+            </div>
+            <div class="terminal-box" style="margin-top:12px">
+              <div class="terminal-bar"><span>Windows PowerShell</span><button class="copy-btn" data-copy="inst-win">Copy</button></div>
+              <pre id="inst-win">irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex</pre>
             </div>
           </div>
-
-          <div class="telemetry-card">
-            <div class="telemetry-row">
-              <span class="telemetry-label">Status</span>
-              <span id="liveStatus" class="badge-danger">Secret Intercepted</span>
-            </div>
-            <div class="telemetry-row">
-              <span class="telemetry-label">Signature</span>
-              <span id="liveProvider" style="color: var(--text-main); font-weight: 600;">OpenAI API Key</span>
-            </div>
-            <div class="telemetry-row">
-              <span class="telemetry-label">Engine</span>
-              <span style="color: var(--mint); font-weight: 600;">Local native Rust (RegexSet + Entropy)</span>
-            </div>
-            <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.04);">
-              <div class="telemetry-label" style="margin-bottom: 5px;">Line Saved to ~/.zsh_history:</div>
-              <div id="liveOutput" style="color: #93c5fd; word-break: break-all; line-height: 1.45;">
-                curl -H 'Authorization: Bearer sk-p[REDACTED]' https://api.openai.com
-              </div>
+          <div class="card">
+            <span class="card-kicker k-emerald">Source Build &amp; First Scan</span>
+            <h3>Prerequisites: <code>Rust &gt;= 1.88</code> + C++ linker</h3>
+            <p>Windows requires VS 2022 C++ Build Tools (<code>link.exe</code>); Linux requires <code>build-essential</code>; macOS requires Xcode CLT. Source builds are separate from signed release binaries.</p>
+            <div class="terminal-box" style="margin-top:14px">
+              <div class="terminal-bar"><span>Cargo + first 5 minutes</span><button class="copy-btn" data-copy="inst-cargo">Copy</button></div>
+              <pre id="inst-cargo">cargo install secretguard --locked
+secretguard --version
+secretguard doctor
+secretguard scan .</pre>
             </div>
           </div>
         </div>
       </div>
-    </div>
-  </section>
+    </section>
 
-  <!-- Comparison Table -->
-  <section class="container" id="comparison">
-    <h2 class="section-headline">Comparison &amp; Architecture</h2>
-    <p class="section-subhead">How SecretGuard compares to traditional pre-commit scanners and secret managers.</p>
-
-    <div class="comparison-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th class="col-feature">FEATURE</th>
-            <th class="col-competitor">GITGUARDIAN / TRUFFLEHOG</th>
-            <th class="col-competitor">1PASSWORD CLI / DOPPLER</th>
-            <th class="col-target">SECRETGUARD (NATIVE RUST)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="col-feature">Interception Timing</td>
-            <td class="col-competitor"><span class="text-cross">✕ Too late</span> (Git commit / CI only)</td>
-            <td class="col-competitor"><span class="text-warn">⚠ Manual wrapper</span> (Requires <code>op run --</code>)</td>
-            <td class="col-target"><span class="text-check">✓ Real-Time Line Hook</span> (Millisecond you press Enter)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">Stops .zsh_history Leaks</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span> (History gets poisoned)</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span> (If wrapper is omitted)</td>
-            <td class="col-target"><span class="text-check">✓ Interactive Hook</span> (Zsh/Bash/PWSH interactive shells)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">Experimental TLS Secret Swapper</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span></td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span></td>
-            <td class="col-target"><span class="text-check">✓ Built-In</span> (<code>secretguard tun</code> in-flight swap)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">Git Time-Machine Scrubber</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span> (Alert only)</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span></td>
-            <td class="col-target"><span class="text-check">✓ Built-In</span> (Surgical commit rewrite in 0.4s)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">AI Agent Cache Shield</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span> (Ignores agent caches)</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span></td>
-            <td class="col-target"><span class="text-check">✓ Built-In</span> (Protects Claude Code &amp; Cursor)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">Serverless P2P Team Vault</td>
-            <td class="col-competitor"><span class="text-cross">✕ No</span></td>
-            <td class="col-competitor"><span class="text-warn">⚠ Cloud SaaS</span> ($$$ per seat)</td>
-            <td class="col-target"><span class="text-check">✓ Built-In</span> (<code>secretguard mesh</code> P2P sync)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">Typing Latency</td>
-            <td class="col-competitor"><span class="text-cross">✕ Slower</span> (CI / Python runtime)</td>
-            <td class="col-competitor"><span class="text-warn">⚠ Variable</span> (IPC daemon)</td>
-            <td class="col-target"><span class="text-check">✓ Fast Native Rust</span> (No runtime VM required)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">App Footprint &amp; Memory</td>
-            <td class="col-competitor"><span class="text-cross">✕ Heavy</span> (Python/Go/Docker runtimes)</td>
-            <td class="col-competitor"><span class="text-warn">⚠ Heavy</span> (Electron app + daemon)</td>
-            <td class="col-target"><span class="text-check">✓ Compact</span> (~3.6 MB Linux x86_64 binary, no background daemon)</td>
-          </tr>
-          <tr>
-            <td class="col-feature">Privacy &amp; Offline Guarantee</td>
-            <td class="col-competitor"><span class="text-warn">⚠ Cloud-dependent</span> (Sends tokens to API)</td>
-            <td class="col-competitor"><span class="text-warn">⚠ Cloud account required</span></td>
-            <td class="col-target"><span class="text-check">✓ Local-First</span> (Core scanning offline; optional HTTPS only when explicitly requested)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- Speed Comparison Chart -->
-  <section class="container" id="benchmarks" style="margin-bottom: 96px;">
-    <h2 class="section-headline">Speed Benchmarks: Why Native Rust Matters</h2>
-    <p class="section-subhead">Compiled native Rust runs locally without a Python/Node runtime. Use <code>secretguard doctor</code> to measure live detection latency on your own hardware.</p>
-
-    <div class="perf-chart">
-      <div class="perf-row">
-        <div class="perf-label">
-          <span style="color: var(--mint); font-weight: 600;">SecretGuard (Native Rust)</span>
-          <span style="color: var(--mint); font-weight: 600;">Measured locally via <code>secretguard doctor</code></span>
-        </div>
-        <div class="perf-track">
-          <div class="perf-bar" style="width: 3%; background: var(--mint);"></div>
+    <!-- FAQ -->
+    <section class="section" id="faq">
+      <div class="container">
+        <span class="section-eyebrow">FAQ</span>
+        <h2 class="section-title">Common questions</h2>
+        <div class="faq-list">
+          <details class="faq-item"><summary>Does SecretGuard send my credentials or source code to external servers?</summary><p>No for core features. Scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run 100% offline with zero telemetry.</p></details>
+          <details class="faq-item"><summary>Which AI agents and integrations are supported today?</summary><p>Verified stdio MCP integration documentation covers Cursor, Claude Desktop, and Devin Desktop via <code>secretguard mcp-server</code>. See <code>docs/MCP_INTEGRATION.md</code> for setup and limitations.</p></details>
+          <details class="faq-item"><summary>Can I use SecretGuard in GitHub Actions and CI/CD?</summary><p>Yes. SecretGuard ships <code>action.yml</code> and offline <code>artifact scan</code>, <code>docker image</code>, and <code>package scan</code> subcommands with text, JSON, and SARIF 2.1.0 output and strict <code>0</code> / <code>1</code> / <code>2</code> exit codes.</p></details>
+          <details class="faq-item"><summary>Are any features experimental?</summary><p>Yes—the local TLS secret swapper (<code>secretguard tun</code>) is experimental. Cross-platform independent tester validation is ongoing.</p></details>
+          <details class="faq-item"><summary>Is SecretGuard open source and how do I report a security issue?</summary><p>Yes, dual-licensed under MIT and Apache-2.0. See <code>CONTRIBUTING.md</code> for local checks and <code>SECURITY.md</code> for vulnerability reporting.</p></details>
         </div>
       </div>
+    </section>
 
-      <div class="perf-row">
-        <div class="perf-label">
-          <span>Python / Node Shell Hook</span>
-          <span style="color: var(--text-tertiary);">45.0 ms (Noticeable stutter)</span>
-        </div>
-        <div class="perf-track">
-          <div class="perf-bar" style="width: 25%; background: #3b82f6;"></div>
-        </div>
-      </div>
-
-      <div class="perf-row">
-        <div class="perf-label">
-          <span>Pre-Commit Hook (GitGuardian / TruffleHog)</span>
-          <span style="color: var(--text-tertiary);">480.0 ms (30,000x slower)</span>
-        </div>
-        <div class="perf-track">
-          <div class="perf-bar" style="width: 85%; background: #eab308;"></div>
+    <!-- Final CTA -->
+    <section class="section">
+      <div class="container">
+        <div class="cta-box">
+          <h2>Protect credentials before they leave your machine.</h2>
+          <p>Explore the source, read the threat model, run your first local scan, and share reproducible feedback.</p>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="#quickstart">Get Started</a>
+            <a class="btn btn-secondary" href="https://github.com/hemanathk636/secretguard" rel="noopener">View on GitHub</a>
+            <a class="btn btn-ghost" href="https://github.com/hemanathk636/secretguard/blob/main/CONTRIBUTING.md" rel="noopener">Contribute →</a>
+          </div>
         </div>
       </div>
-    </div>
-  </section>
+    </section>
+  </main>
 
-  <!-- FAQ Section -->
-  <section class="container" id="faq">
-    <h2 class="section-headline">Frequently Asked Questions</h2>
-    <p class="section-subhead">Simple answers to common questions about shell integration, privacy, and safety.</p>
-
-    <div class="faq-grid">
-      <div class="faq-card">
-        <div class="faq-q">Will SecretGuard slow down my terminal?</div>
-        <div class="faq-a">SecretGuard is a compiled native Rust binary with no background daemon or VM startup. Actual latency varies by CPU, OS, and build mode — run <code>secretguard doctor</code> to measure detection latency on your own workstation.</div>
-      </div>
-
-      <div class="faq-card">
-        <div class="faq-q">Does SecretGuard send my data anywhere?</div>
-        <div class="faq-a">Core local scanning, shell hooks, and vault storage run offline with zero telemetry or analytics. Optional outbound HTTPS calls occur only when you explicitly invoke provider verification, revocation, or brokered requests.</div>
-      </div>
-
-      <div class="faq-card">
-        <div class="faq-q">Has SecretGuard had an independent security audit?</div>
-        <div class="faq-a">Not yet. An independent external security audit (Phase 15) is currently deferred and scheduled for review on March 31, 2027. Secret detection catches known patterns and high-entropy strings — not every possible secret. See <code>ROADMAP.md</code> and <code>SECURITY.md</code> for current boundaries and residual risks.</div>
-      </div>
-
-      <div class="faq-card">
-        <div class="faq-q">How does the Experimental TLS Secret Swapper work?</div>
-        <div class="faq-a">You use harmless placeholder tokens like <code>mock_openai_token</code> in your scripts and curl commands. SecretGuard's local loopback TLS tunnel swaps the mock token with your real secret in-flight inside the network packet. Your real token never touches bash history, logs, or agent scratchpads.</div>
-      </div>
-
-      <div class="faq-card">
-        <div class="faq-q">Can 'time-machine' corrupt my Git history?</div>
-        <div class="faq-a">SecretGuard creates a backup ref in <code>.git/refs/original/</code> and supports dry-run previews before rewriting. However, rewriting Git history still carries collaboration and recovery risks — always revoke or rotate exposed credentials first.</div>
-      </div>
-
-      <div class="faq-card">
-        <div class="faq-q">How does it protect Claude Code and Cursor?</div>
-        <div class="faq-a">AI coding assistants save approved shell commands in <code>.claude/settings.local.json</code>. Running <code>secretguard protect-agent</code> audits these files, replaces exposed keys, and ensures sensitive agent directories are excluded in <code>.gitignore</code>.</div>
-      </div>
-
-      <div class="faq-card">
-        <div class="faq-q">Is SecretGuard free and open-source?</div>
-        <div class="faq-a">Yes! SecretGuard is 100% free, open-source software dual-licensed under MIT and Apache-2.0. You can inspect the complete Rust source code on GitHub.</div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Final CTA Card -->
-  <section class="container">
-    <div class="cta-card">
-      <h2 style="font-size: clamp(2rem, 3.6vw, 2.7rem); font-weight: 900; margin-bottom: 12px; letter-spacing: -0.03em;">
-        Local-First. Open Source. MIT / Apache-2.0.
-      </h2>
-      <p style="color: var(--text-secondary); max-width: 540px; margin: 0 auto 28px; font-size: 0.96rem;">
-        Install via Homebrew, Cargo, or the verified curl installer (requires <code>minisign</code> and <code>gh</code> for signature and provenance verification). Protect your terminal, git trees, and AI agents locally.
-      </p>
-      
-      <!-- Clean, responsive code box -->
-      <div class="cta-install-box">
-        <span class="cta-cmd-text" id="cta-cmd">brew tap hemanathk636/tap &amp;&amp; brew install secretguard</span>
-        <button class="copy-pill" onclick="copySnippet('cta-cmd')">Copy</button>
-      </div>
-
-      <div style="margin-top: 20px;">
-        <a href="https://github.com/hemanathk636/secretguard" target="_blank" style="color: var(--text-secondary); text-decoration: none; font-size: 0.85rem; font-weight: 500;">
-          View source on GitHub →
-        </a>
-      </div>
-    </div>
-  </section>
-
-  <!-- Toast Notification -->
-  <div id="toast" class="toast">✓ Copied to clipboard — paste into terminal!</div>
-
-  <!-- Footer -->
   <footer>
-    <div class="container">
-      <p>Built with Rust for developers everywhere. Dual licensed under MIT &amp; Apache-2.0.</p>
-      <p style="margin-top: 10px;">
-        <a href="https://github.com/hemanathk636/secretguard" target="_blank">GitHub Repository</a> • 
-        <a href="https://github.com/hemanathk636/homebrew-tap" target="_blank">Homebrew Tap</a> • 
-        <a href="https://crates.io/crates/secretguard" target="_blank">crates.io</a> •
-        <a href="#playground">Interactive Sandbox</a>
-      </p>
+    <div class="container footer-inner">
+      <div>SecretGuard · Dual-licensed under MIT / Apache-2.0 · Local-first Rust CLI</div>
+      <div class="footer-links">
+        <a href="https://github.com/hemanathk636/secretguard/releases" rel="noopener">Releases</a>
+        <a href="https://github.com/hemanathk636/secretguard/blob/main/ARCHITECTURE.md" rel="noopener">Architecture</a>
+        <a href="https://github.com/hemanathk636/secretguard/blob/main/THREAT_MODEL.md" rel="noopener">Threat Model</a>
+        <a href="https://github.com/hemanathk636/secretguard/blob/main/SECURITY.md" rel="noopener">Security</a>
+        <a href="https://github.com/hemanathk636/secretguard/blob/main/CONTRIBUTING.md" rel="noopener">Contributing</a>
+      </div>
     </div>
   </footer>
 
-  <!-- Scripts -->
   <script>
-    // Spotlight cursor effect
-    window.addEventListener('mousemove', e => {
-      document.documentElement.style.setProperty('--mouse-x', `${e.clientX}px`);
-      document.documentElement.style.setProperty('--mouse-y', `${e.clientY}px`);
-    });
+    (function () {
+      // Mobile nav toggle
+      var toggle = document.getElementById('menuToggle');
+      var navLinks = document.getElementById('navLinks');
+      if (toggle && navLinks) {
+        toggle.addEventListener('click', function () {
+          var open = navLinks.classList.toggle('is-open');
+          toggle.setAttribute('aria-expanded', String(open));
+        });
+        navLinks.querySelectorAll('a').forEach(function (a) {
+          a.addEventListener('click', function () {
+            navLinks.classList.remove('is-open');
+            toggle.setAttribute('aria-expanded', 'false');
+          });
+        });
+      }
 
-    function copySnippet(elementId) {
-      const el = document.getElementById(elementId);
-      const text = el.innerText || el.textContent;
-      navigator.clipboard.writeText(text);
-      showToast('✓ Copied to clipboard!');
-    }
-
-    function showToast(msg) {
-      const toast = document.getElementById('toast');
-      toast.innerText = msg;
-      toast.classList.add('show');
-      setTimeout(() => toast.classList.remove('show'), 2500);
-    }
-
-    // Category filter for 3 pillars
-    function filterCategory(cat, btn) {
-      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-      if (btn) btn.classList.add('active');
-      
-      const cards = document.querySelectorAll('.cmd-card');
-      cards.forEach(card => {
-        if (cat === 'all' || card.dataset.category === cat) {
-          card.style.display = 'flex';
-        } else {
-          card.style.display = 'none';
-        }
+      // Copy buttons
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var target = document.getElementById(btn.getAttribute('data-copy'));
+          if (!target) return;
+          var text = target.innerText;
+          if (btn.getAttribute('data-copy') === 'demo-scan') {
+            text = 'secretguard scan /tmp/sg-readme-demo';
+          }
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              var prev = btn.textContent;
+              btn.textContent = 'Copied';
+              setTimeout(function () { btn.textContent = prev; }, 1400);
+            }).catch(function () {});
+          }
+        });
       });
-    }
 
-    // Mathematical Shannon Entropy Calculator (exact match to Rust engine)
-    function calculateShannonEntropy(str) {
-      if (!str) return 0;
-      const len = str.length;
-      const frequencies = {};
-      for (let char of str) {
-        frequencies[char] = (frequencies[char] || 0) + 1;
+      // Architecture diagram data (verified against ARCHITECTURE.md & src/)
+      var nodeInfo = {
+        terminal: { title: 'Terminal / CLI', meta: 'src/main.rs · hook · wrap · scan', body: 'Interactive developer shell entry point. Pre-exec hooks redact recognized keys in interactive terminals only (non-interactive bash -c and subprocesses are not intercepted).' },
+        agent: { title: 'AI Agent / MCP Client', meta: 'stdio JSON-RPC · docs/MCP_INTEGRATION.md', body: 'Participating AI coding agents (Cursor, Claude Desktop, Devin Desktop) sending cooperative JSON-RPC tool requests over stdio. Native tools outside MCP can bypass mediation.' },
+        ci: { title: 'CI / Artifact Scanner', meta: 'src/artifact.rs · src/docker.rs · src/package.rs', body: 'Offline scanner for .zip/.tar/.tar.gz archives, Docker/OCI image tarballs (including deleted layers), and npm/Python/Java packages with SARIF 2.1.0 output and 0/1/2 exit codes.' },
+        mcp: { title: 'MCP & IPC Gateway', meta: 'src/mcp.rs · src/ipc.rs', body: 'Processes stdio JSON-RPC sequentially with 64 KiB frame limits, fixed-digest SHA-256 constant-time token auth, and kernel peer PID binding (SO_PEERCRED / LOCAL_PEEREPID / GetExtendedTcpTable).' },
+        session: { title: 'AgentSessionManager', meta: 'src/agent_session.rs', body: 'Tracks CSPRNG sess_ IDs, observational process identity, idle/max-lifetime TTLs, revocation tombstones, and monotonic sequence replay protection. Fails closed if locks are poisoned.' },
+        auth: { title: 'ToolAuthorizationEngine', meta: 'src/tool_auth.rs · src/workspace_fs.rs', body: 'Evaluates deny-first policy for file, shell, and network (SSRF/DNS) actions alongside TOCTOU-resistant safe-open (Unix openat(O_NOFOLLOW) / Windows handle anchoring).' },
+        detect: { title: 'Detection & Redaction', meta: 'src/patterns.rs · src/entropy.rs · StreamSanitizer', body: 'Matches compiled RegexSet rules and contextual Shannon entropy (H ≥ 3.6). Masks raw credential values as [REDACTED] by default; not exhaustive across every possible secret format.' },
+        vault: { title: 'Encrypted Local Vault', meta: 'src/vault.rs · src/broker.rs', body: 'AES-256-GCM + Argon2id (64 MiB, t=3, p=1) local keystore with atomic replacement and OS file permissions. vault run checks the calling parent process and performs env injection (not process isolation).' },
+        audit: { title: 'AuditLedger', meta: 'src/audit.rs', body: 'Tamper-evident HMAC-SHA256 hash-chained ledger recording sanitized security events (prog=<cmd>) without raw secrets. Supports read-only posture probing.' }
+      };
+      var edgeInfo = {
+        'e-term-detect': { title: 'Terminal → Detection & Redaction', meta: 'Direct local scan / wrap path', body: 'Commands and child stdout/stderr streams are scanned directly in memory and masked with [REDACTED] when patterns or entropy rules match.' },
+        'e-agent-mcp': { title: 'AI Agent → MCP & IPC Gateway', meta: 'stdio JSON-RPC · 64 KiB bounded', body: 'Participating MCP clients send tool requests over stdio JSON-RPC to the local broker over bounded IPC frames.' },
+        'e-mcp-session': { title: 'MCP & IPC Gateway → AgentSessionManager', meta: 'Kernel peer PID binding', body: 'Authenticated requests carry verified peer PID identity and bearer-token validation into session creation/lookup.' },
+        'e-session-auth': { title: 'AgentSessionManager → ToolAuthorizationEngine', meta: 'Validated session context', body: 'Active, non-revoked session context and monotonic sequence numbers flow into deny-first policy evaluation.' },
+        'e-ci-detect': { title: 'CI / Artifact Scanner → Detection & Redaction', meta: 'Bounded offline stream inspection', body: 'Archive entries, container layers, and package payloads are read with strict byte/entry/depth limits and scanned offline.' },
+        'e-auth-vault': { title: 'ToolAuthorizationEngine → Encrypted Local Vault', meta: 'Policy-gated credential access', body: 'Allowed or denied decisions govern broker-mediated credential access; unauthorized or Tier0Blocked callers fail closed.' },
+        'e-auth-audit': { title: 'ToolAuthorizationEngine → AuditLedger', meta: 'Sanitized security event', body: 'Authorization decisions and sanitized command metadata are appended to the hash-chained AuditLedger.' },
+        'e-detect-audit': { title: 'Detection & Redaction → AuditLedger', meta: 'Sanitized finding event', body: 'Security findings and firewall checks record sanitized event summaries without storing raw credential values.' }
+      };
+
+      var titleEl = document.getElementById('archTitle');
+      var bodyEl = document.getElementById('archBody');
+      var metaEl = document.getElementById('archMeta');
+      var nodes = document.querySelectorAll('.arch-node');
+      var edges = document.querySelectorAll('.arch-edge');
+      var pills = document.querySelectorAll('.arch-edge-pill');
+      var mCards = document.querySelectorAll('.arch-m-card');
+      var lockedNode = null;
+
+      function clearSelection() {
+        lockedNode = null;
+        nodes.forEach(function (n) { n.classList.remove('is-dimmed', 'is-selected'); });
+        edges.forEach(function (e) { e.classList.remove('is-dimmed', 'is-highlighted'); });
+        pills.forEach(function (p) { p.classList.remove('is-dimmed'); });
+        mCards.forEach(function (c) { c.classList.remove('is-selected'); });
+        titleEl.textContent = 'Select a component or connection';
+        bodyEl.textContent = 'Click any card or curved path above to inspect its verified source module, role, and boundary. Terminal scanning, MCP authorization, vault operations, and offline artifact scanning are distinct paths—not every command passes through every box.';
+        metaEl.textContent = 'Verified against ARCHITECTURE.md';
       }
-      return Object.values(frequencies).reduce((sum, count) => {
-        const p = count / len;
-        return sum - p * Math.log2(p);
-      }, 0);
-    }
 
-    const REGEX_RULES = [
-      { name: "OpenAI API Key", regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b/g },
-      { name: "AWS Access Key", regex: /\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b/g },
-      { name: "GitHub Token", regex: /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}\b/g },
-      { name: "Slack Token", regex: /\bxox[baprs]-[0-9A-Za-z_-]{10,}\b/g },
-      { name: "Stripe Secret Key", regex: /\b(?:sk|rk)_(?:test|live)_[0-9a-zA-Z]{24,}\b/g },
-      { name: "Database Connection URI", regex: /(postgres(?:ql)?|mongodb(?:\+srv)?|mysql|redis):\/\/[a-zA-Z0-9_.-]+:[^@\s]{3,}@[a-zA-Z0-9_.-]+/gi }
-    ];
-
-    function evaluateSandbox(val) {
-      let matched = null;
-      let sanitized = val;
-
-      for (let r of REGEX_RULES) {
-        if (r.regex.test(val)) {
-          matched = r.name;
-          sanitized = sanitized.replace(r.regex, (m) => m.length > 8 ? m.slice(0, 4) + '[REDACTED]' : '[REDACTED]');
+      function highlightNode(id) {
+        var connectedNodes = new Set([id]);
+        var activeEdges = new Set();
+        edges.forEach(function (e) {
+          var match = e.getAttribute('data-from') === id || e.getAttribute('data-to') === id;
+          e.classList.toggle('is-highlighted', match);
+          e.classList.toggle('is-dimmed', !match);
+          if (match) {
+            activeEdges.add(e.getAttribute('data-edge'));
+            connectedNodes.add(e.getAttribute('data-from'));
+            connectedNodes.add(e.getAttribute('data-to'));
+          }
+        });
+        pills.forEach(function (p) {
+          p.classList.toggle('is-dimmed', !activeEdges.has(p.getAttribute('data-edge')));
+        });
+        nodes.forEach(function (n) {
+          var nid = n.getAttribute('data-node');
+          n.classList.toggle('is-dimmed', !connectedNodes.has(nid));
+          n.classList.toggle('is-selected', nid === id);
+        });
+        mCards.forEach(function (c) {
+          c.classList.toggle('is-selected', c.getAttribute('data-node') === id);
+        });
+        var info = nodeInfo[id];
+        if (info) {
+          titleEl.textContent = info.title;
+          bodyEl.textContent = info.body;
+          metaEl.textContent = info.meta;
         }
       }
 
-      const entropy = calculateShannonEntropy(val);
-      const entropyBar = document.getElementById('entropyBar');
-      const entropyScore = document.getElementById('entropyScore');
-
-      const normalizedWidth = Math.min(Math.max((entropy / 4.5) * 100, 10), 100);
-      entropyBar.style.width = `${normalizedWidth}%`;
-
-      if (entropy >= 3.6 || matched) {
-        entropyBar.style.background = 'var(--danger)';
-        entropyScore.style.color = 'var(--danger)';
-        entropyScore.innerText = `H = ${entropy.toFixed(2)} bits/symbol (High Entropy — Potential Secret Detected)`;
-      } else {
-        entropyBar.style.background = 'var(--mint)';
-        entropyScore.style.color = 'var(--mint)';
-        entropyScore.innerText = `H = ${entropy.toFixed(2)} bits/symbol (Normal Command Entropy)`;
+      function selectEdge(id) {
+        lockedNode = id;
+        nodes.forEach(function (n) { n.classList.remove('is-selected'); n.classList.add('is-dimmed'); });
+        edges.forEach(function (e) {
+          var match = e.getAttribute('data-edge') === id;
+          e.classList.toggle('is-highlighted', match);
+          e.classList.toggle('is-dimmed', !match);
+          if (match) {
+            var fn = document.querySelector('.arch-node[data-node="' + e.getAttribute('data-from') + '"]');
+            var tn = document.querySelector('.arch-node[data-node="' + e.getAttribute('data-to') + '"]');
+            if (fn) fn.classList.remove('is-dimmed');
+            if (tn) tn.classList.remove('is-dimmed');
+          }
+        });
+        pills.forEach(function (p) {
+          p.classList.toggle('is-dimmed', p.getAttribute('data-edge') !== id);
+        });
+        var info = edgeInfo[id];
+        if (info) {
+          titleEl.textContent = info.title;
+          bodyEl.textContent = info.body;
+          metaEl.textContent = info.meta;
+        }
       }
 
-      const status = document.getElementById('liveStatus');
-      const provider = document.getElementById('liveProvider');
-      const output = document.getElementById('liveOutput');
+      pills.forEach(function (p) {
+        var id = p.getAttribute('data-edge');
+        p.addEventListener('click', function () { selectEdge(id); });
+      });
 
-      if (matched || entropy >= 4.0) {
-        status.className = 'badge-danger';
-        status.innerText = 'Secret Intercepted';
-        provider.innerText = matched || 'High-Entropy Password / Secret Token';
-        output.innerText = sanitized;
-      } else {
-        status.className = 'badge-mint';
-        status.innerText = 'Clean (Pass-Through)';
-        provider.innerText = 'None (Safe to execute)';
-        output.innerText = val;
-      }
-    }
+      nodes.forEach(function (n) {
+        var id = n.getAttribute('data-node');
+        n.addEventListener('mouseenter', function () { if (!lockedNode) highlightNode(id); });
+        n.addEventListener('mouseleave', function () { if (!lockedNode) clearSelection(); });
+        n.addEventListener('click', function () { lockedNode = id; highlightNode(id); });
+        n.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); lockedNode = id; highlightNode(id); }
+        });
+      });
 
-    const testPresets = {
-      openai: "curl -H 'Authorization: Bearer " + "sk-proj-" + "EXAMPLE000000000000000000000000000000000000' https://api.openai.com",
-      aws: "aws s3 sync . s3://production-data --profile " + "AKIA" + "IOSFODNN7EXAMPLE",
-      postgres: "psql postgresql://postgres:" + "EXAMPLE_PASS" + "@db.example.internal:5432/main",
-      github: "git push https://" + "ghp_" + "EXAMPLE00000000000000000000000000000000@github.com/repo.git",
-      clean: "git commit -m 'feat: update auth controller and tests'"
-    };
+      edges.forEach(function (e) {
+        var id = e.getAttribute('data-edge');
+        e.addEventListener('click', function () { selectEdge(id); });
+        e.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); selectEdge(id); }
+        });
+      });
 
-    function setPreset(key) {
-      const input = document.getElementById('testInput');
-      input.value = testPresets[key];
-      evaluateSandbox(input.value);
-    }
+      mCards.forEach(function (c) {
+        var id = c.getAttribute('data-node');
+        c.addEventListener('click', function () { lockedNode = id; highlightNode(id); });
+      });
 
-    document.getElementById('testInput').addEventListener('input', (e) => {
-      evaluateSandbox(e.target.value);
-    });
-
-    // Keyboard shortcuts: C to copy, 1-5 for presets
-    window.addEventListener('keydown', (e) => {
-      if (e.target.tagName === 'INPUT') return;
-      if (e.key === 'c' || e.key === 'C') {
-        copySnippet('cmd-brew');
-      } else if (e.key === '1') setPreset('openai');
-      else if (e.key === '2') setPreset('aws');
-      else if (e.key === '3') setPreset('postgres');
-      else if (e.key === '4') setPreset('github');
-      else if (e.key === '5') setPreset('clean');
-    });
-
-    // Initial run
-    evaluateSandbox(document.getElementById('testInput').value);
+      var resetBtn = document.getElementById('archReset');
+      if (resetBtn) resetBtn.addEventListener('click', clearSelection);
+    })();
   </script>
 </body>
 </html>

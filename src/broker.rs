@@ -1447,10 +1447,11 @@ impl SecurityBroker {
 
         if caller_tier == crate::identity::TrustTier::Tier1Restricted && !allow_env_injection {
             return Err(format!(
-                "Environment injection denied for Tier1Restricted caller '{}' (default-deny). \
+                "Environment injection denied for calling parent process '{}' (Tier1Restricted, default-deny). \
+                 Policy evaluates the calling parent process, not only '{}'. \
                  Re-run with '--allow-env-injection' to explicitly grant '{}' and its descendants access to '{}'. \
                  Note: 'vault run' is environment injection, NOT process isolation; for AI agents, prefer broker-mediated execute_delegated_call.",
-                caller_exe, target_resource, credential_name
+                caller_exe, target_resource, target_resource, credential_name
             ));
         }
 
