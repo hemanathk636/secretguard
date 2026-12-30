@@ -8,7 +8,7 @@ use std::time::Duration;
 #[test]
 fn test_dashboard_status_endpoint() {
     let engine = SecretGuardEngine::new();
-    let synthetic_key = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+    let synthetic_key = ["AKIA", "9X8W7V6U", "5T4S3R2Q"].concat();
     let sample = format!("export AWS_ACCESS_KEY_ID={}", synthetic_key);
     let res = engine.scan_and_sanitize(&sample);
     assert!(res.has_secret);
@@ -176,7 +176,7 @@ fn test_http_valid_routes_and_security_headers() {
         Some("healthy" | "degraded" | "integrity_failure")
     ));
 
-    let synthetic_key = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+    let synthetic_key = ["AKIA", "9X8W7V6U", "5T4S3R2Q"].concat();
     let scan_payload = serde_json::json!({
         "text": format!("export AWS_ACCESS_KEY_ID={}", synthetic_key)
     })

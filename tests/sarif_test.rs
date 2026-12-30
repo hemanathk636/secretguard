@@ -444,7 +444,7 @@ fn test_cli_output_bare_relative_and_absolute_paths_preserve_exit_codes() {
     // Absolute filename with secret finding -> exit 1
     let leaky_dir = dir.0.join("leaky_dir");
     fs::create_dir(&leaky_dir).unwrap();
-    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     fs::write(leaky_dir.join("cfg.env"), format!("AWS={}\n", aws)).unwrap();
     let abs_out = dir.0.join("abs.sarif");
     let st_abs = Command::new(bin)
@@ -461,7 +461,7 @@ fn test_cli_output_bare_relative_and_absolute_paths_preserve_exit_codes() {
         .expect("abs output");
     assert_eq!(st_abs.code(), Some(1));
     let content = fs::read_to_string(&abs_out).unwrap();
-    assert!(!content.contains("IOSFODNN7EXAMPLE"));
+    assert!(!content.contains("9X8W7V6U5T4S3R2Q"));
     assert!(content.contains("SG001"));
 
     // Bare relative filename with finding -> exit 1 (not exit 2 from fsync(""))

@@ -169,7 +169,8 @@ def contains_secret_variant(haystack: str, secret: str) -> bool:
 
 def run_challenge_cases(binary: str) -> list[ChallengeResult]:
     results: list[ChallengeResult] = []
-    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    # Non-documentation synthetic AWS-shaped fixture (SG001 suppresses exact AWS doc example).
+    aws_key = "AKIA" + "9X8W7V6U5T4S3R2Q"
     db_pass = "Tr0ub4dor" + "&3!xK9pQ2"
     gh_tok = "ghp_" + "SgChallenge0123456789abcdef01234567"
     oai_key = "sk-" + "SgChallenge0123456789abcdef0123456789abcdef"

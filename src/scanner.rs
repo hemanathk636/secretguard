@@ -1700,7 +1700,7 @@ mod tests {
     fn test_mask_line_pem_overlaps_preserves_non_pem_secrets() {
         let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
         let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
-        let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_key = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
         let sample = format!("KEY={} {}\nBODY\n{} AFTER=1\n", aws_key, begin_key, end_key);
         let blocks = find_multiline_pem_blocks(&sample);
         assert_eq!(blocks.len(), 1);
@@ -1841,7 +1841,7 @@ mod tests {
             .any(|r| r.contains("Private Key")));
 
         // 5. Blocked: other secret findings in the same staged blob remain detectable
-        let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_key = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
         fs::write(
             tmp.join(target_rel),
             format!("{}{}\nlet k = \"{}\";\n", pad_177, exact_line, aws_key),
@@ -2045,6 +2045,93 @@ mod tests {
             !report.findings.iter().any(|f| f.rule_id == "SG011"),
             "scripts/package_release.py must not trigger SG011: {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn test_aws_doc_example_exact_exception_only() {
+        let engine = SecretGuardEngine::new();
+        let doc_example = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let synth_valid = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
+        let near_match = ["AKIA", "IOSFODNN7EXAMPLF"].concat();
+
+        // Exact official AWS documentation example must NOT produce SG001.
+        let doc_res = engine.scan_and_sanitize(&format!("DOC_AWS_KEY={}", doc_example));
+        assert!(
+            !doc_res
+                .matched_rules
+                .contains(&"AWS Access Key".to_string()),
+            "Exact AWS doc example must be suppressed: {:?}",
+            doc_res.matched_rules
+        );
+
+        // Other structurally valid synthetic AWS access-key values MUST still trigger SG001.
+        let valid_res = engine.scan_and_sanitize(&format!("AWS_ACCESS_KEY_ID={}", synth_valid));
+        assert!(
+            valid_res
+                .matched_rules
+                .contains(&"AWS Access Key".to_string()),
+            "Valid synthetic AWS key must still trigger SG001"
+        );
+        assert!(!valid_res.sanitized_text.contains(&synth_valid));
+
+        // Near-match (single character changed) MUST still trigger SG001.
+        let near_res = engine.scan_and_sanitize(&format!("AWS_ACCESS_KEY_ID={}", near_match));
+        assert!(
+            near_res
+                .matched_rules
+                .contains(&"AWS Access Key".to_string()),
+            "Near-match AWS key must still trigger SG001"
+        );
+        assert!(!near_res.sanitized_text.contains(&near_match));
+
+        // Unrelated finding on the same line as the AWS doc example must NOT be suppressed.
+        let mixed = format!(
+            "DOC_AWS_KEY={} DB_PASSWORD={}",
+            doc_example,
+            ["Tr0ub4dor", "&3!xK9pQ2"].concat()
+        );
+        let mixed_res = engine.scan_and_sanitize(&mixed);
+        assert!(
+            mixed_res.has_secret,
+            "Unrelated finding alongside AWS doc example must still be detected"
+        );
+        assert!(!mixed_res
+            .matched_rules
+            .contains(&"AWS Access Key".to_string()));
+
+        // ANSI-obfuscated equivalent must NOT be suppressed by raw-byte SG001 exception.
+        let ansi_obf = format!(
+            "DOC_AWS_KEY=\x1b[31m{}\x1b[0m{}",
+            "AKIA", "IOSFODNN7EXAMPLE"
+        );
+        let ansi_res = engine.scan_and_sanitize(&ansi_obf);
+        assert!(
+            ansi_res.has_secret,
+            "ANSI-obfuscated AWS doc example must remain detectable"
+        );
+        assert!(
+            ansi_res
+                .matched_rules
+                .iter()
+                .any(|r| r.contains("AWS Access Key")),
+            "Expected AWS Access Key rule for ANSI-obfuscated input: {:?}",
+            ansi_res.matched_rules
+        );
+
+        // Invisible-Unicode-obfuscated equivalent must NOT be suppressed by raw-byte SG001 exception.
+        let zwsp_obf = format!("DOC_AWS_KEY={}\u{200B}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let zwsp_res = engine.scan_and_sanitize(&zwsp_obf);
+        assert!(
+            zwsp_res.has_secret,
+            "Invisible-Unicode-obfuscated AWS doc example must remain detectable"
+        );
+        assert!(
+            zwsp_res
+                .matched_rules
+                .contains(&"AWS Access Key".to_string()),
+            "Expected AWS Access Key rule for ZWSP-obfuscated input: {:?}",
+            zwsp_res.matched_rules
         );
     }
 }

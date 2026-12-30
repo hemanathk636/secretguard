@@ -582,7 +582,7 @@ fn test_zip_symlink_and_special_unix_mode_skipped() {
 fn test_preserves_exact_rule_id_severity_and_multiple_rules_on_one_line() {
     let engine = SecretGuardEngine::new();
     let limits = ArtifactScanLimits::default();
-    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     let gh = format!("{}_{}", "ghp", "1234567890abcdefghijklmnopqrstuvwxyz");
     let line = format!("AWS={} GH={}\n", aws, gh);
     let bytes = build_zip(&[("app/config.env", line.as_bytes())]);
@@ -617,7 +617,7 @@ fn test_preserves_exact_rule_id_severity_and_multiple_rules_on_one_line() {
 fn test_fail_on_critical_blocks_critical_line_level_secret_via_cli() {
     let tmp = TempDirGuard::new("artifact-crit-gate");
     let zip_path = tmp.0.join("crit.zip");
-    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     let bytes = build_zip(&[(
         "config.env",
         format!("AWS_ACCESS_KEY_ID={}\n", aws).as_bytes(),
@@ -651,7 +651,7 @@ fn test_max_findings_cap_fails_closed() {
         max_findings: 2,
         ..ArtifactScanLimits::default()
     };
-    let aws1 = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws1 = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     let aws2 = format!("{}{}", "AKIA", "1234567890ABCDEF");
     let aws3 = format!("{}{}", "AKIA", "ZZZZZZZZZZZZZZZZ");
     let body = format!("A={}\nB={}\nC={}\n", aws1, aws2, aws3);
@@ -671,7 +671,7 @@ fn test_artifact_json_sanitizes_bidi_in_target_and_entry_path() {
     let engine = SecretGuardEngine::new();
     let limits = ArtifactScanLimits::default();
     let bidi_name = "dir/evil\u{202E}gpj.txt";
-    let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     let bytes = build_zip(&[(bidi_name, format!("KEY={}\n", aws).as_bytes())]);
     let report = scan_artifact_bytes(
         "target\u{202E}.zip",

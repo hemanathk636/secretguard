@@ -3,7 +3,7 @@ use secretguard::SecretGuardEngine;
 #[test]
 fn test_mcp_engine_redaction() {
     let engine = SecretGuardEngine::new();
-    let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let aws_key = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
     let sample = format!("export AWS_ACCESS_KEY_ID={}", aws_key);
     let res = engine.scan_and_sanitize(&sample);
 
@@ -28,7 +28,7 @@ fn test_synthetic_mock_generation() {
     let engine = SecretGuardEngine::new();
 
     // Test AWS key length & prefix preservation
-    let aws = ["export AWS=AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let aws = ["export AWS=AKIA", "9X8W7V6U5T4S3R2Q"].concat();
     let res = engine.scan_and_sanitize(&aws);
     assert!(res.has_secret);
     assert!(res.synthetic_text.contains("AKIAFAKE"));

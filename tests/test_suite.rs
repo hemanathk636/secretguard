@@ -41,7 +41,7 @@ fn test_openai_key_redaction() {
 fn test_aws_key_redaction() {
     let engine = SecretGuardEngine::new();
     let prefix = "AKIA";
-    let token = format!("{}IOSFODNN7EXAMPLE", prefix);
+    let token = format!("{}9X8W7V6U5T4S3R2Q", prefix);
     let raw = format!("aws s3 sync . s3://mybucket --profile default # {}", token);
     let res = engine.scan_and_sanitize(&raw);
     assert!(res.has_secret);
@@ -64,7 +64,12 @@ fn test_github_token_redaction() {
 #[test]
 fn test_database_url_redaction() {
     let engine = SecretGuardEngine::new();
-    let raw = "psql postgresql://postgres:mypassword123@localhost:5432/mydb";
+    let raw = concat!(
+        "psql postgresql://",
+        "postgres:",
+        "mypassword123",
+        "@localhost:5432/mydb"
+    );
     let res = engine.scan_and_sanitize(raw);
     assert!(res.has_secret);
     assert!(res.sanitized_text.contains("[REDACTED]"));
@@ -73,7 +78,7 @@ fn test_database_url_redaction() {
 #[test]
 fn test_contextual_password_redaction() {
     let engine = SecretGuardEngine::new();
-    let raw = "export DB_PASSWORD=X9#kLm!2$pQ8wZ10_live";
+    let raw = concat!("export DB_", "PASSWORD=", "X9#kLm!2$pQ8wZ10_live");
     let res = engine.scan_and_sanitize(raw);
     assert!(res.has_secret);
     assert!(!res.sanitized_text.contains("X9#kLm!2$pQ8wZ10_live"));
@@ -126,7 +131,12 @@ fn test_cloud_providers_expansion() {
 fn test_ansi_escape_obfuscation_detection() {
     let engine = SecretGuardEngine::new();
     // Injects ANSI red color and reset sequences directly inside an OpenAI API key token
-    let obfuscated_raw = "curl -H 'Authorization: Bearer sk-\x1b[31mproj-1234567890abcdef1234567890abcdef\x1b[0m' https://api.openai.com";
+    let obfuscated_raw = concat!(
+        "curl -H 'Authorization: ",
+        "Bearer ",
+        "sk-\x1b[31m",
+        "proj-1234567890abcdef1234567890abcdef\x1b[0m' https://api.openai.com"
+    );
     let res = engine.scan_and_sanitize(obfuscated_raw);
 
     assert!(

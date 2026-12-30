@@ -280,7 +280,7 @@ fn test_p8_02b_real_encrypted_vault_store_isolation_from_dashboard() {
 fn test_p8_02b_scanner_near_limit_multi_layer_obfuscation_stress() {
     let engine = SecretGuardEngine::new();
     let _ = engine.scan_and_sanitize("warmup");
-    let synth_aws = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+    let synth_aws = ["AKIA", "9X8W7V6U", "5T4S3R2Q"].concat();
     let ansi_chunk =
         "\x1b[31mINFO\x1b[0m \x1b]0;shell\x07 \u{200B}\u{202E}clean_log_entry %2F%3A\n";
 
