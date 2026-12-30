@@ -94,8 +94,18 @@ pub(crate) fn is_placeholder_value(val: &str) -> bool {
         || upper.starts_with("PLACEHOLDER")
         || upper.starts_with("CHANGEME")
         || upper == "CHANGE_ME"
+        || upper == "CHANGE-ME"
+        || upper == "REPLACE-ME"
         || upper == "EXAMPLE"
         || upper.ends_with("_HERE")
+        || matches!(
+            upper.as_str(),
+            "YOUR-SECRET-HERE"
+                | "YOUR-API-KEY-HERE"
+                | "YOUR-PASSWORD-HERE"
+                | "YOUR-TOKEN-HERE"
+                | "API-KEY"
+        )
         || upper == "SECRET"
         || upper == "PASSWORD"
         || upper == "TOKEN"
@@ -404,6 +414,51 @@ mod tests {
                 scan_contextual_entropy(case).is_empty(),
                 "Falsely flagged non-secret code/placeholder: {}",
                 case
+            );
+        }
+    }
+
+    #[test]
+    fn test_hyphenated_and_underscore_placeholder_variants() {
+        let placeholders = [
+            "replace-me",
+            "REPLACE_ME",
+            "your-secret-here",
+            "YOUR_SECRET_HERE",
+            "your-api-key-here",
+            "your-password-here",
+            "your-token-here",
+            "change-me",
+            "CHANGE_ME",
+            "api-key",
+            "API_KEY",
+            "EXAMPLE_TOKEN",
+            "DUMMY_PASSWORD",
+            "changeme",
+            "password",
+            "example",
+        ];
+        for val in &placeholders {
+            assert!(
+                is_placeholder_value(val),
+                "Expected placeholder to be recognized: {}",
+                val
+            );
+        }
+
+        // Realistic / high-entropy credentials and hyphenated token-like values must never be suppressed.
+        let non_placeholders = [
+            ["Tr0ub4dor", "&3!xK9pQ2"].concat(),
+            ["ProdDb!", "2026_x9K#mQp"].concat(),
+            ["my-real-prod-", "pass-9876"].concat(),
+            ["xk9-mP2-", "vL8-qZ4"].concat(),
+            ["fake-bearer-", "tok-9988"].concat(),
+        ];
+        for val in &non_placeholders {
+            assert!(
+                !is_placeholder_value(val),
+                "Non-placeholder credential must NOT be suppressed: {}",
+                val
             );
         }
     }
