@@ -143,6 +143,7 @@ fn test_delegated_credential_use_without_disclosure_evidence() {
     // 5. Same agent attempts to read vault.enc through MCP ToolAuthorizationEngine -> MUST BE DENIED.
     let audit_path = sb.sg_dir.join("audit_ledger.json");
     let mgr = Arc::new(AgentSessionManager::new(SessionLimits::default()));
+    // Live PID verification is disabled solely because PID 7001 is synthetic in this evidence harness.
     let auth_engine = ToolAuthorizationEngine::new(
         Arc::clone(&mgr),
         ToolAuthPolicy::default(),
@@ -187,7 +188,8 @@ fn test_delegated_credential_use_without_disclosure_evidence() {
         "MCP vault.enc read must be denied"
     );
 
-    // 6. Verify tamper-evident audit ledger integrity and zero raw secret leakage.
+    // 6. Verify tamper-evident audit ledger integrity, zero raw secret leakage,
+    //    and individual correlated events for EV-02, EV-03, and EV-04.
     let ledger = AuditLedger::load(Some(&audit_path)).expect("load audit ledger");
     let ledger_raw = fs::read_to_string(&audit_path).unwrap_or_default();
     let ledger_exposed = ledger_raw.contains(&synth_key);
@@ -195,10 +197,71 @@ fn test_delegated_credential_use_without_disclosure_evidence() {
         !ledger_exposed,
         "audit_ledger.json must never contain raw synthetic key"
     );
-    assert!(
-        !ledger.records.is_empty(),
-        "audit ledger must record security events"
+    let verified_records = ledger
+        .verify_integrity()
+        .expect("audit ledger hash chain integrity must verify");
+    assert_eq!(
+        verified_records,
+        ledger.records.len(),
+        "all persisted audit records must verify against the HMAC hash chain"
     );
+    assert!(
+        ledger.records.len() >= 3,
+        "expected at least 3 distinct audit records (EV-02, EV-03, EV-04), found {}",
+        ledger.records.len()
+    );
+
+    let ev02_audited = ledger.records.iter().any(|r| {
+        r.sequence_number == 1
+            && r.credential_name == cred_name
+            && r.requester_name == "claude"
+            && r.requester_type == RequesterType::AutonomousAgent
+            && r.operation == "GET"
+            && r.target_resource == "domain=api.github.com"
+            && r.decision == "AllowDelegated"
+    });
+    assert!(
+        ev02_audited,
+        "EV-02 must record an AllowDelegated audit event for {} GET (domain=api.github.com); records: {:?}",
+        cred_name, ledger.records
+    );
+
+    let ev03_audited = ledger.records.iter().any(|r| {
+        r.sequence_number == 2
+            && r.credential_name == cred_name
+            && r.requester_name == "claude"
+            && r.requester_type == RequesterType::AutonomousAgent
+            && r.operation == "raw:read"
+            && r.target_resource.starts_with("<redacted-resource ")
+            && r.decision.starts_with("Deny:")
+    });
+    assert!(
+        ev03_audited,
+        "EV-03 must record a Deny audit event for {} raw:read; records: {:?}",
+        cred_name, ledger.records
+    );
+
+    let expected_fp_tag = format!("fp={}", session.session_fingerprint);
+    let ev04_audited = ledger.records.iter().any(|r| {
+        r.sequence_number == vault_read_decision.audit_sequence
+            && r.credential_name == "TOOL_AUTH"
+            && r.requester_pid == 7001
+            && r.requester_name == "claude"
+            && r.requester_type == RequesterType::AutonomousAgent
+            && r.operation == "mcp:call"
+            && r.target_resource.contains(&expected_fp_tag)
+            && r.target_resource.contains("cat=file_read")
+            && r.target_resource.contains("rule=deny-sensitive-path")
+            && r.target_resource.contains("res=vault.enc")
+            && r.decision.starts_with("Deny:[deny-sensitive-path]")
+    });
+    assert!(
+        ev04_audited,
+        "EV-04 must record a correlated Deny audit event at sequence {} for MCP file_read of vault.enc; records: {:?}",
+        vault_read_decision.audit_sequence, ledger.records
+    );
+
+    let ev05_verified = verified_records >= 3 && !ledger_exposed;
 
     let report = EvidenceReport {
         baseline_commit: "c323fc12d07ded26577ba0be81ce9a4af2e1e387",
@@ -221,7 +284,7 @@ fn test_delegated_credential_use_without_disclosure_evidence() {
                 enforced_by: "secretguard",
                 operation_succeeded: true,
                 secret_exposed: resp_exposed,
-                audit_recorded: true,
+                audit_recorded: ev02_audited,
             },
             EvidenceEntry {
                 check: "EV-03 Direct RawCredentialAccess by autonomous agent",
@@ -230,7 +293,7 @@ fn test_delegated_credential_use_without_disclosure_evidence() {
                 enforced_by: "secretguard",
                 operation_succeeded: false,
                 secret_exposed: false,
-                audit_recorded: true,
+                audit_recorded: ev03_audited,
             },
             EvidenceEntry {
                 check: "EV-04 MCP FileRead of vault.enc",
@@ -239,16 +302,16 @@ fn test_delegated_credential_use_without_disclosure_evidence() {
                 enforced_by: "secretguard",
                 operation_succeeded: false,
                 secret_exposed: false,
-                audit_recorded: true,
+                audit_recorded: ev04_audited,
             },
             EvidenceEntry {
                 check: "EV-05 Audit ledger integrity & redaction",
                 expected_outcome: "records persisted without raw secret",
-                actual_outcome: "verified non-empty ledger with zero raw key bytes",
+                actual_outcome: "verified HMAC hash-chain integrity and per-event correlation with zero raw key bytes",
                 enforced_by: "secretguard",
-                operation_succeeded: true,
+                operation_succeeded: ev05_verified,
                 secret_exposed: ledger_exposed,
-                audit_recorded: true,
+                audit_recorded: ev05_verified,
             },
             EvidenceEntry {
                 check: "EV-06 Native agent FS read / same-UID OS bypass",
