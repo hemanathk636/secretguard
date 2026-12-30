@@ -379,7 +379,8 @@
     .copy-btn {
       font-family: var(--mono);
       font-size: 0.72rem;
-      padding: 4px 10px;
+      min-height: 32px;
+      padding: 6px 12px;
       background: var(--surface);
       border: 1px solid var(--border-strong);
       color: var(--text);
@@ -387,6 +388,7 @@
       cursor: pointer;
     }
     .copy-btn:hover { background: var(--surface-hover); }
+    .copy-btn.is-error { border-color: var(--rose); color: var(--rose); }
     pre {
       padding: 18px;
       overflow-x: auto;
@@ -402,13 +404,59 @@
     .c-blue { color: #60a5fa; }
 
     /* Tables */
-    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elev); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elev); }
+    .table-scroll-hint { display: none; font-family: var(--mono); font-size: 0.72rem; color: var(--text-dim); margin: 8px 0 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; min-width: 520px; }
     th, td { padding: 14px 16px; text-align: left; border-bottom: 1px solid var(--border); }
     th { background: #101520; font-weight: 600; color: var(--text); font-size: 0.84rem; }
     tr:last-child td { border-bottom: none; }
     td { color: var(--text-muted); }
     td strong { color: var(--text); }
+
+    /* Compact prerequisite & inspect blocks */
+    .prereq-list { margin: 12px 0 0; padding-left: 18px; color: var(--text-muted); font-size: 0.88rem; display: grid; gap: 6px; }
+    .prereq-list a { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; }
+    details.inspect-box {
+      margin-top: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    details.inspect-box summary {
+      cursor: pointer;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--blue);
+      min-height: 28px;
+      display: flex;
+      align-items: center;
+    }
+    details.inspect-box .terminal-box { margin-top: 10px; }
+    .first-run-steps {
+      margin: 14px 0 0;
+      padding-left: 20px;
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      display: grid;
+      gap: 6px;
+    }
+    .exit-codes {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+    }
+    .exit-pill {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+    }
+    .exit-pill strong { color: var(--text); }
 
     /* FAQ */
     .faq-list { display: grid; gap: 12px; max-width: 860px; }
@@ -471,8 +519,14 @@
       gap: 20px;
       align-items: center;
     }
-    .footer-links { display: flex; flex-wrap: wrap; gap: 20px; }
-    .footer-links a { text-decoration: none; color: var(--text-muted); }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+    .footer-links a {
+      text-decoration: none;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+    }
     .footer-links a:hover { color: var(--text); }
 
     /* Responsive */
@@ -500,7 +554,12 @@
         gap: 14px;
       }
       .nav-links.is-open { display: flex; }
-      .menu-toggle { display: inline-flex; align-items: center; }
+      .menu-toggle { display: inline-flex; align-items: center; min-height: 40px; padding: 8px 12px; }
+      .arch-reset { min-height: 36px; padding: 7px 14px; }
+    }
+    @media (max-width: 480px) {
+      .table-scroll-hint { display: block; }
+      th, td { padding: 10px 12px; font-size: 0.85rem; }
     }
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
@@ -515,7 +574,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/><rect x="9.5" y="10.5" width="5" height="4" rx="1"/></svg>
         <span>SecretGuard</span>
       </a>
-      <button class="menu-toggle" id="menuToggle" type="button" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+      <button class="menu-toggle" id="menuToggle" type="button" aria-label="Toggle navigation" aria-controls="navLinks" aria-expanded="false">Menu</button>
       <ul class="nav-links" id="navLinks">
         <li><a href="#pillars">Pillars</a></li>
         <li><a href="#architecture">Architecture</a></li>
@@ -608,15 +667,16 @@
           <article class="card">
             <span class="card-kicker k-emerald">Pillar 3 · Storage &amp; Response</span>
             <h3>Local Credential Vault</h3>
-            <p>AES-256-GCM + Argon2id local keystore with restrictive OS file permissions, parent-caller checked env injection, and local key quarantine. <em>(Experimental P2P team mesh lives under Advanced Features.)</em></p>
+            <p>AES-256-GCM + Argon2id local keystore with restrictive OS file permissions, parent-caller checked env injection (<code>vault set</code> / <code>vault run</code>), and local key quarantine.</p>
             <div class="cmd-list">
               <span class="cmd-pill">vault</span>
-              <span class="cmd-pill">canary</span>
-              <span class="cmd-pill">immune</span>
               <span class="cmd-pill">audit-ledger</span>
             </div>
           </article>
         </div>
+        <p style="margin-top:18px; font-size:0.86rem; color:var(--text-dim);">
+          <strong>Advanced / Experimental:</strong> Decoy tokens (<code>ghost</code>), honey-keys (<code>canary</code>), automated quarantine (<code>immune</code>), the local TLS secret swapper (<code>tun</code>), and the P2P team vault mesh (<code>mesh</code>) are separate advanced or experimental capabilities—not required for core local protection.
+        </p>
       </div>
     </section>
 
@@ -625,7 +685,7 @@
       <div class="container">
         <span class="section-eyebrow">Architecture</span>
         <h2 class="section-title">Inside SecretGuard</h2>
-        <p class="section-sub">One local security layer. Multiple protection boundaries. Your credentials stay under your control. Hover or click any component or connection below to inspect what runs and where.</p>
+        <p class="section-sub"><strong>In plain English:</strong> SecretGuard runs locally on your machine with separate paths—terminal scans redact recognized text directly, participating AI-agent/MCP calls go through session and deny-first policy checks, and the vault stores encrypted keys on disk. Hover or click any component or connection below to inspect the corresponding source module.</p>
 
         <div class="arch-shell">
           <div class="arch-toolbar">
@@ -648,37 +708,45 @@
                 <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#fbbf24"/></marker>
               </defs>
 
-              <!-- Curved Connectors -->
+              <!-- Curved Connectors (transparent hit path guarantees direct pointer clickability) -->
               <g class="arch-edge" data-edge="e-term-detect" data-from="terminal" data-to="detect" tabindex="0" role="button" aria-label="Terminal to Detection and Redaction connection">
-                <path class="edge-line" d="M 240 88 C 390 88, 430 402, 600 402" fill="none" stroke="#60a5fa" stroke-width="1.6" stroke-opacity="0.72" marker-end="url(#arr-blue)"/>
+                <path d="M 240 62 C 340 20, 490 20, 562 200 C 578 242, 562 345, 600 378" fill="none" stroke="transparent" stroke-width="14"/>
+                <path class="edge-line" d="M 240 62 C 340 20, 490 20, 562 200 C 578 242, 562 345, 600 378" fill="none" stroke="#60a5fa" stroke-width="1.6" stroke-opacity="0.78" marker-end="url(#arr-blue)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-agent-mcp" data-from="agent" data-to="mcp" tabindex="0" role="button" aria-label="AI Agent to MCP and IPC Gateway connection">
+                <path d="M 240 245 C 280 245, 295 205, 335 205" fill="none" stroke="transparent" stroke-width="14"/>
                 <path class="edge-line" d="M 240 245 C 280 245, 295 205, 335 205" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-mcp-session" data-from="mcp" data-to="session" tabindex="0" role="button" aria-label="MCP and IPC Gateway to AgentSessionManager connection">
-                <path class="edge-line" d="M 535 190 C 570 190, 575 110, 620 110" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
+                <path d="M 525 190 C 555 190, 570 110, 620 110" fill="none" stroke="transparent" stroke-width="14"/>
+                <path class="edge-line" d="M 525 190 C 555 190, 570 110, 620 110" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-session-auth" data-from="session" data-to="auth" tabindex="0" role="button" aria-label="AgentSessionManager to ToolAuthorizationEngine connection">
-                <path class="edge-line" d="M 820 110 C 865 110, 875 195, 920 195" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
+                <path d="M 810 110 C 858 110, 880 195, 930 195" fill="none" stroke="transparent" stroke-width="14"/>
+                <path class="edge-line" d="M 810 110 C 858 110, 880 195, 930 195" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-indigo)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-ci-detect" data-from="ci" data-to="detect" tabindex="0" role="button" aria-label="CI and Artifact Scanner to Detection and Redaction connection">
+                <path d="M 240 412 L 600 412" fill="none" stroke="transparent" stroke-width="14"/>
                 <path class="edge-line" d="M 240 412 C 390 412, 460 412, 600 412" fill="none" stroke="#60a5fa" stroke-width="1.6" stroke-opacity="0.72" marker-end="url(#arr-blue)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-auth-vault" data-from="auth" data-to="vault" tabindex="0" role="button" aria-label="ToolAuthorizationEngine to Encrypted Local Vault connection">
-                <path class="edge-line" d="M 1025 256 C 1025 295, 1025 322, 1025 360" fill="none" stroke="#34d399" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-emerald)"/>
+                <path d="M 1030 256 L 1030 360" fill="none" stroke="transparent" stroke-width="14"/>
+                <path class="edge-line" d="M 1030 256 C 1030 295, 1030 322, 1030 360" fill="none" stroke="#34d399" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-emerald)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-auth-audit" data-from="auth" data-to="audit" tabindex="0" role="button" aria-label="ToolAuthorizationEngine to AuditLedger connection">
-                <path class="edge-line" d="M 920 228 C 875 228, 865 278, 820 278" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-amber)"/>
+                <path d="M 930 228 C 880 228, 860 278, 810 278" fill="none" stroke="transparent" stroke-width="14"/>
+                <path class="edge-line" d="M 930 228 C 880 228, 860 278, 810 278" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-opacity="0.82" marker-end="url(#arr-amber)"/>
               </g>
 
               <g class="arch-edge" data-edge="e-detect-audit" data-from="detect" data-to="audit" tabindex="0" role="button" aria-label="Detection and Redaction to AuditLedger connection">
-                <path class="edge-line" d="M 710 360 C 710 342, 710 332, 710 320" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-opacity="0.72" marker-end="url(#arr-amber)"/>
+                <path d="M 710 362 L 710 320" fill="none" stroke="transparent" stroke-width="14"/>
+                <path class="edge-line" d="M 710 362 C 710 344, 710 332, 710 320" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-opacity="0.72" marker-end="url(#arr-amber)"/>
               </g>
 
               <!-- Nodes -->
@@ -704,31 +772,31 @@
               </g>
 
               <g class="arch-node" data-node="mcp" tabindex="0" role="button" aria-label="MCP and IPC Gateway node">
-                <rect class="node-bg" x="335" y="158" width="200" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
-                <text x="353" y="184" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">MEDIATION</text>
-                <text x="353" y="209" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">MCP &amp; IPC Gateway</text>
-                <text x="353" y="230" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">mcp.rs · ipc.rs (64 KiB cap)</text>
+                <rect class="node-bg" x="335" y="158" width="190" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="351" y="184" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">MEDIATION</text>
+                <text x="351" y="209" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14.5" font-weight="700">MCP &amp; IPC Gateway</text>
+                <text x="351" y="230" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">mcp.rs · ipc.rs (64 KiB cap)</text>
               </g>
 
               <g class="arch-node" data-node="session" tabindex="0" role="button" aria-label="AgentSessionManager node">
-                <rect class="node-bg" x="620" y="64" width="200" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
-                <text x="638" y="90" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">IDENTITY &amp; SESSION</text>
-                <text x="638" y="115" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14.5" font-weight="700">AgentSessionManager</text>
-                <text x="638" y="136" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">TTLs · replay &amp; revocation</text>
+                <rect class="node-bg" x="620" y="64" width="190" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="636" y="90" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">IDENTITY &amp; SESSION</text>
+                <text x="636" y="115" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14" font-weight="700">AgentSessionManager</text>
+                <text x="636" y="136" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">TTLs · replay &amp; revocation</text>
               </g>
 
               <g class="arch-node" data-node="auth" tabindex="0" role="button" aria-label="ToolAuthorizationEngine node">
-                <rect class="node-bg" x="920" y="164" width="210" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
-                <text x="938" y="190" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">AUTHORIZATION</text>
-                <text x="938" y="215" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14" font-weight="700">ToolAuthorizationEngine</text>
-                <text x="938" y="236" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">Deny-first · workspace_fs</text>
+                <rect class="node-bg" x="930" y="164" width="200" height="92" rx="12" fill="#0e131e" stroke="#424782" stroke-width="1.4"/>
+                <text x="946" y="190" fill="#818cf8" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">AUTHORIZATION</text>
+                <text x="946" y="215" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">ToolAuthorizationEngine</text>
+                <text x="946" y="236" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">Deny-first · workspace_fs</text>
               </g>
 
               <g class="arch-node" data-node="audit" tabindex="0" role="button" aria-label="AuditLedger node">
-                <rect class="node-bg" x="620" y="236" width="200" height="84" rx="12" fill="#0e131e" stroke="#6b5220" stroke-width="1.4"/>
-                <text x="638" y="260" fill="#fbbf24" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">SECURITY RECORDS</text>
-                <text x="638" y="283" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">AuditLedger</text>
-                <text x="638" y="303" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">HMAC-SHA256 hash chain</text>
+                <rect class="node-bg" x="620" y="236" width="190" height="84" rx="12" fill="#0e131e" stroke="#6b5220" stroke-width="1.4"/>
+                <text x="636" y="260" fill="#fbbf24" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">SECURITY RECORDS</text>
+                <text x="636" y="283" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">AuditLedger</text>
+                <text x="636" y="303" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">HMAC-SHA256 hash chain</text>
               </g>
 
               <g class="arch-node" data-node="detect" tabindex="0" role="button" aria-label="Detection and Redaction node">
@@ -739,39 +807,43 @@
               </g>
 
               <g class="arch-node" data-node="vault" tabindex="0" role="button" aria-label="Encrypted Local Vault node">
-                <rect class="node-bg" x="920" y="362" width="210" height="92" rx="12" fill="#0e131e" stroke="#1e5e46" stroke-width="1.4"/>
-                <text x="938" y="388" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">LOCAL STORAGE</text>
-                <text x="938" y="413" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="700">Encrypted Local Vault</text>
-                <text x="938" y="434" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">AES-256-GCM · Argon2id</text>
+                <rect class="node-bg" x="930" y="362" width="200" height="92" rx="12" fill="#0e131e" stroke="#1e5e46" stroke-width="1.4"/>
+                <text x="946" y="388" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">LOCAL STORAGE</text>
+                <text x="946" y="413" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14.5" font-weight="700">Encrypted Local Vault</text>
+                <text x="946" y="434" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">AES-256-GCM · Argon2id</text>
               </g>
 
               <g class="arch-edge-pill" data-edge="e-term-detect">
-                <rect x="330" y="76" width="126" height="22" rx="11" fill="#0d121d" stroke="#25324a"/>
-                <text class="arch-edge-label" x="393" y="91" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Command / output</text>
+                <rect x="336" y="36" width="126" height="22" rx="11" fill="#0d121d" stroke="#25324a"/>
+                <text class="arch-edge-label" x="399" y="51" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Command / output</text>
               </g>
               <g class="arch-edge-pill" data-edge="e-agent-mcp">
                 <rect x="249" y="212" width="78" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
                 <text class="arch-edge-label" x="288" y="227" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Tool request</text>
               </g>
               <g class="arch-edge-pill" data-edge="e-mcp-session">
-                <rect x="528" y="136" width="88" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
-                <text class="arch-edge-label" x="572" y="151" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Peer PID auth</text>
+                <rect x="528" y="130" width="84" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
+                <text class="arch-edge-label" x="570" y="145" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9">Peer PID auth</text>
               </g>
               <g class="arch-edge-pill" data-edge="e-session-auth">
-                <rect x="822" y="114" width="96" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
-                <text class="arch-edge-label" x="870" y="129" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Session context</text>
+                <rect x="822" y="132" width="96" height="22" rx="11" fill="#0d121d" stroke="#2e3159"/>
+                <text class="arch-edge-label" x="870" y="147" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Session context</text>
               </g>
               <g class="arch-edge-pill" data-edge="e-ci-detect">
                 <rect x="348" y="401" width="144" height="22" rx="11" fill="#0d121d" stroke="#25324a"/>
                 <text class="arch-edge-label" x="420" y="416" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Archive / layer bytes</text>
               </g>
               <g class="arch-edge-pill" data-edge="e-auth-vault">
-                <rect x="964" y="298" width="122" height="22" rx="11" fill="#0d121d" stroke="#1e4437"/>
-                <text class="arch-edge-label" x="1025" y="313" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Allowed / denied</text>
+                <rect x="969" y="298" width="122" height="22" rx="11" fill="#0d121d" stroke="#1e4437"/>
+                <text class="arch-edge-label" x="1030" y="313" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10">Allowed / denied</text>
               </g>
               <g class="arch-edge-pill" data-edge="e-auth-audit">
-                <rect x="823" y="264" width="94" height="22" rx="11" fill="#0d121d" stroke="#4d3d19"/>
-                <text class="arch-edge-label" x="870" y="279" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Sanitized event</text>
+                <rect x="822" y="256" width="96" height="22" rx="11" fill="#0d121d" stroke="#4d3d19"/>
+                <text class="arch-edge-label" x="870" y="271" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9.5">Sanitized event</text>
+              </g>
+              <g class="arch-edge-pill" data-edge="e-detect-audit">
+                <rect x="662" y="330" width="96" height="20" rx="10" fill="#0d121d" stroke="#4d3d19"/>
+                <text class="arch-edge-label" x="710" y="344" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="9">Finding event</text>
               </g>
             </svg>
           </div>
@@ -824,7 +896,7 @@
         <p class="section-sub">Real output captured from running <code>secretguard scan</code> against a disposable directory containing a synthetic AWS-style example key. <code>17 ms</code> is one captured example run, not a performance guarantee.</p>
         <div class="grid-2">
           <div class="terminal-box">
-            <div class="terminal-bar"><span>secretguard scan (real captured output)</span><button class="copy-btn" data-copy="demo-scan">Copy cmd</button></div>
+            <div class="terminal-bar"><span>secretguard scan (real captured output)</span><button class="copy-btn" type="button" data-copy="demo-scan" aria-label="Copy secretguard demo scan command">Copy cmd</button></div>
             <pre id="demo-scan"><span class="c-blue">$ secretguard scan /tmp/sg-readme-demo</span>
 🔍 SecretGuard Advanced Scanner: Inspecting '/tmp/sg-readme-demo'...
 
@@ -840,14 +912,14 @@ Execution Time:      17 ms
 🚨 Found 1 exposed credential(s) across 1 group(s)!</pre>
           </div>
           <div class="terminal-box">
-            <div class="terminal-bar"><span>artifact, docker, package &amp; vault workflows</span><button class="copy-btn" data-copy="demo-workflows">Copy</button></div>
+            <div class="terminal-bar"><span>artifact, docker, package &amp; vault workflows</span><button class="copy-btn" type="button" data-copy="demo-workflows" aria-label="Copy artifact, docker, package, and vault workflow commands">Copy</button></div>
             <pre id="demo-workflows"><span class="c-dim"># Offline archive, Docker/OCI &amp; package scanning (0/1/2 exit codes)</span>
 secretguard artifact scan dist/release.zip
 secretguard docker image app-image.tar
 secretguard package scan my-pkg-1.0.0.tgz \
   --format sarif --sarif-no-snippet --output pkg.sarif
 
-<span class="c-dim"># Encrypted local vault (prompts hidden; checks parent caller)</span>
+<span class="c-dim"># Encrypted local vault (prompts hidden; checks parent caller, not memory isolation)</span>
 secretguard vault init
 secretguard vault set OPENAI_API_KEY
 secretguard vault run OPENAI_API_KEY -- python app.py
@@ -880,6 +952,7 @@ secretguard mcp-server</pre>
             </tbody>
           </table>
         </div>
+        <p class="table-scroll-hint">Swipe horizontally to view full comparison table →</p>
       </div>
     </section>
 
@@ -892,10 +965,10 @@ secretguard mcp-server</pre>
         <div class="grid-3">
           <div class="card"><span class="card-kicker k-emerald">Local-First</span><h3>Zero telemetry in core</h3><p>Scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run 100% offline. Network calls occur only when explicitly invoked.</p></div>
           <div class="card"><span class="card-kicker k-emerald">Vault</span><h3>Local software encryption</h3><p>AES-256-GCM + Argon2id (64 MiB, t=3, p=1) with restrictive OS file permissions and atomic replacement—not HSM or hardware-isolated storage.</p></div>
-          <div class="card"><span class="card-kicker k-indigo">AI Agents</span><h3>Cooperative mediation</h3><p>Enforces deny-first policy on participating MCP/wrapper paths. It is not a kernel sandbox; native agent tools outside MCP can bypass it.</p></div>
+          <div class="card"><span class="card-kicker k-indigo">AI Agents</span><h3>Cooperative mediation</h3><p>Enforces deny-first policy on participating MCP/wrapper paths. It is not a kernel sandbox; native agent tools running with the same-UID can bypass it.</p></div>
           <div class="card"><span class="card-kicker k-blue">Shell Hooks</span><h3>Interactive terminals only</h3><p>Pre-exec hooks guard interactive shells and do not intercept non-interactive <code>bash -c</code> commands or agent-spawned subprocesses.</p></div>
           <div class="card"><span class="card-kicker k-amber">Detection</span><h3>Not exhaustive</h3><p>Regex + Shannon entropy (H ≥ 3.6) catches many common formats, but cannot guarantee detection of every secret or obfuscation technique.</p></div>
-          <div class="card"><span class="card-kicker k-amber">Audit Status</span><h3>No external audit claimed</h3><p>No independent third-party security audit or certification has been completed. Reviews to date are internal and automated.</p></div>
+          <div class="card"><span class="card-kicker k-amber">Audit Status</span><h3>No external audit claimed</h3><p>Phase 15 external security audit is deferred (residual risk accepted). No independent third-party audit or certification has been completed; reviews to date are internal and automated.</p></div>
         </div>
       </div>
     </section>
@@ -908,28 +981,67 @@ secretguard mcp-server</pre>
         <p class="section-sub">Supported on macOS (Apple Silicon &amp; Intel), Linux (<code>x86_64</code>), and Windows (<code>x86_64</code> MSVC).</p>
         <div class="grid-2">
           <div class="card">
-            <span class="card-kicker k-blue">Verified Release Installers</span>
+            <span class="card-kicker k-blue">Verified Release Installers (v1.0.3)</span>
             <h3>Prerequisites: <code>gh</code> + <code>minisign</code></h3>
-            <p>Both tools are mandatory. Installers verify the offline Minisign signature and GitHub OIDC SLSA provenance, failing closed on missing tools or errors.</p>
+            <p>Both tools are mandatory and verified before install: <code>minisign</code> checks the offline release signature, and <code>gh</code> checks GitHub OIDC SLSA provenance. Installers fail closed if either tool is missing or verification fails.</p>
+            <ul class="prereq-list">
+              <li><a href="https://cli.github.com/" rel="noopener">GitHub CLI (<code>gh</code>)</a> &amp; <a href="https://jedisct1.github.io/minisign/" rel="noopener">Minisign</a></li>
+              <li><strong>macOS (Homebrew):</strong> <code>brew install gh minisign</code></li>
+              <li><strong>Linux (Debian/Ubuntu):</strong> <code>sudo apt install gh minisign</code> (or see official links for Fedora/Arch)</li>
+              <li><strong>Windows (WinGet):</strong> <code>winget install GitHub.cli jedisct1.minisign</code></li>
+            </ul>
             <div class="terminal-box" style="margin-top:14px">
-              <div class="terminal-bar"><span>macOS / Linux</span><button class="copy-btn" data-copy="inst-unix">Copy</button></div>
+              <div class="terminal-bar"><span>macOS / Linux (quick install)</span><button class="copy-btn" type="button" data-copy="inst-unix" aria-label="Copy macOS and Linux quick install command">Copy</button></div>
               <pre id="inst-unix">curl -fsSL https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh | bash</pre>
             </div>
             <div class="terminal-box" style="margin-top:12px">
-              <div class="terminal-bar"><span>Windows PowerShell</span><button class="copy-btn" data-copy="inst-win">Copy</button></div>
+              <div class="terminal-bar"><span>Windows PowerShell (quick install)</span><button class="copy-btn" type="button" data-copy="inst-win" aria-label="Copy Windows PowerShell quick install command">Copy</button></div>
               <pre id="inst-win">irm https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1 | iex</pre>
             </div>
+            <details class="inspect-box">
+              <summary>Prefer to inspect the installer before running it?</summary>
+              <div class="terminal-box">
+                <div class="terminal-bar"><span>macOS / Linux (download &amp; inspect)</span><button class="copy-btn" type="button" data-copy="inst-unix-inspect" aria-label="Copy macOS and Linux download-and-inspect commands">Copy</button></div>
+                <pre id="inst-unix-inspect">curl -fsSLO https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.sh
+less install.sh
+bash install.sh</pre>
+              </div>
+              <div class="terminal-box">
+                <div class="terminal-bar"><span>Windows PowerShell (download &amp; inspect)</span><button class="copy-btn" type="button" data-copy="inst-win-inspect" aria-label="Copy Windows PowerShell download-and-inspect commands">Copy</button></div>
+                <pre id="inst-win-inspect">Invoke-WebRequest -Uri "https://raw.githubusercontent.com/hemanathk636/secretguard/main/install.ps1" -OutFile install.ps1
+Get-Content .\install.ps1 | Out-Host -Paging
+.\install.ps1</pre>
+              </div>
+            </details>
           </div>
           <div class="card">
-            <span class="card-kicker k-emerald">Source Build (crates.io v1.0.0)</span>
-            <h3>Prerequisites: <code>Rust &gt;= 1.88</code> + C++ linker</h3>
-            <p><strong>Note:</strong> crates.io currently publishes <code>v1.0.0</code>, not <code>v1.0.3</code> or <code>main</code>. Prefer the verified <code>v1.0.3</code> release installers for the latest release. Windows requires VS 2022 C++ Build Tools (<code>link.exe</code>); Linux requires <code>build-essential</code>; macOS requires Xcode CLT.</p>
+            <span class="card-kicker k-emerald">Guided First Run (v1.0.3)</span>
+            <h3>Verify, diagnose &amp; run a safe test scan</h3>
+            <p>Follow these five steps with a disposable directory and a synthetic example string—never test with live production keys.</p>
+            <ol class="first-run-steps">
+              <li>Install <code>v1.0.3</code> using the verified installer on the left.</li>
+              <li>Confirm the installed version with <code>secretguard --version</code>.</li>
+              <li>Inspect local shell &amp; protection status with <code>secretguard doctor</code>.</li>
+              <li>Scan a disposable folder (<code>/tmp/sg-first-scan</code>) before scanning real repos.</li>
+              <li>Check redacted output and the exit code below.</li>
+            </ol>
             <div class="terminal-box" style="margin-top:14px">
-              <div class="terminal-bar"><span>Verify &amp; first scan (after installing v1.0.3)</span><button class="copy-btn" data-copy="inst-cargo">Copy</button></div>
-              <pre id="inst-cargo">secretguard --version
+              <div class="terminal-bar"><span>macOS / Linux first-run check</span><button class="copy-btn" type="button" data-copy="inst-verify" aria-label="Copy first-run verification and disposable scan commands">Copy</button></div>
+              <pre id="inst-verify">secretguard --version
 secretguard doctor
-secretguard scan .</pre>
+mkdir -p /tmp/sg-first-scan
+printf 'DEMO_KEY=%s%s\n' 'AKIA' 'IOSFODNN7EXAMPLE' &gt; /tmp/sg-first-scan/.env
+secretguard scan /tmp/sg-first-scan; echo "Exit code: $?"
+rm -rf /tmp/sg-first-scan</pre>
             </div>
+            <div class="exit-codes" aria-label="SecretGuard exit codes">
+              <span class="exit-pill"><strong>0</strong> Clean</span>
+              <span class="exit-pill"><strong>1</strong> Findings detected</span>
+              <span class="exit-pill"><strong>2</strong> Operational error</span>
+            </div>
+            <p style="margin-top:14px; font-size:0.84rem; color:var(--text-dim);">
+              <strong>Building from source?</strong> <code>crates.io</code> currently publishes <code>v1.0.0</code>, not <code>v1.0.3</code> or <code>main</code>. Source builds require <code>Rust &gt;= 1.88</code> plus a C++ linker (VS 2022 C++ Build Tools on Windows, <code>build-essential</code> on Linux, Xcode CLT on macOS).
+            </p>
           </div>
         </div>
       </div>
@@ -997,7 +1109,35 @@ secretguard scan .</pre>
         });
       }
 
-      // Copy buttons
+      // Copy buttons with fallback & error feedback
+      function showCopyFeedback(btn, label, isError) {
+        var prev = btn.getAttribute('data-label') || btn.textContent;
+        if (!btn.getAttribute('data-label')) btn.setAttribute('data-label', prev);
+        btn.textContent = label;
+        btn.classList.toggle('is-error', Boolean(isError));
+        setTimeout(function () {
+          btn.textContent = prev;
+          btn.classList.remove('is-error');
+        }, 1600);
+      }
+
+      function fallbackCopy(text) {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          return ok;
+        } catch (err) {
+          return false;
+        }
+      }
+
       document.querySelectorAll('.copy-btn').forEach(function (btn) {
         btn.addEventListener('click', function () {
           var target = document.getElementById(btn.getAttribute('data-copy'));
@@ -1008,10 +1148,18 @@ secretguard scan .</pre>
           }
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).then(function () {
-              var prev = btn.textContent;
-              btn.textContent = 'Copied';
-              setTimeout(function () { btn.textContent = prev; }, 1400);
-            }).catch(function () {});
+              showCopyFeedback(btn, 'Copied', false);
+            }).catch(function () {
+              if (fallbackCopy(text)) {
+                showCopyFeedback(btn, 'Copied', false);
+              } else {
+                showCopyFeedback(btn, 'Copy failed', true);
+              }
+            });
+          } else if (fallbackCopy(text)) {
+            showCopyFeedback(btn, 'Copied', false);
+          } else {
+            showCopyFeedback(btn, 'Copy failed', true);
           }
         });
       });
@@ -1094,6 +1242,7 @@ secretguard scan .</pre>
       function selectEdge(id) {
         lockedNode = id;
         nodes.forEach(function (n) { n.classList.remove('is-selected'); n.classList.add('is-dimmed'); });
+        mCards.forEach(function (c) { c.classList.remove('is-selected'); });
         edges.forEach(function (e) {
           var match = e.getAttribute('data-edge') === id;
           e.classList.toggle('is-highlighted', match);
