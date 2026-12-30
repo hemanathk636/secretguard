@@ -82,7 +82,9 @@ pub(crate) fn is_placeholder_value(val: &str) -> bool {
         return true;
     }
 
-    let upper = trimmed.to_ascii_uppercase();
+    // Normalize hyphens to underscores so equivalent placeholder styles
+    // (e.g., "replace-me", "your-secret-here") match the same rules as underscore forms.
+    let upper = trimmed.to_ascii_uppercase().replace('-', "_");
     if upper.starts_with("YOUR_")
         || upper.starts_with("REPLACE_")
         || upper.starts_with("INSERT_")
@@ -404,6 +406,49 @@ mod tests {
                 scan_contextual_entropy(case).is_empty(),
                 "Falsely flagged non-secret code/placeholder: {}",
                 case
+            );
+        }
+    }
+
+    #[test]
+    fn test_hyphenated_and_underscore_placeholder_variants() {
+        let placeholders = [
+            "replace-me",
+            "REPLACE_ME",
+            "your-secret-here",
+            "YOUR_SECRET_HERE",
+            "change-me",
+            "CHANGE_ME",
+            "api-key",
+            "API_KEY",
+            "example-token",
+            "EXAMPLE_TOKEN",
+            "dummy-password",
+            "DUMMY_PASSWORD",
+            "changeme",
+            "password",
+            "example",
+        ];
+        for val in &placeholders {
+            assert!(
+                is_placeholder_value(val),
+                "Expected placeholder to be recognized: {}",
+                val
+            );
+        }
+
+        // Realistic / high-entropy credentials must never be suppressed.
+        let real_style = [
+            ["Tr0ub4dor", "&3!xK9pQ2"].concat(),
+            ["ProdDb!", "2026_x9K#mQp"].concat(),
+            ["my-real-prod-", "pass-9876"].concat(),
+            ["xk9-mP2-", "vL8-qZ4"].concat(),
+        ];
+        for val in &real_style {
+            assert!(
+                !is_placeholder_value(val),
+                "Real-style credential must NOT be suppressed as placeholder: {}",
+                val
             );
         }
     }
