@@ -1,8 +1,10 @@
 # Independent Testing Guide & Sanitized Reporting Template
 
-**Current Baseline:** `main` @ `bc742abb68967a6c36aa839cfb99177db8781ecf`
+**Current Baseline:** `main` @ `c323fc12d07ded26577ba0be81ce9a4af2e1e387`
 
 **External Audit Status:** Phase 15 — **Deferred — Residual Risk Accepted** (no independent third-party audit or certification completed).
+
+**Delegated-Use Evidence Note:** Automated test `tests/delegated_use_evidence_test.rs` verifies authorized broker-mediated credential use without disclosing the key (`EV-01`–`EV-05`), while explicitly preserving `EV-06` (`secret_exposed: true` for native filesystem access outside cooperative mediation). SecretGuard does **not** claim arbitrary same-UID AI-agent isolation.
 
 > **Independence Rule:** Testers must run in their own isolated environments with **synthetic credentials only**, without relying on maintainer WSL2 results. Report real failures, false positives, and unexpected behavior directly.
 
@@ -16,7 +18,7 @@
 | **External Tester 2** | Independent Linux (`x86_64`) or Windows 11 (`x86_64`) | **PENDING** |
 | **External Tester 3** | Additional independent environment | **PENDING** |
 
-*Published Homebrew `v1.0.3` is a different code baseline from a source build of `bc742ab`. Always test them in separate shells and record `command -v secretguard` / `(Get-Command secretguard).Source` independently.*
+*Published Homebrew `v1.0.3` is a different code baseline from a source build of `c323fc1`. Always test them in separate shells and record `command -v secretguard` / `(Get-Command secretguard).Source` independently.*
 
 ---
 
@@ -52,6 +54,16 @@
 6. **Filesystem & Symlink Checks:** Output to bare filename, relative path, absolute path, and symlink target rejection (record `N/A` if OS privilege unavailable). On **native macOS**, explicitly test both `/tmp/...` and `/private/tmp/...`.
 7. **Vault Default-Deny:** Confirm `vault run` denies unapproved `Tier1Restricted` callers by default and never leaks raw values.
 8. **Separate Homebrew `v1.0.3` Check (macOS only):** Confirm Homebrew binary path, version, and `doctor` in a clean shell.
+
+---
+
+## 5-Developer Unfamiliar Onboarding Evaluation (PENDING)
+
+Have 5 developers unfamiliar with SecretGuard follow only `README.md` and `docs/FIRST_RUN_GUIDE.md` without maintainer assistance. Record:
+- Did they pick the right installer (verified `v1.0.3` vs. older `crates.io v1.0.0`)?
+- Time to complete `Install → doctor → first synthetic scan`.
+- Where they hesitated or misunderstood security boundaries (e.g., cooperative MCP vs. OS sandbox, interactive-only hooks, `vault run` env injection).
+- Current status: **0 / 5 completed — PENDING**.
 
 ---
 
