@@ -82,9 +82,7 @@ pub(crate) fn is_placeholder_value(val: &str) -> bool {
         return true;
     }
 
-    // Normalize hyphens to underscores so equivalent placeholder styles
-    // (e.g., "replace-me", "your-secret-here") match the same rules as underscore forms.
-    let upper = trimmed.to_ascii_uppercase().replace('-', "_");
+    let upper = trimmed.to_ascii_uppercase();
     if upper.starts_with("YOUR_")
         || upper.starts_with("REPLACE_")
         || upper.starts_with("INSERT_")
@@ -96,8 +94,18 @@ pub(crate) fn is_placeholder_value(val: &str) -> bool {
         || upper.starts_with("PLACEHOLDER")
         || upper.starts_with("CHANGEME")
         || upper == "CHANGE_ME"
+        || upper == "CHANGE-ME"
+        || upper == "REPLACE-ME"
         || upper == "EXAMPLE"
         || upper.ends_with("_HERE")
+        || matches!(
+            upper.as_str(),
+            "YOUR-SECRET-HERE"
+                | "YOUR-API-KEY-HERE"
+                | "YOUR-PASSWORD-HERE"
+                | "YOUR-TOKEN-HERE"
+                | "API-KEY"
+        )
         || upper == "SECRET"
         || upper == "PASSWORD"
         || upper == "TOKEN"
@@ -417,13 +425,14 @@ mod tests {
             "REPLACE_ME",
             "your-secret-here",
             "YOUR_SECRET_HERE",
+            "your-api-key-here",
+            "your-password-here",
+            "your-token-here",
             "change-me",
             "CHANGE_ME",
             "api-key",
             "API_KEY",
-            "example-token",
             "EXAMPLE_TOKEN",
-            "dummy-password",
             "DUMMY_PASSWORD",
             "changeme",
             "password",
@@ -437,17 +446,18 @@ mod tests {
             );
         }
 
-        // Realistic / high-entropy credentials must never be suppressed.
-        let real_style = [
+        // Realistic / high-entropy credentials and hyphenated token-like values must never be suppressed.
+        let non_placeholders = [
             ["Tr0ub4dor", "&3!xK9pQ2"].concat(),
             ["ProdDb!", "2026_x9K#mQp"].concat(),
             ["my-real-prod-", "pass-9876"].concat(),
             ["xk9-mP2-", "vL8-qZ4"].concat(),
+            ["fake-bearer-", "tok-9988"].concat(),
         ];
-        for val in &real_style {
+        for val in &non_placeholders {
             assert!(
                 !is_placeholder_value(val),
-                "Real-style credential must NOT be suppressed as placeholder: {}",
+                "Non-placeholder credential must NOT be suppressed: {}",
                 val
             );
         }
