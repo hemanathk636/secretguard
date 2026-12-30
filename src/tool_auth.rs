@@ -229,6 +229,11 @@ impl ToolAuthorizationEngine {
         &self.policy
     }
 
+    /// Returns the optional custom audit-ledger path configured on this engine.
+    pub fn audit_path(&self) -> Option<&Path> {
+        self.audit_path.as_deref()
+    }
+
     /// Returns the number of failed audit-recording attempts observed during
     /// invalid-session denials (saturating at `u64::MAX`).
     pub fn audit_failure_count(&self) -> u64 {
@@ -597,13 +602,25 @@ fn evaluate_file_action(
         }
     }
 
-    // 5. Enforce bound workspace boundary (case-insensitive on Windows, case-sensitive on Unix)
+    // 5. Enforce bound workspace boundary (case-insensitive on Windows, case-sensitive on Unix/macOS)
     if !path_starts_with_policy(&resolved, &session.workspace_scope) {
         return (
             ToolAuthDecision::Deny {
                 reason: "Target path escapes bound session workspace".to_string(),
             },
             "deny-workspace-escape".to_string(),
+            sanitized,
+        );
+    }
+
+    // 5b. Block configured SecretGuard state paths even when nested inside workspace_scope
+    if is_configured_secretguard_path(&resolved, &session.workspace_scope) {
+        return (
+            ToolAuthDecision::Deny {
+                reason: "Access to configured SecretGuard vault/key/state path is prohibited"
+                    .to_string(),
+            },
+            "deny-sensitive-path".to_string(),
             sanitized,
         );
     }
@@ -723,7 +740,28 @@ pub fn path_starts_with_policy(path: &Path, base: &Path) -> bool {
         }
         path_comps[..base_comps.len()] == base_comps[..]
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let normalize = |p: &Path| -> Option<Vec<String>> {
+            let mut comps = Vec::new();
+            for c in p.components() {
+                match c {
+                    Component::CurDir => continue,
+                    Component::ParentDir => return None,
+                    _ => comps.push(c.as_os_str().to_string_lossy().to_lowercase()),
+                }
+            }
+            Some(comps)
+        };
+        let (Some(p_comps), Some(b_comps)) = (normalize(path), normalize(base)) else {
+            return false;
+        };
+        if b_comps.is_empty() || p_comps.len() < b_comps.len() {
+            return false;
+        }
+        p_comps[..b_comps.len()] == b_comps[..]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         path.starts_with(base)
     }
@@ -783,6 +821,55 @@ fn normalize_component_for_sensitive_check(s: &std::ffi::OsStr) -> String {
     }
 }
 
+fn is_configured_secretguard_path(resolved: &Path, workspace_scope: &Path) -> bool {
+    let anchor = |cfg: &Path| {
+        let anchored = if cfg.is_relative() {
+            workspace_scope.join(cfg)
+        } else {
+            cfg.to_path_buf()
+        };
+        std::fs::canonicalize(&anchored)
+            .or_else(|_| resolve_workspace_path(&anchored))
+            .unwrap_or(anchored)
+    };
+
+    for var in ["SECRETGUARD_MASTER_KEY_PATH", "SECRETGUARD_VAULT_PATH"] {
+        if let Some(p) = std::env::var_os(var) {
+            let pb = PathBuf::from(p);
+            if !pb.as_os_str().is_empty() && path_starts_with_policy(resolved, &anchor(&pb)) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(p) = std::env::var_os("SECRETGUARD_DIR") {
+        let pb = PathBuf::from(p);
+        if !pb.as_os_str().is_empty() {
+            let canon_dir = anchor(&pb);
+            if path_starts_with_policy(resolved, &canon_dir) {
+                let canon_ws = std::fs::canonicalize(workspace_scope)
+                    .or_else(|_| resolve_workspace_path(workspace_scope))
+                    .unwrap_or_else(|_| workspace_scope.to_path_buf());
+                let ws_is_nested_under_dir = path_starts_with_policy(&canon_ws, &canon_dir)
+                    && !path_starts_with_policy(&canon_dir, &canon_ws);
+                if ws_is_nested_under_dir {
+                    // Isolated test setups occasionally place `workspace_scope` inside
+                    // `SECRETGUARD_DIR`; still block `SECRETGUARD_DIR` itself, direct state
+                    // files, and every sibling/nested directory outside `workspace_scope`.
+                    if !path_starts_with_policy(resolved, &canon_ws) {
+                        return true;
+                    }
+                } else {
+                    // Standard layout: block `SECRETGUARD_DIR` and every descendant recursively.
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn detect_sensitive_path(path: &Path) -> Option<String> {
     let components: Vec<String> = path
         .components()
@@ -817,13 +904,22 @@ fn detect_sensitive_path(path: &Path) -> Option<String> {
         {
             return Some("Access to Docker credential config is prohibited".to_string());
         }
-        // SecretGuard vault, keys, tokens, and audit ledger
+        // SecretGuard vault, keys, tokens, nonces, and audit ledger
         if comp == ".secretguard"
             || comp == "vault.enc"
+            || comp == ".master.key"
             || comp == "ipc.token"
             || comp == "audit.jsonl"
             || comp == "audit.key"
+            || comp == "audit.hmac.key"
             || comp == "audit.checkpoint"
+            || comp == "audit_checkpoint.json"
+            || comp == "audit_ledger.json"
+            || comp == "audit_ledger.lock"
+            || comp == ".audit_ledger.lock"
+            || comp == ".audit_ledger.owner"
+            || comp == "lifecycle.json"
+            || comp == "approval_nonces.json"
         {
             return Some("Access to SecretGuard vault/key/audit file is prohibited".to_string());
         }
@@ -1442,5 +1538,110 @@ mod tests {
                 .contains_key("new_fp_while_poisoned"),
             "no new capability may be inserted when snapshot fails"
         );
+    }
+
+    #[test]
+    fn test_detect_sensitive_path_blocks_all_secretguard_state_files() {
+        for name in [
+            ".master.key",
+            "vault.enc",
+            "ipc.token",
+            "audit.jsonl",
+            "audit.key",
+            "audit.hmac.key",
+            "audit.checkpoint",
+            "audit_checkpoint.json",
+            "audit_ledger.json",
+            "audit_ledger.lock",
+            ".audit_ledger.lock",
+            ".audit_ledger.owner",
+            "lifecycle.json",
+            "approval_nonces.json",
+        ] {
+            let p = PathBuf::from("/tmp/workspace").join(name);
+            assert!(
+                detect_sensitive_path(&p).is_some(),
+                "expected sensitive-path block for {}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_configured_secretguard_path_blocks_nested_state_and_preserves_nested_ws() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("sg_tool_auth_nested_{}", nanos));
+        let sg_dir = base.join("sg_state");
+        let sg_nested = sg_dir.join("sub").join("deep");
+        let nested_ws = sg_dir.join("ws");
+        let sibling_dir = base.join("sg_state_other");
+        let normal_ws = base.join("normal_ws");
+        let _ = std::fs::create_dir_all(&sg_nested);
+        let _ = std::fs::create_dir_all(nested_ws.join("src"));
+        let _ = std::fs::create_dir_all(&sibling_dir);
+        let _ = std::fs::create_dir_all(&normal_ws);
+
+        let direct_file = sg_dir.join("direct.bin");
+        let nested_file = sg_nested.join("backup.bin");
+        let ws_code = nested_ws.join("src").join("main.rs");
+        let sibling_file = sibling_dir.join("ok.rs");
+        std::fs::write(&direct_file, b"x").unwrap();
+        std::fs::write(&nested_file, b"x").unwrap();
+        std::fs::write(&ws_code, b"fn main() {}").unwrap();
+        std::fs::write(&sibling_file, b"ok").unwrap();
+
+        let prev_dir = std::env::var_os("SECRETGUARD_DIR");
+        let prev_key = std::env::var_os("SECRETGUARD_MASTER_KEY_PATH");
+        let prev_vault = std::env::var_os("SECRETGUARD_VAULT_PATH");
+        std::env::set_var("SECRETGUARD_DIR", &sg_dir);
+        std::env::remove_var("SECRETGUARD_MASTER_KEY_PATH");
+        std::env::remove_var("SECRETGUARD_VAULT_PATH");
+
+        // 1. Standard layout: normal_ws outside sg_dir -> exact dir, direct, and nested descendants all blocked
+        let canon_sg = std::fs::canonicalize(&sg_dir).unwrap();
+        let canon_direct = std::fs::canonicalize(&direct_file).unwrap();
+        let canon_nested = std::fs::canonicalize(&nested_file).unwrap();
+        let canon_sibling = std::fs::canonicalize(&sibling_file).unwrap();
+        let canon_ws_code = std::fs::canonicalize(&ws_code).unwrap();
+
+        assert!(is_configured_secretguard_path(&canon_sg, &normal_ws));
+        assert!(is_configured_secretguard_path(&canon_direct, &normal_ws));
+        assert!(is_configured_secretguard_path(&canon_nested, &normal_ws));
+        assert!(!is_configured_secretguard_path(&canon_sibling, &normal_ws));
+
+        // 2. Nested isolated test layout: ws inside sg_dir -> state/sibling nested files blocked, ws code allowed
+        assert!(is_configured_secretguard_path(&canon_sg, &nested_ws));
+        assert!(is_configured_secretguard_path(&canon_direct, &nested_ws));
+        assert!(is_configured_secretguard_path(&canon_nested, &nested_ws));
+        assert!(!is_configured_secretguard_path(&canon_ws_code, &nested_ws));
+
+        // 3. Relative SECRETGUARD_DIR override anchored to workspace_scope
+        std::env::set_var("SECRETGUARD_DIR", "rel_state");
+        let rel_nested = normal_ws.join("rel_state").join("sub").join("secret.dat");
+        std::fs::create_dir_all(rel_nested.parent().unwrap()).unwrap();
+        std::fs::write(&rel_nested, b"x").unwrap();
+        let canon_rel_nested = std::fs::canonicalize(&rel_nested).unwrap();
+        assert!(is_configured_secretguard_path(
+            &canon_rel_nested,
+            &normal_ws
+        ));
+
+        // Restore env and clean up
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_MASTER_KEY_PATH", v),
+            None => std::env::remove_var("SECRETGUARD_MASTER_KEY_PATH"),
+        }
+        match prev_vault {
+            Some(v) => std::env::set_var("SECRETGUARD_VAULT_PATH", v),
+            None => std::env::remove_var("SECRETGUARD_VAULT_PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

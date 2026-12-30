@@ -1072,8 +1072,14 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                         state.broker_server.broker.policy_engine.read();
                                     match policy_res {
                                         Ok(policies) => {
-                                            let audit_path =
-                                                crate::audit::AuditLedger::get_default_path();
+                                            let audit_path = state
+                                                .broker_server
+                                                .tool_auth
+                                                .audit_path()
+                                                .map(std::path::Path::to_path_buf)
+                                                .unwrap_or_else(
+                                                    crate::audit::AuditLedger::get_default_path,
+                                                );
                                             let (audit_records_count, ledger_integrity) =
                                                 match crate::audit::AuditLedger::probe_and_load_readonly(
                                                     Some(&audit_path),
@@ -1431,7 +1437,9 @@ pub fn run_mcp_server_with_state<R: BufRead, W: Write>(
                                 };
 
                                 match crate::audit::AuditLedger::append_decision_atomic(
-                                    &op_req, &decision, None,
+                                    &op_req,
+                                    &decision,
+                                    state.broker_server.tool_auth.audit_path(),
                                 ) {
                                     Ok(record) => json!({
                                         "content": [{

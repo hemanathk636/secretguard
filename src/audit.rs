@@ -726,10 +726,16 @@ impl AuditLedger {
             AuthorizationDecision::Deny { reason } => format!("Deny:{}", reason),
         };
 
-        // Redact any exposed secrets from credential name, target resource, and decision strings before signing and persisting
+        // Redact any exposed secrets from requester name, credential name, operation, target resource, and decision strings before signing and persisting
         let engine = crate::SecretGuardEngine::new();
+        let sanitized_requester = engine
+            .scan_and_sanitize(&req.requester.executable_name)
+            .sanitized_text;
         let sanitized_cred = engine
             .scan_and_sanitize(&req.credential_name)
+            .sanitized_text;
+        let sanitized_op = engine
+            .scan_and_sanitize(req.operation.as_str())
             .sanitized_text;
         let diag_target = req.safe_diagnostic_resource();
         let sanitized_target = sanitize_audit_target(&diag_target);
@@ -739,10 +745,10 @@ impl AuditLedger {
             seq,
             timestamp,
             req.requester.pid,
-            &req.requester.executable_name,
+            &sanitized_requester,
             req.requester.requester_type,
             &sanitized_cred,
-            req.operation.as_str(),
+            &sanitized_op,
             &sanitized_target,
             &sanitized_decision,
             &prev_hash,
@@ -752,10 +758,10 @@ impl AuditLedger {
             sequence_number: seq,
             timestamp_epoch_secs: timestamp,
             requester_pid: req.requester.pid,
-            requester_name: req.requester.executable_name.clone(),
+            requester_name: sanitized_requester,
             requester_type: req.requester.requester_type,
             credential_name: sanitized_cred,
-            operation: req.operation.as_str().to_string(),
+            operation: sanitized_op,
             target_resource: sanitized_target,
             decision: sanitized_decision,
             prev_record_hash: prev_hash,
@@ -1348,5 +1354,37 @@ mod tests {
             verify_result,
             Err(AuditIntegrityError::HashVerificationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn test_audit_redacts_requester_name_and_operation_before_signing() {
+        let mut ledger = AuditLedger::new();
+        let synth_aws = concat!("AKIA", "9X8W7V6U5T4S3R2Q");
+        let agent = IdentityContext::mock(
+            synth_aws,
+            crate::identity::RequesterType::AutonomousAgent,
+            None,
+            None,
+        );
+        let req = OperationRequest::new(
+            agent,
+            "GITHUB_TOKEN",
+            OperationType::McpToolCall(synth_aws.to_string()),
+            "https://api.github.com",
+        );
+
+        let rec = ledger
+            .record_decision(
+                &req,
+                &AuthorizationDecision::Deny {
+                    reason: "policy".to_string(),
+                },
+            )
+            .unwrap();
+        assert!(!rec.requester_name.contains(synth_aws));
+        assert!(rec.requester_name.contains("[REDACTED]"));
+        assert!(!rec.operation.contains(synth_aws));
+        assert_eq!(rec.operation, "mcp:call");
+        assert_eq!(ledger.verify_integrity(), Ok(1));
     }
 }
