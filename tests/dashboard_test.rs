@@ -518,41 +518,9 @@ fn test_http_scan_content_type_and_json_validation() {
     server.shutdown();
 }
 
-#[test]
-fn test_http_worker_pool_saturation_returns_503() {
-    let server = DashboardServer::start(0).expect("start server");
-    let port = server.port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-
-    // Occupy all 16 worker threads + 16 queued slots with stalled connections
-    let mut stalled = Vec::with_capacity(36);
-    for _ in 0..36 {
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\n").unwrap();
-        s.flush().unwrap();
-        stalled.push(s);
-    }
-
-    // Wait deterministically for the accept loop to drain the TCP backlog into all 32 worker + queue slots
-    let req = format!(
-        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-        port
-    );
-    let mut last_resp = (0u16, String::new(), String::new());
-    for _ in 0..80 {
-        last_resp = send_raw_http(port, req.as_bytes());
-        if last_resp.0 == 503 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    let (code, headers, _) = last_resp;
-    assert_eq!(code, 503);
-    assert_security_headers(&headers);
-
-    drop(stalled);
-    server.shutdown();
-}
+// Worker-pool saturation (HTTP 503) is verified deterministically in
+// `dashboard::tests::test_http_worker_pool_saturation_returns_503` (src/dashboard.rs)
+// using `#[cfg(test)]` synchronization hooks instead of timing-based polling.
 
 #[test]
 fn test_http_slowloris_timeout_returns_408() {
