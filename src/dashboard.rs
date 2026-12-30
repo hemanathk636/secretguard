@@ -4446,10 +4446,38 @@ mod tests {
             server: Some(server),
         };
 
-        // Open exactly WORKER_POOL_SIZE + WORKER_QUEUE_CAPACITY stalled connections and wait
-        // deterministically until monotonic counters prove all workers are held at the gate
-        // and all queue slots are occupied simultaneously.
-        for _ in 0..total_capacity {
+        // Phase 1: Open exactly WORKER_POOL_SIZE connections so the bounded queue (capacity 16)
+        // can never overflow before all newly-spawned workers wake up and drain their first stream.
+        for _ in 0..WORKER_POOL_SIZE {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+            s.flush().unwrap();
+            guard.stalled.push(s);
+        }
+        {
+            let st = guard.hooks.state.lock().unwrap();
+            let (st, wait_res) = guard
+                .hooks
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(10), |s| {
+                    s.total_started < WORKER_POOL_SIZE || s.total_enqueued < WORKER_POOL_SIZE
+                })
+                .unwrap();
+            assert!(
+                !wait_res.timed_out(),
+                "timed out waiting for phase-1 worker hold (started={}/{}, enqueued={}/{})",
+                st.total_started,
+                WORKER_POOL_SIZE,
+                st.total_enqueued,
+                WORKER_POOL_SIZE
+            );
+            assert_eq!(st.total_started, WORKER_POOL_SIZE);
+            assert_eq!(st.total_enqueued, WORKER_POOL_SIZE);
+        }
+
+        // Phase 2: All 16 workers are held at the gate and the queue is empty. Open the remaining
+        // WORKER_QUEUE_CAPACITY connections and wait until all 16 queue slots are occupied.
+        for _ in 0..WORKER_QUEUE_CAPACITY {
             let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
             s.write_all(b"GET / HTTP/1.1\r\n").unwrap();
             s.flush().unwrap();
@@ -4466,7 +4494,7 @@ mod tests {
                 .unwrap();
             assert!(
                 !wait_res.timed_out(),
-                "timed out waiting for full pool saturation (started={}/{}, enqueued={}/{})",
+                "timed out waiting for phase-2 queue fill (started={}/{}, enqueued={}/{})",
                 st.total_started,
                 WORKER_POOL_SIZE,
                 st.total_enqueued,
