@@ -1412,6 +1412,41 @@ impl AuthState {
     }
 }
 
+#[cfg(test)]
+struct TestPoolState {
+    /// Monotonic count of streams successfully enqueued into `tx` (`Ok(())`).
+    total_enqueued: usize,
+    /// Monotonic count of streams dequeued by workers entering the hold gate.
+    total_started: usize,
+    release: bool,
+}
+
+#[cfg(test)]
+struct TestPoolHooks {
+    state: Mutex<TestPoolState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestPoolHooks {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TestPoolState {
+                total_enqueued: 0,
+                total_started: 0,
+                release: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn release_all(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.release = true;
+        self.cv.notify_all();
+    }
+}
+
 pub struct DashboardServer;
 
 pub struct DashboardServerHandle {
@@ -1459,6 +1494,19 @@ impl DashboardServer {
         port: u16,
         config: DashboardAuthConfig,
     ) -> Result<DashboardServerHandle, String> {
+        Self::start_with_config_inner(
+            port,
+            config,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start_with_config_inner(
+        port: u16,
+        config: DashboardAuthConfig,
+        #[cfg(test)] test_hooks: Option<Arc<TestPoolHooks>>,
+    ) -> Result<DashboardServerHandle, String> {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
             .map_err(|e| format!("Failed to bind to port {}: {}", port, e))?;
         let bound_port = listener
@@ -1489,6 +1537,8 @@ impl DashboardServer {
             let auth_clone = Arc::clone(&auth_state);
             let worker_shutdown = Arc::clone(&shutdown);
             let worker_sources = data_sources.clone();
+            #[cfg(test)]
+            let worker_hooks = test_hooks.as_ref().map(Arc::clone);
             workers.push(thread::spawn(move || loop {
                 if worker_shutdown.load(Ordering::Acquire) {
                     break;
@@ -1505,6 +1555,18 @@ impl DashboardServer {
                             drop(stream);
                             break;
                         }
+                        #[cfg(test)]
+                        if let Some(ref hooks) = worker_hooks {
+                            if let Ok(mut st) = hooks.state.lock() {
+                                st.total_started += 1;
+                                hooks.cv.notify_all();
+                                drop(hooks.cv.wait_while(st, |s| !s.release));
+                            }
+                            if worker_shutdown.load(Ordering::Acquire) {
+                                drop(stream);
+                                break;
+                            }
+                        }
                         handle_connection(
                             stream,
                             &engine_clone,
@@ -1518,6 +1580,8 @@ impl DashboardServer {
             }));
         }
 
+        #[cfg(test)]
+        let accept_hooks = test_hooks;
         let accept_thread = thread::spawn(move || {
             for incoming in listener.incoming() {
                 if shutdown_clone.load(Ordering::Acquire) {
@@ -1537,7 +1601,16 @@ impl DashboardServer {
                     break;
                 }
                 match tx.try_send(stream) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // Stream accepted into the bounded worker queue.
+                        #[cfg(test)]
+                        if let Some(ref hooks) = accept_hooks {
+                            if let Ok(mut st) = hooks.state.lock() {
+                                st.total_enqueued += 1;
+                                hooks.cv.notify_all();
+                            }
+                        }
+                    }
                     Err(TrySendError::Full(mut rejected)) => {
                         let _ = rejected.set_write_timeout(Some(Duration::from_millis(500)));
                         write_error_response(
@@ -4333,5 +4406,117 @@ mod tests {
             auth.validate_session_and_csrf(&sid, Some(&format!("{}_extra", csrf)), now),
             Err(403)
         );
+    }
+
+    #[test]
+    fn test_http_worker_pool_saturation_returns_503() {
+        struct SaturationGuard {
+            hooks: Arc<TestPoolHooks>,
+            stalled: Vec<TcpStream>,
+            server: Option<DashboardServerHandle>,
+        }
+
+        impl Drop for SaturationGuard {
+            fn drop(&mut self) {
+                if let Some(ref server) = self.server {
+                    server.shutdown.store(true, Ordering::SeqCst);
+                }
+                self.hooks.release_all();
+                self.stalled.clear();
+                if let Some(server) = self.server.take() {
+                    server.shutdown();
+                }
+            }
+        }
+
+        let hooks = Arc::new(TestPoolHooks::new());
+        let server = DashboardServer::start_with_config_inner(
+            0,
+            DashboardAuthConfig::default(),
+            Some(Arc::clone(&hooks)),
+        )
+        .expect("start server");
+        let port = server.port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let total_capacity = WORKER_POOL_SIZE + WORKER_QUEUE_CAPACITY;
+        let mut guard = SaturationGuard {
+            hooks: Arc::clone(&hooks),
+            stalled: Vec::with_capacity(total_capacity),
+            server: Some(server),
+        };
+
+        // Open exactly WORKER_POOL_SIZE + WORKER_QUEUE_CAPACITY stalled connections and wait
+        // deterministically until monotonic counters prove all workers are held at the gate
+        // and all queue slots are occupied simultaneously.
+        for _ in 0..total_capacity {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+            s.flush().unwrap();
+            guard.stalled.push(s);
+        }
+        {
+            let st = guard.hooks.state.lock().unwrap();
+            let (st, wait_res) = guard
+                .hooks
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(10), |s| {
+                    s.total_started < WORKER_POOL_SIZE || s.total_enqueued < total_capacity
+                })
+                .unwrap();
+            assert!(
+                !wait_res.timed_out(),
+                "timed out waiting for full pool saturation (started={}/{}, enqueued={}/{})",
+                st.total_started,
+                WORKER_POOL_SIZE,
+                st.total_enqueued,
+                total_capacity
+            );
+            assert_eq!(st.total_started, WORKER_POOL_SIZE);
+            assert_eq!(st.total_enqueued, total_capacity);
+        }
+
+        // Step 3: With 16/16 workers active and 16/16 queue slots full, the very first request
+        // must be rejected immediately with HTTP 503 and standard security headers.
+        let req = format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            port
+        );
+        let mut probe = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .expect("connect overload probe");
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        probe
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        probe.write_all(req.as_bytes()).unwrap();
+        probe.flush().unwrap();
+
+        let mut resp = Vec::new();
+        let _ = probe.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp);
+        let headers = text
+            .split_once("\r\n\r\n")
+            .map(|(h, _)| h)
+            .unwrap_or(text.as_ref());
+        let code = headers
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+
+        assert_eq!(code, 503);
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.contains("content-security-policy:"));
+        assert!(lower.contains("script-src 'self'"));
+        assert!(lower.contains("x-frame-options: deny"));
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(lower.contains("cache-control: no-store"));
+        assert!(lower.contains("referrer-policy: no-referrer"));
+        assert!(lower.contains("connection: close"));
     }
 }
