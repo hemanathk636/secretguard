@@ -97,13 +97,21 @@ impl TimeMachine {
             }
             // Show the commit diff and metadata
             cmd.args(["show", "--format=%h|%an|%ad|%s", "--date=short", hash]);
-            let out = match cmd.output() {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
+            let out = cmd.output().map_err(|e| {
+                format!(
+                    "Fail-closed: failed to execute 'git show' for commit {}: {}",
+                    &hash[..7.min(hash.len())],
+                    e
+                )
+            })?;
 
             if !out.status.success() {
-                continue;
+                return Err(format!(
+                    "Fail-closed: 'git show' failed for commit {} (exit {:?}): {}",
+                    &hash[..7.min(hash.len())],
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
             }
 
             let full_output = String::from_utf8_lossy(&out.stdout);
@@ -265,30 +273,42 @@ done
 "#
         };
 
-        // Write filter script to temporary location
+        // Write filter script to an exclusive, owner-only temporary file with a CSPRNG name
         let temp_dir = std::env::temp_dir();
         let script_ext = if cfg!(target_os = "windows") {
             "ps1"
         } else {
             "sh"
         };
+        let mut nonce = [0u8; 16];
+        use rand_core::RngCore;
+        rand_core::OsRng.fill_bytes(&mut nonce);
+        let nonce_hex: String = nonce.iter().map(|b| format!("{:02x}", b)).collect();
         let script_path =
-            temp_dir.join(format!("secretguard_scrubber_{}.{}", timestamp, script_ext));
-        let mut script_file = fs::File::create(&script_path)
-            .map_err(|e| format!("Failed to create temporary filter script: {}", e))?;
+            temp_dir.join(format!("secretguard_scrubber_{}.{}", nonce_hex, script_ext));
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let mut script_file = crate::vault::create_secure_file_exclusive(&script_path, 0o600)
+            .map_err(|e| format!("Failed to create secure temporary filter script: {}", e))?;
+        let _script_guard = TempFileGuard(script_path.clone());
         script_file
             .write_all(script_content.as_bytes())
+            .and_then(|()| script_file.flush())
             .map_err(|e| format!("Failed to write filter script: {}", e))?;
+        drop(script_file);
 
-        // 3. Execute git filter-branch across all branches with safety override
+        // 3. Execute git filter-branch across all branches, passing script path via env var
+        // to avoid shell interpolation of TMPDIR/special characters.
         let normalized_path = script_path.to_string_lossy().replace('\\', "/");
         let tree_filter_arg = if cfg!(target_os = "windows") {
-            format!(
-                "powershell -ExecutionPolicy Bypass -File \"{}\"",
-                normalized_path
-            )
+            "powershell -ExecutionPolicy Bypass -File \"$SG_SCRUB_SCRIPT\""
         } else {
-            format!("sh \"{}\"", normalized_path)
+            "sh \"$SG_SCRUB_SCRIPT\""
         };
 
         let mut fb_cmd = Command::new("git");
@@ -296,17 +316,18 @@ done
             fb_cmd.current_dir(p);
         }
         fb_cmd.env("FILTER_BRANCH_SQUELCH_WARNING", "1");
+        fb_cmd.env("SG_SCRUB_SCRIPT", &normalized_path);
         fb_cmd.args([
             "filter-branch",
             "-f",
             "--tree-filter",
-            &tree_filter_arg,
+            tree_filter_arg,
             "--",
             "--all",
         ]);
 
         let fb_out = fb_cmd.output();
-        let _ = fs::remove_file(&script_path); // Cleanup script
+        drop(_script_guard); // Cleanup temp script on normal completion; Drop covers all early returns.
 
         match fb_out {
             Ok(output) => {
