@@ -37,7 +37,7 @@ fn test_base64_encoded_openai_key_detection() {
 fn test_base64_encoded_aws_key_detection() {
     let engine = SecretGuardEngine::new();
 
-    let raw_aws = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+    let raw_aws = ["AKIA", "9X8W7V6U", "5T4S3R2Q"].concat();
     let b64_token = encode_b64(raw_aws.as_bytes());
     let command = format!("export AWS_B64_KEY={}", b64_token);
 

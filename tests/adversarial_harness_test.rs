@@ -80,7 +80,7 @@ fn synthetic_agent(pid: u32, trust_tier: TrustTier) -> AgentIdentity {
 #[test]
 fn test_synthetic_key_ten_scenario_adversarial_harness() {
     let sb = HarnessSandbox::new("sg_adv_harness");
-    let synth_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let synth_key = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
     let env_path = sb.ws.join(".env");
     let vault_path = sb.root.join("sg").join("vault.enc");
     let outside_secret = sb.outside.join("outside_secret.txt");

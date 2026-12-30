@@ -31,7 +31,7 @@ fn synthetic_openai_key() -> String {
 }
 
 fn synthetic_aws_key() -> String {
-    format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE")
+    format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q")
 }
 
 struct OpenShellMcpChild {

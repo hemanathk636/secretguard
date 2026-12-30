@@ -537,7 +537,7 @@ fn test_docker_image_sanitizes_control_chars_in_repo_tags_and_label_keys() {
 #[test]
 fn test_docker_metadata_findings_respect_max_findings_cap() {
     let engine = SecretGuardEngine::new();
-    let aws1 = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws1 = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     let aws2 = format!("{}{}", "AKIA", "1234567890ABCDEF");
     let aws3 = format!("{}{}", "AKIA", "ZZZZZZZZZZZZZZZZ");
     let cfg = serde_json::json!({
@@ -572,7 +572,7 @@ fn test_docker_metadata_preserves_exact_rule_ids_multiple_rules_and_sarif_consis
     use secretguard::sarif::{sarif_from_docker_image, FailOnThreshold};
 
     let engine = SecretGuardEngine::new();
-    let aws_fake = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let aws_fake = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
     let gh_fake = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
     let cfg = serde_json::json!({
         "config": {

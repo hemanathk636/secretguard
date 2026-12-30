@@ -28,7 +28,7 @@ These five cases let any developer independently reproduce SecretGuard's core de
 - **Setup & Run:**
   ```bash
   SG_CH="$(mktemp -d /tmp/sg-ch-01-XXXXXX)"
-  printf 'const awsKey = "%s%s";\n' 'AKIA' 'IOSFODNN7EXAMPLE' > "$SG_CH/app.js"
+  printf 'const awsKey = "%s%s";\n' 'AKIA' '9X8W7V6U5T4S3R2Q' > "$SG_CH/app.js"
   secretguard scan "$SG_CH"
   echo "exit=$?"
   ```
@@ -53,7 +53,7 @@ These five cases let any developer independently reproduce SecretGuard's core de
   ```bash
   SG_CH="$(mktemp -d /tmp/sg-ch-03-XXXXXX)"
   git -C "$SG_CH" init -q
-  printf 'AWS_ACCESS_KEY_ID=%s%s\n' 'AKIA' 'IOSFODNN7EXAMPLE' > "$SG_CH/.env"
+  printf 'AWS_ACCESS_KEY_ID=%s%s\n' 'AKIA' '9X8W7V6U5T4S3R2Q' > "$SG_CH/.env"
   git -C "$SG_CH" add .env && git -C "$SG_CH" -c user.name=demo -c user.email=demo@example.invalid commit -qm "add synthetic key"
   git -C "$SG_CH" rm -q .env && git -C "$SG_CH" -c user.name=demo -c user.email=demo@example.invalid commit -qm "remove synthetic key"
   (cd "$SG_CH" && secretguard audit git scan)

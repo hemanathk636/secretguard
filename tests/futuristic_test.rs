@@ -36,7 +36,7 @@ fn test_ghost_tokens_generation() {
     assert_ne!(ghost_openai, real_openai);
 
     // 2. AWS Key
-    let real_aws = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+    let real_aws = ["AKIA", "9X8W7V6U", "5T4S3R2Q"].concat();
     let ghost_aws = GhostVirtualizer::create_ghost_token(&real_aws);
     assert!(ghost_aws.starts_with("AKIA_GHOST_"));
     assert_ne!(ghost_aws, real_aws);

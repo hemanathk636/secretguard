@@ -1891,7 +1891,7 @@ mod tests {
         let engine = SecretGuardEngine::new();
         let begin_key = ["-----", "BEGIN RSA PRIVATE KEY-----"].concat();
         let end_key = ["-----", "END RSA PRIVATE KEY-----"].concat();
-        let aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_key = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
         let content = format!(
             "KEY={} {}\nMIIEowIBAAKCAQEA\n{}\n",
             aws_key, begin_key, end_key

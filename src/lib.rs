@@ -381,6 +381,11 @@ fn is_password_placeholder_match(rule_id: &str, matched: &str) -> bool {
                     .unwrap_or("")
             }
         }
+        "SG001" => {
+            // Suppress only the exact official AWS documentation example access key ID.
+            // Zero normalization, case folding, or prefix/suffix matching is permitted here.
+            return matched == concat!("AKIA", "IOSFODNN7EXAMPLE");
+        }
         "SG030" => matched
             .to_ascii_lowercase()
             .find("bearer")
@@ -510,10 +515,16 @@ impl SecretGuardEngine {
                         let (orig_start, orig_end) =
                             map_norm_range_to_orig(jumps, m.start(), m.end());
                         let orig_matched = sanitized.get(orig_start..orig_end)?;
+                        let is_placeholder = if p.rule_id == "SG001" {
+                            // SG001 doc-example exception applies strictly to raw unmodified bytes.
+                            is_password_placeholder_match(p.rule_id, orig_matched)
+                        } else {
+                            is_password_placeholder_match(p.rule_id, norm_matched)
+                                || is_password_placeholder_match(p.rule_id, orig_matched)
+                        };
                         if self.is_token_whitelisted(norm_matched)
                             || self.is_token_whitelisted(orig_matched)
-                            || is_password_placeholder_match(p.rule_id, norm_matched)
-                            || is_password_placeholder_match(p.rule_id, orig_matched)
+                            || is_placeholder
                         {
                             None
                         } else {

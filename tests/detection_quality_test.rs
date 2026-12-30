@@ -47,7 +47,7 @@ fn test_detection_quality_multiline_pem_and_unicode_delimiters() {
         "StreamSanitizer must redact multiline PEM body without partial leakage"
     );
 
-    let aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let aws = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
     let unicode_line = format!("TOKEN\u{200B}=\u{202E}\"{}\"", aws);
     let ures = engine.scan_and_sanitize(&unicode_line);
     assert!(
@@ -63,7 +63,7 @@ fn test_detection_quality_multiline_pem_and_unicode_delimiters() {
 #[test]
 fn test_detection_quality_quoted_escaped_and_placeholders() {
     let engine = SecretGuardEngine::new();
-    let aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let aws = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
     let quoted = format!("AWS_KEY='{}' DB_PASS='{}'", aws, "Str0ngP@ss\\!'123");
     let res = engine.scan_and_sanitize(&quoted);
     assert!(res.has_secret, "Quoted key must be detected");
@@ -120,7 +120,7 @@ fn test_detection_quality_streaming_chunk_boundary_zero_leak() {
 fn test_detection_quality_binary_archive_bounds_and_json_sarif_redaction() {
     let engine = SecretGuardEngine::new();
     let limits = ArtifactScanLimits::default();
-    let aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let aws = ["AKIA", "9X8W7V6U5T4S3R2Q"].concat();
     let binary_blob = [0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00, b'A'];
     let bytes = build_zip(&[
         ("bin/data.bin", &binary_blob),
