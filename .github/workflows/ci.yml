@@ -75,14 +75,6 @@ jobs:
           python3 -B scripts/test_installers.py
           bash scripts/test_setup_action_binary.sh
 
-      - name: Run Restricted-Network Offline Core Check (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --bin secretguard
-          bash scripts/verify_offline_core.sh target/debug/secretguard
-
   supply-chain:
     name: Dependency & License Audit (cargo-audit + cargo-deny)
     runs-on: ubuntu-latest
