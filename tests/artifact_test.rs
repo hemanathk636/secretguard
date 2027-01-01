@@ -710,3 +710,64 @@ fn test_malformed_zip_error_includes_archive_name() {
         err
     );
 }
+
+#[test]
+fn test_utf16_le_and_be_secrets_detected_inside_zip_and_binary_skipped() {
+    let engine = SecretGuardEngine::new();
+    let limits = ArtifactScanLimits::default();
+    let aws = format!("{}{}", "AKIA", "9X8W7V6U5T4S3R2Q");
+    let line = format!("AWS_ACCESS_KEY_ID={}\n", aws);
+
+    let encode_utf16 = |s: &str, le: bool, bom: bool| -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() * 2 + 2);
+        if bom {
+            out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+        }
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        out
+    };
+
+    let utf16_le_bom = encode_utf16(&line, true, true);
+    let utf16_be_bom = encode_utf16(&line, false, true);
+    let utf16_le_nobom = encode_utf16(&line, true, false);
+    let utf16_be_nobom = encode_utf16(&line, false, false);
+    let binary_blob = vec![
+        0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE,
+        0xFD,
+    ];
+
+    let bytes = build_zip(&[
+        ("le_bom.env", &utf16_le_bom),
+        ("be_bom.env", &utf16_be_bom),
+        ("le_nobom.env", &utf16_le_nobom),
+        ("be_nobom.env", &utf16_be_nobom),
+        ("image.png", &binary_blob),
+    ]);
+
+    let report = scan_artifact_bytes(
+        "utf16-bundle.zip",
+        &bytes,
+        ArtifactFormat::Zip,
+        &limits,
+        &engine,
+    )
+    .expect("scan utf16 zip");
+
+    assert_eq!(report.stats.binary_entries_skipped, 1);
+    for entry in ["le_bom.env", "be_bom.env", "le_nobom.env", "be_nobom.env"] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.entry_path.ends_with(entry) && f.rule_id == "SG001"),
+            "expected SG001 finding in UTF-16 entry {}, got: {:?}",
+            entry,
+            report.findings
+        );
+    }
+    for f in &report.findings {
+        assert!(!f.redacted_snippet.contains(&aws));
+    }
+}

@@ -442,14 +442,13 @@ impl<'a, 'b> ScanState<'a, 'b> {
             };
         }
 
-        // 3. Skip binary payloads (NUL byte in leading 8 KiB).
-        let sample_len = bytes.len().min(8192);
-        if bytes[..sample_len].contains(&0) {
+        // 3. Decode UTF-8 / UTF-16 LE/BE (BOM or BOM-less) using the shared scanner decoder,
+        // skipping only genuinely binary payloads (not UTF-16 or NUL-padded text).
+        let (is_binary, text) = crate::scanner::decode_buffer_text(bytes);
+        if is_binary {
             self.stats.binary_entries_skipped += 1;
             return Ok(());
         }
-
-        let text = String::from_utf8_lossy(bytes);
         self.stats.entries_scanned += 1;
 
         // 4. Multiline PEM private key block detection (reusing crate::scanner).
@@ -860,28 +859,26 @@ fn scan_directory_recursive(
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<File, String> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|e| format!("Failed opening '{}': {}", path.display(), e))?
-    };
-    #[cfg(not(unix))]
-    let file =
-        File::open(path).map_err(|e| format!("Failed opening '{}': {}", path.display(), e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed reading metadata for '{}': {}", path.display(), e))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Refusing to scan non-regular file '{}' (fail-closed).",
-            path.display()
-        ));
+    #[cfg(any(unix, windows))]
+    {
+        crate::scanner::open_regular_file_no_follow(path)
+            .map_err(|e| format!("Failed opening '{}' safely: {}", path.display(), e))
     }
-    Ok(file)
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file =
+            File::open(path).map_err(|e| format!("Failed opening '{}': {}", path.display(), e))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed reading metadata for '{}': {}", path.display(), e))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Refusing to scan non-regular file '{}' (fail-closed).",
+                path.display()
+            ));
+        }
+        Ok(file)
+    }
 }
 
 /// Detects TAR or TAR.GZ format from magic bytes (for extensionless OCI layer blobs).

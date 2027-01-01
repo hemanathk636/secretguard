@@ -27,6 +27,17 @@ pub struct VaultStore {
     pub secrets: HashMap<String, String>,
 }
 
+impl Drop for VaultStore {
+    fn drop(&mut self) {
+        // Best-effort zeroization of plaintext keys and secret values on drop.
+        // Does not guarantee erasure from OS swap, allocator slack, or prior clones.
+        for (mut key, mut val) in self.secrets.drain() {
+            volatile_zeroize_str(&mut key);
+            volatile_zeroize_str(&mut val);
+        }
+    }
+}
+
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 

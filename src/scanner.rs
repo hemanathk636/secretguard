@@ -524,7 +524,7 @@ pub fn mask_line_pem_overlaps<'a>(
 /// Opens a file without following symlinks/reparse points and verifies on the open
 /// descriptor/handle that it is a regular disk file (rejecting FIFOs, devices, and directories).
 #[cfg(unix)]
-fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = std::fs::OpenOptions::new()
@@ -545,7 +545,7 @@ fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> std::io::Result<File> {
     use crate::vault::win32;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
