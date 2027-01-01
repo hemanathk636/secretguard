@@ -51,6 +51,31 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\Z")
 SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$")
 
+SECURITY_REPORT_FILES: tuple[str, ...] = (
+    "test-results.json",
+    "network-report.json",
+    "dependency-audit.json",
+    "release-verification.json",
+)
+VALID_EVIDENCE_STATUSES: frozenset[str] = frozenset(
+    {"PASS", "FAIL", "SKIPPED", "NOT_TESTED", "NOT_APPLICABLE"}
+)
+REQUIRED_TEST_RESULT_FIELDS: tuple[str, ...] = (
+    "test_id",
+    "category",
+    "version",
+    "commit",
+    "environment",
+    "expected",
+    "actual",
+    "status",
+    "timestamp",
+    "evidence_hash",
+)
+REPORT_SECRET_RE = re.compile(
+    r"(?:\b(?:(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[bp]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|PMAK-[A-Za-z0-9-]{20,})\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)"
+)
+
 
 def sha256_file(path: str) -> str:
     """Compute lowercase SHA-256 hex digest of a regular file."""
@@ -734,11 +759,267 @@ def verify_release_evidence(
     }
 
 
+def _canonical_json_bytes(obj: dict) -> bytes:
+    return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _assert_no_secret_tokens(text: str, label: str) -> None:
+    if REPORT_SECRET_RE.search(text):
+        raise ValueError(f"Security report '{label}' appears to contain a raw credential token")
+
+
+def _compute_record_hash(record: dict) -> str:
+    payload = {k: v for k, v in record.items() if k != "evidence_hash"}
+    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
+def _validate_test_result_record(
+    rec: dict, release_version: str, source_commit: str, idx: int
+) -> None:
+    if not isinstance(rec, dict):
+        raise ValueError(f"test-results entry[{idx}] must be an object")
+    for field in REQUIRED_TEST_RESULT_FIELDS:
+        if field not in rec or not isinstance(rec[field], str) or not rec[field].strip():
+            raise ValueError(f"test-results entry[{idx}] missing/invalid string field '{field}'")
+    if rec["status"] not in VALID_EVIDENCE_STATUSES:
+        raise ValueError(
+            f"test-results entry[{idx}] invalid status {rec['status']!r}"
+        )
+    if rec["version"] != release_version:
+        raise ValueError(
+            f"test-results entry[{idx}] version mismatch: {rec['version']!r} != {release_version!r}"
+        )
+    if rec["commit"] != source_commit:
+        raise ValueError(
+            f"test-results entry[{idx}] commit mismatch: {rec['commit']!r} != {source_commit!r}"
+        )
+    if not HEX64_RE.match(rec["evidence_hash"]):
+        raise ValueError(f"test-results entry[{idx}] malformed evidence_hash")
+    expected_hash = _compute_record_hash(rec)
+    if rec["evidence_hash"] != expected_hash:
+        raise ValueError(f"test-results entry[{idx}] evidence_hash mismatch")
+
+
+def _default_report_envelope(
+    filename: str, release_version: str, release_tag: str, source_commit: str, timestamp: str
+) -> dict:
+    return {
+        "schema_version": "1.0",
+        "report_type": filename.removesuffix(".json"),
+        "version": release_version,
+        "tag": release_tag,
+        "commit": source_commit,
+        "status": "NOT_TESTED",
+        "generated_by": "scripts/release_evidence.py",
+        "independent_audit": False,
+        "timestamp": timestamp,
+        "notes": "No input evidence supplied; never converted to PASS.",
+        "entries": [],
+    }
+
+
+def _load_and_bind_report(
+    input_path: str | None,
+    filename: str,
+    release_version: str,
+    release_tag: str,
+    source_commit: str,
+    timestamp: str,
+) -> dict:
+    if input_path is None:
+        return _default_report_envelope(
+            filename, release_version, release_tag, source_commit, timestamp
+        )
+    if not os.path.isfile(input_path) or os.path.islink(input_path):
+        raise FileNotFoundError(f"Input report file missing or non-regular: {input_path}")
+    with open(input_path, "r", encoding="utf-8") as f:
+        raw_text = f.read()
+    _assert_no_secret_tokens(raw_text, filename)
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError(f"Input report '{filename}' root must be a JSON object")
+    if data.get("version") != release_version or data.get("commit") != source_commit:
+        raise ValueError(
+            f"Input report '{filename}' version/commit mismatch against {release_version}@{source_commit}"
+        )
+    if data.get("tag") not in (None, release_tag):
+        raise ValueError(f"Input report '{filename}' tag mismatch against {release_tag!r}")
+    status = data.get("status")
+    if status not in VALID_EVIDENCE_STATUSES:
+        raise ValueError(f"Input report '{filename}' invalid status {status!r}")
+    if data.get("independent_audit", False) is not False:
+        raise ValueError(
+            f"Input report '{filename}' must set independent_audit to false (no independent audit completed)"
+        )
+    data.setdefault("schema_version", "1.0")
+    if data.get("schema_version") != "1.0":
+        raise ValueError(f"Input report '{filename}' unsupported schema_version: {data.get('schema_version')!r}")
+    expected_type = filename.removesuffix(".json")
+    data.setdefault("report_type", expected_type)
+    if data.get("report_type") != expected_type:
+        raise ValueError(f"Input report '{filename}' report_type mismatch: {data.get('report_type')!r}")
+    data.setdefault("tag", release_tag)
+    data.setdefault("generated_by", "scripts/release_evidence.py")
+    data.setdefault("independent_audit", False)
+    data.setdefault("timestamp", timestamp)
+    entries = data.get("entries", [])
+    if not isinstance(entries, list):
+        raise ValueError(f"Input report '{filename}' entries must be a list")
+    if filename == "test-results.json":
+        for idx, rec in enumerate(entries):
+            if isinstance(rec, dict) and "evidence_hash" not in rec:
+                rec["evidence_hash"] = _compute_record_hash(rec)
+            _validate_test_result_record(rec, release_version, source_commit, idx)
+        if status == "PASS" and any(e.get("status") == "FAIL" for e in entries):
+            raise ValueError(
+                "test-results.json cannot have top-level status 'PASS' when entries contain 'FAIL'"
+            )
+    return data
+
+
+def generate_security_reports(
+    reports_dir: str,
+    release_version: str,
+    release_tag: str,
+    source_commit: str,
+    results_json: str | None = None,
+    network_json: str | None = None,
+    audit_json: str | None = None,
+    verification_json: str | None = None,
+    timestamp: str = "UNSPECIFIED",
+) -> dict[str, str]:
+    """Generate structured future-release security reports and non-circular SHA256SUMS."""
+    _validate_release_identity(release_version, release_tag, source_commit)
+    if os.path.islink(reports_dir):
+        raise ValueError(f"Security reports directory must not be a symlink: {reports_dir}")
+    os.makedirs(reports_dir, exist_ok=True)
+    if os.path.islink(reports_dir) or not os.path.isdir(reports_dir):
+        raise ValueError(f"Security reports directory must be a real directory: {reports_dir}")
+    inputs = {
+        "test-results.json": results_json,
+        "network-report.json": network_json,
+        "dependency-audit.json": audit_json,
+        "release-verification.json": verification_json,
+    }
+    hashes: dict[str, str] = {}
+    for fname in SECURITY_REPORT_FILES:
+        doc = _load_and_bind_report(
+            inputs[fname], fname, release_version, release_tag, source_commit, timestamp
+        )
+        encoded = _canonical_json_bytes(doc)
+        _assert_no_secret_tokens(encoded.decode("utf-8"), fname)
+        out_path = os.path.join(reports_dir, fname)
+        if os.path.islink(out_path):
+            raise ValueError(f"Refusing to overwrite symlinked report path: {out_path}")
+        with open(out_path, "wb") as f:
+            f.write(encoded)
+        hashes[fname] = hashlib.sha256(encoded).hexdigest()
+
+    sums_lines = [f"{hashes[fname]}  {fname}" for fname in sorted(SECURITY_REPORT_FILES)]
+    sums_path = os.path.join(reports_dir, CHECKSUMS_FILENAME)
+    if os.path.islink(sums_path):
+        raise ValueError(f"Refusing to overwrite symlinked checksum path: {sums_path}")
+    with open(sums_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(sums_lines) + "\n")
+    hashes[CHECKSUMS_FILENAME] = sha256_file(sums_path)
+    return hashes
+
+
+def verify_security_reports(
+    reports_dir: str,
+    release_version: str,
+    release_tag: str,
+    source_commit: str,
+) -> dict[str, str]:
+    """Verify structured security reports directory fail-closed."""
+    _validate_release_identity(release_version, release_tag, source_commit)
+    if not os.path.isdir(reports_dir) or os.path.islink(reports_dir):
+        raise FileNotFoundError(f"Security reports directory missing or symlink: {reports_dir}")
+
+    expected_set = set(SECURITY_REPORT_FILES) | {CHECKSUMS_FILENAME}
+    actual_entries = set(os.listdir(reports_dir))
+    if actual_entries != expected_set:
+        raise ValueError(
+            f"Security reports directory entry mismatch: expected {sorted(expected_set)}, got {sorted(actual_entries)}"
+        )
+
+    actual_hashes: dict[str, str] = {}
+    for fname in SECURITY_REPORT_FILES:
+        fpath = os.path.join(reports_dir, fname)
+        if os.path.islink(fpath) or not os.path.isfile(fpath):
+            raise ValueError(f"Security report must be a regular file: {fname}")
+        with open(fpath, "r", encoding="utf-8") as f:
+            raw_text = f.read()
+        _assert_no_secret_tokens(raw_text, fname)
+        doc = json.loads(raw_text)
+        if not isinstance(doc, dict):
+            raise ValueError(f"Security report '{fname}' must be a JSON object")
+        if doc.get("schema_version") != "1.0":
+            raise ValueError(f"Security report '{fname}' unsupported schema_version: {doc.get('schema_version')!r}")
+        if doc.get("report_type") != fname.removesuffix(".json"):
+            raise ValueError(f"Security report '{fname}' report_type mismatch: {doc.get('report_type')!r}")
+        if doc.get("independent_audit") is not False:
+            raise ValueError(f"Security report '{fname}' must have independent_audit set to false")
+        if doc.get("version") != release_version or doc.get("commit") != source_commit:
+            raise ValueError(f"Security report '{fname}' version/commit mismatch")
+        if doc.get("tag") != release_tag:
+            raise ValueError(f"Security report '{fname}' tag mismatch")
+        if doc.get("status") not in VALID_EVIDENCE_STATUSES:
+            raise ValueError(f"Security report '{fname}' invalid status: {doc.get('status')!r}")
+        if fname == "test-results.json":
+            entries = doc.get("entries", [])
+            if not isinstance(entries, list):
+                raise ValueError("test-results.json entries must be a list")
+            for idx, rec in enumerate(entries):
+                _validate_test_result_record(rec, release_version, source_commit, idx)
+            if doc.get("status") == "PASS" and any(e.get("status") == "FAIL" for e in entries):
+                raise ValueError(
+                    "test-results.json cannot have top-level status 'PASS' when entries contain 'FAIL'"
+                )
+        actual_hashes[fname] = sha256_file(fpath)
+
+    sums_path = os.path.join(reports_dir, CHECKSUMS_FILENAME)
+    if os.path.islink(sums_path) or not os.path.isfile(sums_path):
+        raise ValueError(f"Security reports {CHECKSUMS_FILENAME} must be a regular file")
+    sums_sha = sha256_file(sums_path)
+    with open(sums_path, "r", encoding="utf-8") as f:
+        lines = [line.rstrip("\n") for line in f]
+    parsed: dict[str, str] = {}
+    for line in lines:
+        m = SHA256SUMS_LINE_RE.match(line)
+        if not m:
+            raise ValueError(f"Malformed line in security reports {CHECKSUMS_FILENAME}: {line!r}")
+        digest, fname = m.group(1), m.group(2)
+        if fname == CHECKSUMS_FILENAME:
+            raise ValueError("Circular self-entry forbidden in security reports SHA256SUMS")
+        if fname in parsed:
+            raise ValueError(f"Duplicate entry in security reports SHA256SUMS: {fname!r}")
+        if fname not in actual_hashes:
+            raise ValueError(f"Unexpected entry in security reports SHA256SUMS: {fname!r}")
+        if digest != actual_hashes[fname]:
+            raise ValueError(f"SHA256SUMS digest mismatch for {fname}")
+        parsed[fname] = digest
+    if set(parsed.keys()) != set(SECURITY_REPORT_FILES):
+        raise ValueError("Security reports SHA256SUMS missing required entries")
+
+    return {**actual_hashes, CHECKSUMS_FILENAME: sums_sha}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SecretGuard Release Evidence Generator & Verifier")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--generate", action="store_true", help="Generate SBOM, manifest, and SHA256SUMS")
     mode.add_argument("--verify", action="store_true", help="Verify SBOM, manifest, and SHA256SUMS")
+    mode.add_argument(
+        "--generate-security-reports",
+        action="store_true",
+        help="Generate structured security-reports/releases/<version>/ bundle (future releases)",
+    )
+    mode.add_argument(
+        "--verify-security-reports",
+        action="store_true",
+        help="Verify structured security-reports/releases/<version>/ bundle fail-closed",
+    )
     mode.add_argument(
         "--check-trust-config",
         action="store_true",
@@ -750,6 +1031,12 @@ def main() -> int:
         help="Verify trust-root parity across release_trust.json, install.sh, and install.ps1",
     )
     parser.add_argument("--assets-dir", required=False)
+    parser.add_argument("--reports-dir", required=False)
+    parser.add_argument("--results-json", required=False, default=None)
+    parser.add_argument("--network-json", required=False, default=None)
+    parser.add_argument("--audit-json", required=False, default=None)
+    parser.add_argument("--verification-json", required=False, default=None)
+    parser.add_argument("--timestamp", required=False, default="UNSPECIFIED")
     parser.add_argument("--cargo-lock", required=False, default=None)
     parser.add_argument("--version", required=False, dest="release_version")
     parser.add_argument("--tag", required=False, dest="release_tag")
@@ -780,6 +1067,38 @@ def main() -> int:
             args.trust_config, args.install_sh, args.install_ps1
         )
         print(pubkey if pubkey is not None else "UNCONFIGURED_AWAITING_OFFLINE_KEY")
+        return 0
+
+    if args.generate_security_reports or args.verify_security_reports:
+        for req_flag, val in (
+            ("--reports-dir", args.reports_dir),
+            ("--version", args.release_version),
+            ("--tag", args.release_tag),
+            ("--commit", args.source_commit),
+        ):
+            if not val:
+                parser.error(f"{req_flag} is required with --generate/--verify-security-reports")
+        if args.generate_security_reports:
+            hashes = generate_security_reports(
+                args.reports_dir,
+                args.release_version,
+                args.release_tag,
+                args.source_commit,
+                results_json=args.results_json,
+                network_json=args.network_json,
+                audit_json=args.audit_json,
+                verification_json=args.verification_json,
+                timestamp=args.timestamp,
+            )
+            print(f"SECURITY REPORTS GENERATED: {json.dumps(hashes, sort_keys=True)}")
+            return 0
+        hashes = verify_security_reports(
+            args.reports_dir,
+            args.release_version,
+            args.release_tag,
+            args.source_commit,
+        )
+        print(f"SECURITY REPORTS VERIFIED: {json.dumps(hashes, sort_keys=True)}")
         return 0
 
     for req_flag, val in (

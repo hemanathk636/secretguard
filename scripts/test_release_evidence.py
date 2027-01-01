@@ -589,5 +589,215 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                 re_mod.verify_installer_trust(trust_path, sh_path, ps1_path)
 
 
+class TestStructuredSecurityReports(unittest.TestCase):
+    def test_defaults_record_not_tested_and_are_deterministic(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            h1 = re_mod.generate_security_reports(
+                d1, TEST_VERSION, TEST_TAG, TEST_COMMIT, timestamp="2027-01-02T00:00:00Z"
+            )
+            h2 = re_mod.generate_security_reports(
+                d2, TEST_VERSION, TEST_TAG, TEST_COMMIT, timestamp="2027-01-02T00:00:00Z"
+            )
+            self.assertEqual(h1, h2)
+            verified = re_mod.verify_security_reports(d1, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+            self.assertEqual(verified, h1)
+            for fname in re_mod.SECURITY_REPORT_FILES:
+                with open(os.path.join(d1, fname), "r", encoding="utf-8") as f:
+                    doc = json.load(f)
+                self.assertEqual(doc["status"], "NOT_TESTED")
+                self.assertFalse(doc["independent_audit"])
+
+    def test_supplied_test_results_hash_and_tamper_rejection(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            in_path = os.path.join(src, "results.json")
+            with open(in_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": TEST_COMMIT,
+                        "status": "PASS",
+                        "entries": [
+                            {
+                                "test_id": "SV-001",
+                                "category": "detection",
+                                "version": TEST_VERSION,
+                                "commit": TEST_COMMIT,
+                                "environment": "ubuntu-latest",
+                                "expected": "detect synthetic key",
+                                "actual": "detected and redacted",
+                                "status": "PASS",
+                                "timestamp": "2027-01-02T00:00:00Z",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            re_mod.generate_security_reports(
+                out,
+                TEST_VERSION,
+                TEST_TAG,
+                TEST_COMMIT,
+                results_json=in_path,
+                timestamp="2027-01-02T00:00:00Z",
+            )
+            re_mod.verify_security_reports(out, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+
+            # Tamper record actual text without updating evidence_hash -> fail closed
+            res_path = os.path.join(out, "test-results.json")
+            with open(res_path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            doc["entries"][0]["actual"] = "tampered"
+            with open(res_path, "w", encoding="utf-8") as f:
+                json.dump(doc, f)
+            with self.assertRaises(ValueError):
+                re_mod.verify_security_reports(out, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+
+    def test_rejects_secret_token_and_stale_commit_and_invalid_status(self):
+        synth_tok = "AKIA" + "9X8W7V6U5T4S3R2Q"
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            # 1. Secret token leak
+            leak_path = os.path.join(src, "leak.json")
+            with open(leak_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": TEST_COMMIT,
+                        "status": "FAIL",
+                        "notes": synth_tok,
+                        "entries": [],
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.generate_security_reports(
+                    out, TEST_VERSION, TEST_TAG, TEST_COMMIT, results_json=leak_path
+                )
+
+            # 2. Stale commit
+            stale_path = os.path.join(src, "stale.json")
+            with open(stale_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": ALT_COMMIT,
+                        "status": "PASS",
+                        "entries": [],
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.generate_security_reports(
+                    out, TEST_VERSION, TEST_TAG, TEST_COMMIT, network_json=stale_path
+                )
+
+            # 3. Invalid status
+            bad_status = os.path.join(src, "bad.json")
+            with open(bad_status, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": TEST_COMMIT,
+                        "status": "MAYBE_PASS",
+                        "entries": [],
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.generate_security_reports(
+                    out, TEST_VERSION, TEST_TAG, TEST_COMMIT, audit_json=bad_status
+                )
+
+    def test_rejects_circular_sha256sums_and_extra_file(self):
+        with tempfile.TemporaryDirectory() as out:
+            re_mod.generate_security_reports(out, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+            sums_path = os.path.join(out, re_mod.CHECKSUMS_FILENAME)
+            with open(sums_path, "a", encoding="utf-8") as f:
+                f.write(f"{'0' * 64}  {re_mod.CHECKSUMS_FILENAME}\n")
+            with self.assertRaises(ValueError):
+                re_mod.verify_security_reports(out, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+
+        with tempfile.TemporaryDirectory() as out:
+            re_mod.generate_security_reports(out, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+            with open(os.path.join(out, "extra.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with self.assertRaises(ValueError):
+                re_mod.verify_security_reports(out, TEST_VERSION, TEST_TAG, TEST_COMMIT)
+
+    def test_rejects_independent_audit_true_and_contradictory_pass_with_fail_entry(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            # 1. independent_audit: true must be rejected
+            ind_path = os.path.join(src, "ind.json")
+            with open(ind_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": TEST_COMMIT,
+                        "status": "PASS",
+                        "independent_audit": True,
+                        "entries": [],
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.generate_security_reports(
+                    out, TEST_VERSION, TEST_TAG, TEST_COMMIT, results_json=ind_path
+                )
+
+            # 2. Top-level PASS with FAIL entry must be rejected
+            contra_path = os.path.join(src, "contra.json")
+            with open(contra_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": TEST_COMMIT,
+                        "status": "PASS",
+                        "entries": [
+                            {
+                                "test_id": "SV-011",
+                                "category": "auth",
+                                "version": TEST_VERSION,
+                                "commit": TEST_COMMIT,
+                                "environment": "ubuntu-latest",
+                                "expected": "deny unauthorized",
+                                "actual": "allowed",
+                                "status": "FAIL",
+                                "timestamp": "2027-01-02T00:00:00Z",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.generate_security_reports(
+                    out, TEST_VERSION, TEST_TAG, TEST_COMMIT, results_json=contra_path
+                )
+
+            # 3. PEM private key header must be rejected
+            pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+            pem_path = os.path.join(src, "pem.json")
+            with open(pem_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": TEST_VERSION,
+                        "tag": TEST_TAG,
+                        "commit": TEST_COMMIT,
+                        "status": "FAIL",
+                        "notes": pem_header,
+                        "entries": [],
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.generate_security_reports(
+                    out, TEST_VERSION, TEST_TAG, TEST_COMMIT, audit_json=pem_path
+                )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
