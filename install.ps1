@@ -21,6 +21,13 @@ $ArchiveName = "secretguard-x86_64-pc-windows-msvc.zip"
 
 Write-Host "🛡️  Installing SecretGuard for Windows..." -ForegroundColor Cyan
 
+# Reject unsupported Windows ARM64 early before constructing a release download URL
+$OsArch = try { [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { $env:PROCESSOR_ARCHITECTURE }
+if ($OsArch -match '^(?i)(Arm64|ARM64)$' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+    Write-Error "UNSUPPORTED PLATFORM: Windows ARM64 is not currently published as a prebuilt release binary. Build from source with Cargo or see README prerequisites."
+    exit 1
+}
+
 # 1. Resolve and validate release tag (fail closed; no silent v1.0.0 fallback)
 $Tag = $env:SECRETGUARD_VERSION
 if ([string]::IsNullOrWhiteSpace($Tag)) {

@@ -45,10 +45,23 @@ case "$OS" in
     ;;
 esac
 
+curl_fetch() {
+  local url="$1"
+  shift
+  case "$url" in
+    http://127.0.0.1:*)
+      curl -fsSL "$url" "$@"
+      ;;
+    *)
+      curl -fsSL --proto '=https' --tlsv1.2 "$url" "$@"
+      ;;
+  esac
+}
+
 if [ -n "${SECRETGUARD_VERSION:-}" ]; then
   LATEST_TAG="$SECRETGUARD_VERSION"
 else
-  LATEST_TAG="$(curl -fsSL "$RELEASE_API_URL" | grep '"tag_name":' | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+  LATEST_TAG="$(curl_fetch "$RELEASE_API_URL" | grep '"tag_name":' | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
   if [ -z "$LATEST_TAG" ]; then
     echo "❌ Security Error: Failed to resolve latest release tag from GitHub API (silent version fallback prohibited)." >&2
     echo "   Set SECRETGUARD_VERSION=vX.Y.Z explicitly or retry later." >&2
@@ -77,8 +90,8 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading SecretGuard (${TARGET}) ${LATEST_TAG}..."
-curl -fsSL "$URL" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${URL}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
+curl_fetch "$URL" -o "${TMP_DIR}/${ARCHIVE}"
+curl_fetch "${URL}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
 
 # 1. Integrity check (strict single-line .sha256 format + digest check; NOT proof of authenticity)
 echo "🔒 Verifying SHA-256 download integrity checksum..."
@@ -132,11 +145,11 @@ if ! command -v gh >/dev/null 2>&1; then
 fi
 
 echo "🔏 Verifying offline Minisign signature on SHA256SUMS against pinned public key..."
-curl -fsSL "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS" || {
+curl_fetch "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS" || {
   echo "❌ Security Error: Failed to download SHA256SUMS. Unsigned release rejected." >&2
   exit 1
 }
-curl -fsSL "${SUMS_URL}.minisig" -o "${TMP_DIR}/SHA256SUMS.minisig" || {
+curl_fetch "${SUMS_URL}.minisig" -o "${TMP_DIR}/SHA256SUMS.minisig" || {
   echo "❌ Security Error: Failed to download SHA256SUMS.minisig. Unsigned release rejected." >&2
   exit 1
 }
