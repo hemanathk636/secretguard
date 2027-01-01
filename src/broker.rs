@@ -1279,35 +1279,45 @@ impl SecurityBroker {
         &self,
         req: &OperationRequest,
         decision: &AuthorizationDecision,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let rec = AuditLedger::append_decision_atomic(req, decision, None)?;
+        let seq = rec.sequence_number;
         if let Ok(mut ledger) = self.audit_ledger.lock() {
             ledger.records.push(rec);
         }
-        Ok(())
+        Ok(seq)
+    }
+
+    fn authorize_with_sequence(&self, req: &OperationRequest) -> (AuthorizationDecision, u64) {
+        let decision = match self.policy_engine.read() {
+            Ok(engine) => engine.evaluate(req),
+            Err(_) => {
+                return (
+                    AuthorizationDecision::Deny {
+                        reason: "Security Fail-Closed: Policy engine lock poisoned.".to_string(),
+                    },
+                    0,
+                );
+            }
+        };
+
+        match self.record_and_persist(req, &decision) {
+            Ok(seq) => (decision, seq),
+            Err(e) => (
+                AuthorizationDecision::Deny {
+                    reason: format!(
+                        "Security Fail-Closed: Failed to record audit log ({}). Access denied.",
+                        e
+                    ),
+                },
+                0,
+            ),
+        }
     }
 
     /// Evaluates an OperationRequest, records it to the tamper-evident audit ledger, and returns the decision
     pub fn authorize(&self, req: &OperationRequest) -> AuthorizationDecision {
-        let decision = match self.policy_engine.read() {
-            Ok(engine) => engine.evaluate(req),
-            Err(_) => {
-                return AuthorizationDecision::Deny {
-                    reason: "Security Fail-Closed: Policy engine lock poisoned.".to_string(),
-                };
-            }
-        };
-
-        if let Err(e) = self.record_and_persist(req, &decision) {
-            return AuthorizationDecision::Deny {
-                reason: format!(
-                    "Security Fail-Closed: Failed to record audit log ({}). Access denied.",
-                    e
-                ),
-            };
-        }
-
-        decision
+        self.authorize_with_sequence(req).0
     }
 
     /// Evaluates an OperationRequest with an optional single-use, request-bound ApprovalToken.
@@ -1485,8 +1495,8 @@ impl SecurityBroker {
             || url.starts_with("http://localhost");
         let is_mock_test = dest.is_mock;
 
-        // 2. Authorize via policy engine and audit ledger
-        let decision = self.authorize(req);
+        // 2. Authorize via policy engine and audit ledger, preserving exact per-call audit sequence
+        let (decision, audit_seq) = self.authorize_with_sequence(req);
 
         match decision {
             AuthorizationDecision::AllowDelegated => {
@@ -1716,13 +1726,6 @@ impl SecurityBroker {
                     body_str = scanned.sanitized_text;
                     scrubbed_count += 1;
                 }
-
-                let audit_seq = self
-                    .audit_ledger
-                    .lock()
-                    .ok()
-                    .and_then(|l| l.records.last().map(|r| r.sequence_number))
-                    .unwrap_or(0);
 
                 Ok(DelegatedResponse {
                     status_code: raw_status,

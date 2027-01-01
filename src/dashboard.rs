@@ -1385,16 +1385,24 @@ impl AuthState {
         csrf_candidate: Option<&str>,
         now: Instant,
     ) -> Result<(), u16> {
-        let Some(expected_csrf) = self.validate_session(session_id, now) else {
+        if session_id.len() != 64 || !session_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(401);
+        }
+        self.prune_expired_sessions(now);
+        let sid_hash = sha256_bytes(session_id.as_bytes());
+        let expected_hash = match self.sessions.get(&sid_hash) {
+            Some(rec) => sha256_bytes(rec.csrf_token.as_bytes()),
+            None => return Err(401),
         };
         let Some(provided) = csrf_candidate else {
             return Err(403);
         };
         let provided_hash = sha256_bytes(provided.as_bytes());
-        let expected_hash = sha256_bytes(expected_csrf.as_bytes());
         if !crate::constant_time_eq(&provided_hash, &expected_hash) {
             return Err(403);
+        }
+        if let Some(rec) = self.sessions.get_mut(&sid_hash) {
+            rec.last_seen_at = now;
         }
         Ok(())
     }
@@ -1687,14 +1695,47 @@ impl DashboardServer {
                 bound_port,
                 handle.bootstrap_token()
             );
-            #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url])
-                .spawn();
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&url).spawn();
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            // Hand off the bootstrap token via an owner-only temporary HTML redirect file
+            // instead of passing `#bootstrap=<token>` directly in browser-launch CLI arguments.
+            let handoff_name = format!(
+                "sg_dashboard_launch_{}.html",
+                &generate_random_hex_256()[..32]
+            );
+            let handoff_path = std::env::temp_dir().join(handoff_name);
+            let html = format!(
+                "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={}\"><title>SecretGuard Dashboard</title>",
+                url
+            );
+            let create_res = crate::vault::create_secure_file_exclusive(&handoff_path, 0o600)
+                .and_then(|mut f| {
+                    f.write_all(html.as_bytes())
+                        .and_then(|()| f.flush())
+                        .map_err(|e| format!("failed to write handoff HTML: {}", e))
+                });
+            match create_res {
+                Ok(()) => {
+                    let target = handoff_path.to_string_lossy().to_string();
+                    #[cfg(target_os = "windows")]
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &target])
+                        .spawn();
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("open").arg(&target).spawn();
+                    #[cfg(target_os = "linux")]
+                    let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+                    let cleanup_path = handoff_path;
+                    let _ = thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(15));
+                        let _ = std::fs::remove_file(cleanup_path);
+                    });
+                }
+                Err(e) => {
+                    eprintln!(
+                        "⚠️  Could not create secure browser-launch handoff file ({}); refusing to pass bootstrap token on command line.",
+                        e
+                    );
+                }
+            }
         }
 
         loop {
@@ -4406,6 +4447,22 @@ mod tests {
             auth.validate_session_and_csrf(&sid, Some(&format!("{}_extra", csrf)), now),
             Err(403)
         );
+
+        // Failed CSRF requests must NOT refresh last_seen_at
+        let sid_hash = sha256_bytes(sid.as_bytes());
+        let later = now + Duration::from_secs(30);
+        assert_eq!(auth.validate_session_and_csrf(&sid, None, later), Err(403));
+        assert_eq!(
+            auth.validate_session_and_csrf(&sid, Some(&wrong_same_len), later),
+            Err(403)
+        );
+        assert_eq!(auth.sessions.get(&sid_hash).unwrap().last_seen_at, now);
+
+        // Valid CSRF DOES refresh last_seen_at
+        assert!(auth
+            .validate_session_and_csrf(&sid, Some(&csrf), later)
+            .is_ok());
+        assert_eq!(auth.sessions.get(&sid_hash).unwrap().last_seen_at, later);
     }
 
     #[test]
