@@ -2420,24 +2420,22 @@ impl SecurityBroker {
         };
 
         let final_decision = match raw_decision {
-            AuthorizationDecision::RequireHumanApproval { prompt, risk_level } => {
-                match approval {
-                    Some(tok) => {
-                        match self.approval_manager.consume_payload_approval(
-                            &req,
-                            Some(&session_fp),
-                            payload,
-                            tok,
-                        ) {
-                            Ok(()) => AuthorizationDecision::AllowDelegated,
-                            Err(err) => AuthorizationDecision::Deny {
-                                reason: format!("Approval rejected: {}", err),
-                            },
-                        }
+            AuthorizationDecision::RequireHumanApproval { prompt, risk_level } => match approval {
+                Some(tok) => {
+                    match self.approval_manager.consume_payload_approval(
+                        &req,
+                        Some(&session_fp),
+                        payload,
+                        tok,
+                    ) {
+                        Ok(()) => AuthorizationDecision::AllowDelegated,
+                        Err(err) => AuthorizationDecision::Deny {
+                            reason: format!("Approval rejected: {}", err),
+                        },
                     }
-                    None => AuthorizationDecision::RequireHumanApproval { prompt, risk_level },
                 }
-            }
+                None => AuthorizationDecision::RequireHumanApproval { prompt, risk_level },
+            },
             other => other,
         };
 
