@@ -29,7 +29,7 @@ Most secret scanners run at `git commit` or in CI—**after** an API key has alr
 | **2. AI Coding Agent Guard** | Helps reduce raw secret exposure in participating AI-agent/MCP workflows with deny-first policy and decoy tokens. Unsupported native tools can bypass mediation. | `ghost`, `firewall`, `mcp-server`, `protect-agent`, `broker`, `policy` |
 | **3. Local Credential Vault** | Encrypts credentials locally (AES-256-GCM + Argon2id) and quarantines leaked keys locally. | `vault`, `canary`, `immune`, `panic`, `audit-ledger` |
 
-> **100% local-first.** Core scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging run offline with zero telemetry. Outbound network calls happen only when you explicitly invoke upstream key checks/revocation (`immune`/`panic`), delegated broker calls, or verified release downloads.
+> **Local-first core.** Core scanning, shell hooks, vault encryption, Ghost Tokens, and audit logging operate locally without telemetry. Outbound HTTPS calls happen only when you explicitly invoke upstream key checks/revocation (`immune`/`panic`), delegated broker calls, or verified release downloads. See [SECURITY_CLAIMS.md](docs/SECURITY_CLAIMS.md) and [NETWORK_TRANSPARENCY.md](docs/NETWORK_TRANSPARENCY.md).
 
 ---
 

@@ -20,7 +20,7 @@ We actively maintain and provide security patches for the following versions:
 
 ## Core Security Tenets
 
-1. **Local-First & Zero Telemetry:** Core scanning, shell line interception, local vault encryption, Ghost Token generation, and audit logging run 100% offline with zero telemetry. Outbound HTTPS calls occur only when explicitly invoked (`immune`/`panic` upstream checks, delegated broker calls, or installer verification).
+1. **Local-First Core & Zero Telemetry:** Core scanning, shell line interception, local vault encryption, Ghost Token generation, and audit logging operate locally without telemetry. Outbound HTTPS calls occur only when explicitly invoked (for example: `immune`/`panic` upstream checks, broker-mediated delegated calls, or installer/release provenance verification). See [docs/SECURITY_CLAIMS.md](docs/SECURITY_CLAIMS.md) for scoped claims and verification status.
 2. **In-Memory Execution:** Regex evaluation, entropy computation, and redaction occur in process memory without writing plaintext secrets to intermediate logs.
 3. **Ghost Token Air-Gap:** AI coding agents are fed format-preserving decoy tokens; raw credentials are kept out of LLM prompt contexts and mediated through the local Security Broker.
 4. **Authenticated Encryption:** Keystores are encrypted using AES-256-GCM authenticated encryption paired with Argon2id / HKDF-SHA256 key derivation.
@@ -128,13 +128,10 @@ Please include:
 
 ---
 
-## Response Timeline & SLA
+## Response Expectations & Disclosure Policy
 
-We adhere to a coordinated vulnerability disclosure timeline:
+SecretGuard is an open-source, maintainer-run project. Coordinated disclosure follows [docs/DISCLOSURE_POLICY.md](docs/DISCLOSURE_POLICY.md):
 
-- **Initial Acknowledgment:** Within **24 hours**.
-- **Severity Assessment & Triage:** Within **48 hours**.
-- **Fix & Patch Verification:** Within **7 days** (or sooner for high/critical vulnerabilities).
-- **Public Disclosure & Release:** Coordinated with the reporter after binary release and Homebrew formula deployment.
-
-Reporters who responsibly disclose security findings will be credited in our Release Notes and Security Hall of Fame (unless anonymity is requested).
+- **No guaranteed SLA or bounty:** This policy does not promise a fixed response-time SLA (such as 24h/48h/7d) or monetary bug bounty unless separately announced in writing.
+- **Best-effort triage:** Reports submitted via GitHub Private Vulnerability Reporting or the contact email above are reviewed on a best-effort basis to reproduce, validate, and coordinate a fix before public disclosure.
+- **Attribution:** Valid, reproducible findings may be acknowledged in release notes or [`docs/ATTACK_SCOREBOARD.md`](docs/ATTACK_SCOREBOARD.md) when appropriate (with reporter credit only if desired).

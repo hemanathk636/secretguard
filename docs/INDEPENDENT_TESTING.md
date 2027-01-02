@@ -1,10 +1,10 @@
 # Independent Testing Guide & Sanitized Reporting Template
 
-**Current Baseline:** `main` @ `c323fc12d07ded26577ba0be81ce9a4af2e1e387`
+**Current Baseline:** `main` @ `0b7f7a759be324eaa538e57206e06bf5bbac1bda` (includes PRs #71–#77; **immutable `v1.0.3` predates these changes**)
 
 **External Audit Status:** Phase 15 — **Deferred — Residual Risk Accepted** (no independent third-party audit or certification completed).
 
-**Delegated-Use Evidence Note:** Automated test `tests/delegated_use_evidence_test.rs` verifies authorized broker-mediated credential use without disclosing the key (`EV-01`–`EV-05`), while explicitly preserving `EV-06` (`secret_exposed: true` for native filesystem access outside cooperative mediation). SecretGuard does **not** claim arbitrary same-UID AI-agent isolation.
+**Delegated-Use Evidence Note:** Automated test `tests/delegated_use_evidence_test.rs` verifies authorized broker-mediated credential use without disclosing the key (`EV-01`–`EV-05`), while explicitly preserving `EV-06` (`secret_exposed: true` for native filesystem access outside cooperative mediation). SecretGuard does **not** claim arbitrary same-UID AI-agent isolation. See [`docs/SECURITY_CLAIMS.md`](SECURITY_CLAIMS.md) and [`docs/NETWORK_TRANSPARENCY.md`](NETWORK_TRANSPARENCY.md).
 
 > **Independence Rule:** Testers must run in their own isolated environments with **synthetic credentials only**, without relying on maintainer WSL2 results. Report real failures, false positives, and unexpected behavior directly.
 
@@ -14,11 +14,11 @@
 
 | Track | Environment | Status |
 | :--- | :--- | :---: |
-| **External Tester 1** | Native macOS (Apple Silicon / Intel) + separate Homebrew `v1.0.3` | **PENDING** |
-| **External Tester 2** | Independent Linux (`x86_64`) or Windows 11 (`x86_64`) | **PENDING** |
-| **External Tester 3** | Additional independent environment | **PENDING** |
+| **External Tester 1** | Native macOS (Apple Silicon / Intel) + separate Homebrew `v1.0.3` | **PENDING (0/3)** |
+| **External Tester 2** | Independent Linux (`x86_64`) | **PENDING (0/3)** |
+| **External Tester 3** | Independent Windows 11 (`x86_64`) | **PENDING (0/3)** |
 
-*Published Homebrew `v1.0.3` is a different code baseline from a source build of `c323fc1`. Always test them in separate shells and record `command -v secretguard` / `(Get-Command secretguard).Source` independently.*
+*Published Homebrew `v1.0.3` is a different code baseline from a source build of `main` (`0b7f7a7`). Always test them in separate shells and record `command -v secretguard` / `(Get-Command secretguard).Source` independently.*
 
 ---
 
