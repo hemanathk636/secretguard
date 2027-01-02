@@ -15,6 +15,7 @@ pub enum OperationType {
     GitFetch,
     GitPush,
     McpToolCall(String),
+    GitHubCreateIssue,
     RawCredentialAccess,
     DelegatedProcessExec,
 }
@@ -30,6 +31,7 @@ impl OperationType {
             OperationType::GitFetch => "git:fetch",
             OperationType::GitPush => "git:push",
             OperationType::McpToolCall(_) => "mcp:call",
+            OperationType::GitHubCreateIssue => "github:create_issue",
             OperationType::RawCredentialAccess => "raw:read",
             OperationType::DelegatedProcessExec => "exec:inject",
         }
@@ -279,6 +281,25 @@ impl PolicyEngine {
                 allowed_operations: vec!["exec:inject".to_string()],
                 denied_operations: vec!["raw:read".to_string()],
                 approval_required_for: vec![],
+                delegate_only: true,
+            },
+            // 5. Secretless Execution: Narrowly scoped GitHub Issue creation (approval-required, delegate-only)
+            PolicyRule {
+                id: "rule-agent-github-create-issue".to_string(),
+                name: "AI Coding Assistant Secretless GitHub Issue Creation".to_string(),
+                allowed_roles: vec![
+                    RequesterType::AutonomousAgent,
+                    RequesterType::ApprovedIde,
+                    RequesterType::McpServer,
+                    RequesterType::BuildOrScript,
+                ],
+                min_trust_tier: TrustTier::Tier1Restricted,
+                allowed_credentials: vec!["GITHUB_TOKEN".to_string(), "GH_TOKEN".to_string()],
+                allowed_repositories: vec!["$CURRENT_REPO".to_string()],
+                allowed_domains: vec!["api.github.com".to_string()],
+                allowed_operations: vec!["github:create_issue".to_string()],
+                denied_operations: vec!["DELETE".to_string(), "raw:read".to_string()],
+                approval_required_for: vec!["github:create_issue".to_string()],
                 delegate_only: true,
             },
         ];
@@ -1143,5 +1164,98 @@ mod tests {
             rec.target_resource,
             format!("<redacted-resource len={}>", bare_tok.len())
         );
+    }
+
+    #[test]
+    fn test_github_create_issue_requires_human_approval_in_current_repo() {
+        let engine = PolicyEngine::default();
+        let id = IdentityContext::mock(
+            "claude",
+            RequesterType::AutonomousAgent,
+            Some("org/repo"),
+            None,
+        );
+        let req = OperationRequest::new(
+            id,
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            "https://api.github.com/repos/org/repo/issues",
+        );
+        assert_eq!(req.operation.as_str(), "github:create_issue");
+        let exp = engine.evaluate_with_explanation(&req);
+        assert!(matches!(
+            exp.decision,
+            AuthorizationDecision::RequireHumanApproval { .. }
+        ));
+        assert_eq!(
+            exp.approval_required_by,
+            vec!["rule-agent-github-create-issue".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_github_create_issue_denies_cross_repo_and_wrong_domain_and_tier0() {
+        let engine = PolicyEngine::default();
+        let id = IdentityContext::mock(
+            "claude",
+            RequesterType::AutonomousAgent,
+            Some("org/repo"),
+            None,
+        );
+
+        // Cross-repo denied by default
+        let cross_repo = OperationRequest::new(
+            id.clone(),
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            "https://api.github.com/repos/other-org/other-repo/issues",
+        );
+        assert!(matches!(
+            engine.evaluate(&cross_repo),
+            AuthorizationDecision::Deny { .. }
+        ));
+
+        // Wrong domain (github.com instead of api.github.com) denied
+        let wrong_domain = OperationRequest::new(
+            id.clone(),
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            "https://github.com/repos/org/repo/issues",
+        );
+        assert!(matches!(
+            engine.evaluate(&wrong_domain),
+            AuthorizationDecision::Deny { .. }
+        ));
+
+        // Wrong credential denied
+        let wrong_cred = OperationRequest::new(
+            id,
+            "OPENAI_API_KEY",
+            OperationType::GitHubCreateIssue,
+            "https://api.github.com/repos/org/repo/issues",
+        );
+        assert!(matches!(
+            engine.evaluate(&wrong_cred),
+            AuthorizationDecision::Deny { .. }
+        ));
+
+        // Tier0Blocked denied even for matching repo/domain/credential
+        let mut tier0 = IdentityContext::mock(
+            "untrusted.bin",
+            RequesterType::AutonomousAgent,
+            Some("org/repo"),
+            None,
+        );
+        tier0.trust_tier = TrustTier::Tier0Blocked;
+        let tier0_req = OperationRequest::new(
+            tier0,
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            "https://api.github.com/repos/org/repo/issues",
+        );
+        assert!(matches!(
+            engine.evaluate(&tier0_req),
+            AuthorizationDecision::Deny { .. }
+        ));
     }
 }

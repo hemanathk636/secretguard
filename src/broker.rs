@@ -436,6 +436,217 @@ pub struct DelegatedResponse {
 
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60;
 
+/// Application-level v1 payload constraints for Secretless Execution `github:create_issue`.
+pub const MAX_GITHUB_ISSUE_TITLE_CHARS: usize = 256;
+pub const MAX_GITHUB_ISSUE_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_GITHUB_ISSUE_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Strictly projected result of an approved, secretless `github:create_issue` execution.
+/// Never contains raw credentials, authorization headers, or unbounded API payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubCreateIssueResponse {
+    pub status_code: u16,
+    pub issue_number: u64,
+    pub html_url: String,
+    pub state: String,
+    pub scrubbed_tokens_count: usize,
+    pub audit_sequence: u64,
+    pub outcome_audit_sequence: u64,
+}
+
+/// RAII guard ensuring a spawned child process is always terminated and reaped on early exit.
+struct ChildReapGuard(Option<std::process::Child>);
+
+impl ChildReapGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.0.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.0.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.0.as_mut().and_then(|c| c.stderr.take())
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self.0.take() {
+            Some(mut child) => child.wait(),
+            None => Err(std::io::Error::other("child process already reaped")),
+        }
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// RAII guard for a restricted temporary curl config file.
+/// Overwrites file contents with zeros and unlinks the file on drop.
+struct ZeroizingTempConfigFile {
+    path: std::path::PathBuf,
+}
+
+impl ZeroizingTempConfigFile {
+    fn create(content: &[u8]) -> Result<Self, String> {
+        let mut rand = [0u8; 16];
+        OsRng.fill_bytes(&mut rand);
+        let hex: String = rand.iter().map(|b| format!("{:02x}", b)).collect();
+        let file_name = format!(".sg_curl_cfg_{}_{}", std::process::id(), hex);
+        let path = std::env::temp_dir().join(file_name);
+
+        let mut file = crate::vault::create_secure_file_exclusive(&path, 0o600).map_err(|e| {
+            format!(
+                "Security Fail-Closed: Failed to create restricted curl config file: {}",
+                e
+            )
+        })?;
+        use std::io::Write;
+        if let Err(e) = file.write_all(content).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "Security Fail-Closed: Failed to write restricted curl config file: {}",
+                e
+            ));
+        }
+        drop(file);
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for ZeroizingTempConfigFile {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if !meta.file_type().is_symlink() {
+                let len = meta.len() as usize;
+                if len > 0 && len <= 64 * 1024 {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                        use std::io::Write;
+                        let zeros = vec![0u8; len];
+                        let _ = f.write_all(&zeros);
+                        let _ = f.flush();
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Strictly scoped v1 payload for the `github:create_issue` capability.
+/// Labels and assignees are intentionally deferred in v1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubCreateIssuePayload {
+    pub owner: String,
+    pub repo: String,
+    pub title: String,
+    pub body: String,
+}
+
+impl GitHubCreateIssuePayload {
+    fn is_valid_github_segment(segment: &str) -> bool {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.len() > 100 {
+            return false;
+        }
+        segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    /// Validates owner, repository, title, and body against v1 constraints.
+    pub fn validate(&self) -> Result<(), String> {
+        if !Self::is_valid_github_segment(&self.owner) {
+            return Err(
+                "Invalid GitHub repository owner: must be non-empty ASCII [A-Za-z0-9_.-] and not '.' or '..'."
+                    .to_string(),
+            );
+        }
+        if !Self::is_valid_github_segment(&self.repo) {
+            return Err(
+                "Invalid GitHub repository name: must be non-empty ASCII [A-Za-z0-9_.-] and not '.' or '..'."
+                    .to_string(),
+            );
+        }
+        if self.title.trim().is_empty() {
+            return Err("GitHub issue title must not be empty.".to_string());
+        }
+        if self.title.chars().any(char::is_control) {
+            return Err(
+                "GitHub issue title must not contain ASCII or Unicode control characters."
+                    .to_string(),
+            );
+        }
+        if self.title.chars().count() > MAX_GITHUB_ISSUE_TITLE_CHARS {
+            return Err(format!(
+                "GitHub issue title exceeds maximum length of {} characters.",
+                MAX_GITHUB_ISSUE_TITLE_CHARS
+            ));
+        }
+        if self.body.len() > MAX_GITHUB_ISSUE_BODY_BYTES {
+            return Err(format!(
+                "GitHub issue body exceeds maximum size of {} bytes.",
+                MAX_GITHUB_ISSUE_BODY_BYTES
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns canonical lowercase `owner/repo` identifier.
+    pub fn canonical_repository(&self) -> String {
+        format!(
+            "{}/{}",
+            self.owner.to_ascii_lowercase(),
+            self.repo.to_ascii_lowercase()
+        )
+    }
+
+    /// Returns the fixed GitHub REST API endpoint for creating an issue in this repository.
+    pub fn canonical_endpoint_url(&self) -> Result<String, String> {
+        self.validate()?;
+        Ok(format!(
+            "https://api.github.com/repos/{}/issues",
+            self.canonical_repository()
+        ))
+    }
+
+    /// Computes a deterministic, length-prefixed SHA-256 digest over canonical payload fields.
+    pub fn canonical_payload_digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"secretguard-gh-create-issue-payload-v1");
+        ApprovalManager::write_len_prefixed(
+            &mut hasher,
+            self.owner.to_ascii_lowercase().as_bytes(),
+        );
+        ApprovalManager::write_len_prefixed(&mut hasher, self.repo.to_ascii_lowercase().as_bytes());
+        ApprovalManager::write_len_prefixed(&mut hasher, self.title.as_bytes());
+        ApprovalManager::write_len_prefixed(&mut hasher, self.body.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalChallenge {
     pub nonce: String,
@@ -993,6 +1204,88 @@ impl ApprovalManager {
             .collect()
     }
 
+    /// Computes a domain-separated `v3`, canonical length-prefixed SHA-256 fingerprint
+    /// binding requester identity, session, capability, credential, canonical repository,
+    /// target destination, and exact `GitHubCreateIssuePayload` fields.
+    ///
+    /// Preserves [`Self::compute_request_fingerprint`] (`v2`) unchanged for existing callers.
+    pub fn compute_request_fingerprint_v3(
+        req: &OperationRequest,
+        session_id: Option<&str>,
+        payload: &GitHubCreateIssuePayload,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"secretguard-req-fp-v3");
+
+        // Requester identity & session
+        hasher.update(req.requester.pid.to_le_bytes());
+        match req.requester.ppid {
+            None => hasher.update([0u8]),
+            Some(ppid) => {
+                hasher.update([1u8]);
+                hasher.update(ppid.to_le_bytes());
+            }
+        }
+        Self::write_len_prefixed(&mut hasher, req.requester.executable_name.as_bytes());
+        let exe_path_owned = req
+            .requester
+            .executable_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        Self::write_opt_len_prefixed(&mut hasher, exe_path_owned.as_deref().map(str::as_bytes));
+        Self::write_opt_len_prefixed(
+            &mut hasher,
+            req.requester.binary_hash.as_deref().map(str::as_bytes),
+        );
+        let req_type = format!("{:?}", req.requester.requester_type);
+        Self::write_len_prefixed(&mut hasher, req_type.as_bytes());
+        let trust_tier = format!("{:?}", req.requester.trust_tier);
+        Self::write_len_prefixed(&mut hasher, trust_tier.as_bytes());
+        Self::write_opt_len_prefixed(
+            &mut hasher,
+            req.requester
+                .git_repo
+                .as_deref()
+                .map(|r| r.to_ascii_lowercase())
+                .as_deref()
+                .map(str::as_bytes),
+        );
+        Self::write_opt_len_prefixed(&mut hasher, session_id.map(str::as_bytes));
+
+        // Capability, credential, canonical destination & repository
+        Self::write_len_prefixed(&mut hasher, req.operation.as_str().as_bytes());
+        Self::write_len_prefixed(&mut hasher, req.credential_name.as_bytes());
+        Self::write_len_prefixed(&mut hasher, req.target_resource.as_bytes());
+        Self::write_opt_len_prefixed(
+            &mut hasher,
+            req.target_domain
+                .as_deref()
+                .map(|d| d.to_ascii_lowercase())
+                .as_deref()
+                .map(str::as_bytes),
+        );
+        Self::write_opt_len_prefixed(
+            &mut hasher,
+            req.repository
+                .as_deref()
+                .map(|r| r.to_ascii_lowercase())
+                .as_deref()
+                .map(str::as_bytes),
+        );
+
+        // Exact canonical payload binding (owner, repo, title, body)
+        Self::write_len_prefixed(&mut hasher, payload.owner.to_ascii_lowercase().as_bytes());
+        Self::write_len_prefixed(&mut hasher, payload.repo.to_ascii_lowercase().as_bytes());
+        Self::write_len_prefixed(&mut hasher, payload.title.as_bytes());
+        Self::write_len_prefixed(&mut hasher, payload.body.as_bytes());
+
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
     fn get_approval_hmac_key() -> Result<[u8; 32], String> {
         crate::vault::derive_vault_key(Some("secretguard_approval_hmac_v1")).map_err(|e| {
             format!(
@@ -1210,6 +1503,304 @@ impl ApprovalManager {
         let expected_fp = Self::compute_request_fingerprint(req);
         if token.request_fingerprint != expected_fp {
             return Err("Approval token does not match this exact request.".to_string());
+        }
+        {
+            let consumed = self
+                .consumed_nonces
+                .lock()
+                .map_err(|_| "Approval nonce store mutex poisoned".to_string())?;
+            if consumed.contains(&token.nonce) {
+                return Err("Approval token replay detected (already consumed).".to_string());
+            }
+        }
+        Self::record_consumed_nonce_persistent(&token.nonce, token.expires_at_epoch_secs, now)?;
+        let mut consumed = self
+            .consumed_nonces
+            .lock()
+            .map_err(|_| "Approval nonce store mutex poisoned".to_string())?;
+        consumed.insert(token.nonce.clone());
+        Ok(())
+    }
+
+    /// Enforces exact consistency between `OperationRequest` and `GitHubCreateIssuePayload`
+    /// before issuing or consuming a `v3` payload-bound approval. Fails closed on any mismatch.
+    pub fn validate_request_payload_consistency(
+        req: &OperationRequest,
+        payload: &GitHubCreateIssuePayload,
+    ) -> Result<(), String> {
+        payload.validate()?;
+        if req.operation != OperationType::GitHubCreateIssue {
+            return Err(format!(
+                "Security Fail-Closed: Expected capability 'github:create_issue', got '{}'.",
+                req.operation.as_str()
+            ));
+        }
+        let expected_url = payload.canonical_endpoint_url()?;
+        if req.target_resource != expected_url {
+            return Err(
+                "Security Fail-Closed: Request target resource does not match canonical GitHub issues endpoint."
+                    .to_string(),
+            );
+        }
+        let expected_repo = payload.canonical_repository();
+        match req.repository.as_deref() {
+            Some(repo) if repo.eq_ignore_ascii_case(&expected_repo) => Ok(()),
+            _ => Err(
+                "Security Fail-Closed: Request repository does not match canonical payload repository."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Computes a full 256-bit domain-separated SHA-256 session-binding digest
+    /// from an authenticated session ID using unambiguous length-prefixed encoding.
+    ///
+    /// Distinct from `agent_session::fingerprint_session_id` (48-bit log/UI display tag).
+    /// Never use a raw bearer session ID as the approval fingerprint.
+    pub fn compute_session_binding_digest(session_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"secretguard-session-binding-v1");
+        Self::write_len_prefixed(&mut hasher, session_id.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
+    /// Validates an agent session through `AgentSessionManager` bound to a kernel-verified
+    /// `validation_ctx.observed_peer_pid` and `req.requester`, returning a full 256-bit
+    /// domain-separated session-binding digest (`compute_session_binding_digest`).
+    ///
+    /// Security invariants (fail-closed):
+    /// - Never overwrites `validation_ctx.observed_peer_pid` or `observed_binary_hash`.
+    /// - Requires `validation_ctx.observed_peer_pid == Some(req.requester.pid)`.
+    /// - Rejects mismatches when both `observed_binary_hash` and `req.requester.binary_hash` are present.
+    /// - When `require_production_attestation` is `true`, enforces `verify_live_process == true`
+    ///   and requires non-empty `observed_binary_hash`, `req.requester.binary_hash`, and stored
+    ///   `session.identity.binary_hash` to all be present and equal.
+    pub fn authenticate_session_fingerprint_with_policy(
+        session_manager: &crate::agent_session::AgentSessionManager,
+        candidate_session_id: Option<&str>,
+        req: &OperationRequest,
+        validation_ctx: &crate::agent_session::SessionValidationContext,
+        require_production_attestation: bool,
+    ) -> Result<String, String> {
+        let session_id = candidate_session_id.filter(|s| !s.is_empty()).ok_or_else(|| {
+            "Security Fail-Closed: Verified agent session context is required for github:create_issue."
+                .to_string()
+        })?;
+
+        let observed_peer_pid = validation_ctx.observed_peer_pid.ok_or_else(|| {
+            "Security Fail-Closed: Missing kernel-verified observed_peer_pid in session validation context."
+                .to_string()
+        })?;
+        if observed_peer_pid != req.requester.pid {
+            return Err(format!(
+                "Security Fail-Closed: Kernel-verified peer PID {} does not match requester PID {}.",
+                observed_peer_pid, req.requester.pid
+            ));
+        }
+
+        if let (Some(obs_hash), Some(req_hash)) = (
+            validation_ctx.observed_binary_hash.as_deref(),
+            req.requester.binary_hash.as_deref(),
+        ) {
+            if obs_hash != req_hash {
+                return Err(
+                    "Security Fail-Closed: Observed binary hash does not match requester binary hash."
+                        .to_string(),
+                );
+            }
+        }
+
+        if require_production_attestation {
+            if !validation_ctx.verify_live_process {
+                return Err(
+                    "Security Fail-Closed: Production IPC session validation requires verify_live_process = true."
+                        .to_string(),
+                );
+            }
+            let obs_hash = validation_ctx
+                .observed_binary_hash
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    "Security Fail-Closed: Production IPC session validation requires observed binary hash."
+                        .to_string()
+                })?;
+            let req_hash = req
+                .requester
+                .binary_hash
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    "Security Fail-Closed: Production IPC session validation requires requester binary hash."
+                        .to_string()
+                })?;
+            if obs_hash != req_hash {
+                return Err(
+                    "Security Fail-Closed: Observed binary hash does not match requester binary hash."
+                        .to_string(),
+                );
+            }
+        }
+
+        let session = session_manager
+            .validate_session(session_id, validation_ctx)
+            .map_err(|e| {
+                format!(
+                    "Security Fail-Closed: Agent session authentication failed ({:?}).",
+                    e
+                )
+            })?;
+
+        if session.identity.pid != observed_peer_pid || session.identity.pid != req.requester.pid {
+            return Err(
+                "Security Fail-Closed: Authenticated session PID does not match verified peer PID."
+                    .to_string(),
+            );
+        }
+
+        if require_production_attestation {
+            let stored_hash = session
+                .identity
+                .binary_hash
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    "Security Fail-Closed: Production session record is missing stored binary hash."
+                        .to_string()
+                })?;
+            if validation_ctx.observed_binary_hash.as_deref() != Some(stored_hash) {
+                return Err(
+                    "Security Fail-Closed: Observed binary hash does not match stored session binary hash."
+                        .to_string(),
+                );
+            }
+        }
+
+        Ok(Self::compute_session_binding_digest(session.session_id()))
+    }
+
+    /// Validates an agent session through `AgentSessionManager` bound to a kernel-verified
+    /// `validation_ctx.observed_peer_pid` and `req.requester`, returning a full 256-bit
+    /// domain-separated session-binding digest.
+    pub fn authenticate_session_fingerprint(
+        session_manager: &crate::agent_session::AgentSessionManager,
+        candidate_session_id: Option<&str>,
+        req: &OperationRequest,
+        validation_ctx: &crate::agent_session::SessionValidationContext,
+    ) -> Result<String, String> {
+        Self::authenticate_session_fingerprint_with_policy(
+            session_manager,
+            candidate_session_id,
+            req,
+            validation_ctx,
+            false,
+        )
+    }
+
+    /// Issues a single-use approval challenge bound to the exact `v3` payload fingerprint
+    /// and a session verified through `AgentSessionManager`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_authenticated_payload_challenge(
+        &self,
+        session_manager: &crate::agent_session::AgentSessionManager,
+        candidate_session_id: Option<&str>,
+        validation_ctx: &crate::agent_session::SessionValidationContext,
+        req: &OperationRequest,
+        payload: &GitHubCreateIssuePayload,
+        ttl_secs: Option<u64>,
+    ) -> Result<ApprovalChallenge, String> {
+        Self::validate_request_payload_consistency(req, payload)?;
+        let session_fp = Self::authenticate_session_fingerprint(
+            session_manager,
+            candidate_session_id,
+            req,
+            validation_ctx,
+        )?;
+        self.issue_payload_challenge(req, Some(&session_fp), payload, ttl_secs)
+    }
+
+    /// Consumes a single-use approval token bound to the exact `v3` payload fingerprint
+    /// and a session verified through `AgentSessionManager`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_authenticated_payload_approval(
+        &self,
+        session_manager: &crate::agent_session::AgentSessionManager,
+        candidate_session_id: Option<&str>,
+        validation_ctx: &crate::agent_session::SessionValidationContext,
+        req: &OperationRequest,
+        payload: &GitHubCreateIssuePayload,
+        token: &ApprovalToken,
+    ) -> Result<(), String> {
+        Self::validate_request_payload_consistency(req, payload)?;
+        let session_fp = Self::authenticate_session_fingerprint(
+            session_manager,
+            candidate_session_id,
+            req,
+            validation_ctx,
+        )?;
+        self.consume_payload_approval(req, Some(&session_fp), payload, token)
+    }
+
+    /// Issues a single-use approval challenge bound to the exact `v3` payload fingerprint.
+    /// Never includes raw credentials in the prompt.
+    pub fn issue_payload_challenge(
+        &self,
+        req: &OperationRequest,
+        session_id: Option<&str>,
+        payload: &GitHubCreateIssuePayload,
+        ttl_secs: Option<u64>,
+    ) -> Result<ApprovalChallenge, String> {
+        Self::validate_request_payload_consistency(req, payload)?;
+        let mut raw = [0u8; 16];
+        OsRng.fill_bytes(&mut raw);
+        let nonce: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+        let ttl = ttl_secs.unwrap_or_else(Self::configured_ttl_secs);
+        let expires = Self::now_secs().saturating_add(ttl);
+        let fp = Self::compute_request_fingerprint_v3(req, session_id, payload);
+        let payload_digest = payload.canonical_payload_digest();
+        let prompt = format!(
+            "Approve '{}' (PID {}) to perform '{}' on '{}' using credential '{}' (payload_sha256={})? (expires in {}s)",
+            req.requester.executable_name,
+            req.requester.pid,
+            req.operation.as_str(),
+            payload.canonical_repository(),
+            req.credential_name,
+            &payload_digest[..12],
+            ttl
+        );
+        Ok(ApprovalChallenge {
+            nonce,
+            request_fingerprint: fp,
+            expires_at_epoch_secs: expires,
+            prompt,
+        })
+    }
+
+    /// Consumes a single-use approval token bound to the exact `v3` payload fingerprint.
+    /// Enforces TTL, HMAC signature verification, exact fingerprint match, and persistent
+    /// cross-process replay rejection.
+    pub fn consume_payload_approval(
+        &self,
+        req: &OperationRequest,
+        session_id: Option<&str>,
+        payload: &GitHubCreateIssuePayload,
+        token: &ApprovalToken,
+    ) -> Result<(), String> {
+        Self::validate_request_payload_consistency(req, payload)?;
+        let now = Self::now_secs();
+        if now > token.expires_at_epoch_secs {
+            return Err("Approval token has expired.".to_string());
+        }
+        Self::verify_token_signature(token)?;
+        let expected_fp = Self::compute_request_fingerprint_v3(req, session_id, payload);
+        if token.request_fingerprint != expected_fp {
+            return Err(
+                "Approval token does not match this exact request and payload.".to_string(),
+            );
         }
         {
             let consumed = self
@@ -1466,6 +2057,604 @@ impl SecurityBroker {
         }
 
         Ok((decision, caller_tier))
+    }
+
+    /// Fail-closed authorization contract for the typed `github:create_issue` secretless executor.
+    ///
+    /// Unlike generic local operations, `github:create_issue` must **never** expose raw credentials
+    /// or honor `AuthorizationDecision::AllowRaw`, regardless of caller role or trust tier
+    /// (including `HumanInteractive` / `Tier3Privileged`).
+    pub fn enforce_secretless_create_issue_decision(
+        decision: AuthorizationDecision,
+    ) -> Result<(), String> {
+        match decision {
+            AuthorizationDecision::AllowDelegated => Ok(()),
+            AuthorizationDecision::AllowRaw => Err(
+                "Security Fail-Closed: github:create_issue is strictly secretless and never permits raw credential exposure (AllowRaw rejected)."
+                    .to_string(),
+            ),
+            AuthorizationDecision::RequireHumanApproval { prompt, .. } => Err(format!(
+                "Operation suspended: Human approval required ('{}').",
+                prompt
+            )),
+            AuthorizationDecision::Deny { reason } => Err(format!("Access Denied: {}", reason)),
+        }
+    }
+
+    fn scrub_secret_text(text: &str, secret_value: &str) -> (String, usize) {
+        let mut out = text.to_string();
+        let mut count = 0usize;
+        if !secret_value.is_empty() && out.contains(secret_value) {
+            out = out.replace(secret_value, "[DELEGATED_SECRET_MASKED]");
+            count += 1;
+        }
+        let engine = crate::SecretGuardEngine::new();
+        let scanned = engine.scan_and_sanitize(&out);
+        if scanned.has_secret {
+            out = scanned.sanitized_text;
+            count += 1;
+        }
+        (out, count)
+    }
+
+    /// Executes the narrowly scoped `github:create_issue` secretless operation.
+    ///
+    /// Security invariants enforced unconditionally:
+    /// - Production attestation (`require_production_attestation = true`) with no fallback.
+    /// - Fixed `https://api.github.com/repos/{owner}/{repo}/issues` destination only.
+    /// - Outbound secret detection on `title` and `body` **blocks** (never silently redacts).
+    /// - Policy must resolve to `AllowDelegated` (via single-use, payload-bound `v3` approval
+    ///   when required); `AllowRaw` is always rejected.
+    /// - Token is retrieved solely from the vault into `Zeroizing<String>`, written to an
+    ///   owner-only `ZeroizingTempConfigFile` for `curl --config`, and never placed in argv/env/logs.
+    /// - Response is capped at `MAX_GITHUB_ISSUE_RESPONSE_BYTES` (256 KiB), scrubbed, and
+    ///   strictly projected to allowlisted fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_github_create_issue(
+        &self,
+        caller: IdentityContext,
+        session_manager: &crate::agent_session::AgentSessionManager,
+        candidate_session_id: Option<&str>,
+        validation_ctx: &crate::agent_session::SessionValidationContext,
+        credential_name: &str,
+        payload: &GitHubCreateIssuePayload,
+        approval: Option<&ApprovalToken>,
+    ) -> Result<GitHubCreateIssueResponse, String> {
+        self.execute_github_create_issue_inner(
+            caller,
+            session_manager,
+            candidate_session_id,
+            validation_ctx,
+            credential_name,
+            payload,
+            approval,
+            None,
+            |target_url, secret_value, json_body| {
+                // DNS resolution and destination pinning run ONLY after authentication,
+                // outbound secret blocking, policy, approval, and pre-execution audit succeed.
+                let dest = validate_url_and_destination(target_url)?;
+                if !dest.host.eq_ignore_ascii_case("api.github.com") {
+                    return Err(
+                        "Security Fail-Closed: github:create_issue destination host must be api.github.com."
+                            .to_string(),
+                    );
+                }
+                Self::dispatch_protected_github_issue_post(
+                    target_url,
+                    &dest,
+                    secret_value,
+                    json_body,
+                )
+            },
+        )
+    }
+
+    fn dispatch_protected_github_issue_post(
+        url: &str,
+        dest: &ValidatedDestination,
+        secret_value: &str,
+        json_body: &[u8],
+    ) -> Result<(u16, Vec<u8>), String> {
+        use std::io::{Read, Write};
+
+        let sanitized_url = url
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], "");
+        let sanitized_auth = format!("Authorization: token {}", secret_value)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+
+        let mut cfg_content = format!(
+            "url = \"{}\"\n\
+             header = \"{}\"\n\
+             header = \"Accept: application/vnd.github+json\"\n\
+             header = \"Content-Type: application/json\"\n\
+             header = \"X-GitHub-Api-Version: 2022-11-28\"\n\
+             header = \"User-Agent: SecretGuard-Security-Broker/1.0\"\n",
+            sanitized_url, sanitized_auth
+        )
+        .into_bytes();
+        let cfg_guard = ZeroizingTempConfigFile::create(&cfg_content)?;
+        crate::vault::volatile_zeroize(&mut cfg_content);
+
+        let curl_bin = get_secure_curl_binary_path()?;
+        let mut curl_cmd = std::process::Command::new(curl_bin);
+        curl_cmd.args([
+            "-q",
+            "-s",
+            "-w",
+            "\n%{http_code}",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            "15",
+            "-X",
+            "POST",
+        ]);
+        curl_cmd
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("CURL_HOME");
+
+        if let Some(ip) = dest.pinned_ip {
+            curl_cmd
+                .arg("--resolve")
+                .arg(format!("{}:{}:{}", dest.host, dest.port, ip));
+        }
+
+        // Sensitive config via owner-only temp file; non-secret JSON body via stdin.
+        curl_cmd
+            .arg("--config")
+            .arg(cfg_guard.path())
+            .args(["--data-binary", "@-"]);
+
+        let mut child = ChildReapGuard::new(
+            curl_cmd
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Delegated GitHub dispatch error (spawning curl): {}", e))?,
+        );
+
+        if let Some(mut stdin) = child.take_stdin() {
+            stdin.write_all(json_body).map_err(|e| {
+                format!(
+                    "Security Fail-Closed: Failed writing JSON body to curl stdin: {}",
+                    e
+                )
+            })?;
+            stdin.flush().map_err(|e| {
+                format!(
+                    "Security Fail-Closed: Failed flushing JSON body to curl stdin: {}",
+                    e
+                )
+            })?;
+            drop(stdin);
+        }
+
+        let mut stdout_handle = child
+            .take_stdout()
+            .ok_or_else(|| "Failed to capture curl stdout stream".to_string())?;
+        let mut stderr_handle = child
+            .take_stderr()
+            .ok_or_else(|| "Failed to capture curl stderr stream".to_string())?;
+
+        // Drain stderr concurrently so curl cannot deadlock on a full OS pipe buffer.
+        // Store at most 64 KiB while continuing to drain and discard excess bytes.
+        const MAX_STDERR_STORE_BYTES: usize = 64 * 1024;
+        let stderr_thread = std::thread::spawn(move || {
+            let mut stored = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr_handle.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = MAX_STDERR_STORE_BYTES.saturating_sub(stored.len());
+                        if remaining > 0 {
+                            stored.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            stored
+        });
+
+        // Allow up to 16 extra bytes for the `\n%{http_code}` status trailer; exact body cap
+        // is enforced after separating the trailer below.
+        let max_raw_stream_bytes = MAX_GITHUB_ISSUE_RESPONSE_BYTES + 16;
+        let mut stdout_bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = match stdout_handle.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) => {
+                    child.kill_and_reap();
+                    let _ = stderr_thread.join();
+                    return Err(format!("Failed reading curl stdout: {}", e));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            stdout_bytes.extend_from_slice(&chunk[..n]);
+            if stdout_bytes.len() > max_raw_stream_bytes {
+                child.kill_and_reap();
+                let _ = stderr_thread.join();
+                return Err(format!(
+                    "Security Violation: GitHub issue response exceeded {} bytes.",
+                    MAX_GITHUB_ISSUE_RESPONSE_BYTES
+                ));
+            }
+        }
+
+        let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("Delegated GitHub dispatch error (waiting for curl): {}", e))?;
+        drop(cfg_guard);
+
+        if !status.success() {
+            let stderr_raw = String::from_utf8_lossy(&stderr_bytes);
+            let (scrubbed_err, _) = Self::scrub_secret_text(stderr_raw.trim(), secret_value);
+            return Err(format!(
+                "Delegated GitHub request failed (curl exit code {:?}): {}",
+                status.code(),
+                scrubbed_err
+            ));
+        }
+
+        let text = String::from_utf8_lossy(&stdout_bytes).to_string();
+        if let Some(last_newline) = text.rfind('\n') {
+            let body = text.as_bytes()[..last_newline].to_vec();
+            if body.len() > MAX_GITHUB_ISSUE_RESPONSE_BYTES {
+                return Err(format!(
+                    "Security Violation: GitHub issue response exceeded {} bytes.",
+                    MAX_GITHUB_ISSUE_RESPONSE_BYTES
+                ));
+            }
+            let code_str = text[last_newline + 1..].trim();
+            let code = code_str
+                .parse::<u16>()
+                .map_err(|_| "Failed to parse HTTP status code from curl response".to_string())?;
+            Ok((code, body))
+        } else {
+            Err("Malformed curl output: missing HTTP status code trailer".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_github_create_issue_inner<F>(
+        &self,
+        caller: IdentityContext,
+        session_manager: &crate::agent_session::AgentSessionManager,
+        candidate_session_id: Option<&str>,
+        validation_ctx: &crate::agent_session::SessionValidationContext,
+        credential_name: &str,
+        payload: &GitHubCreateIssuePayload,
+        approval: Option<&ApprovalToken>,
+        secret_override_for_test: Option<&str>,
+        transport: F,
+    ) -> Result<GitHubCreateIssueResponse, String>
+    where
+        F: FnOnce(&str, &str, &[u8]) -> Result<(u16, Vec<u8>), String>,
+    {
+        struct VolatileSecretString(String);
+        impl std::ops::Deref for VolatileSecretString {
+            type Target = str;
+            fn deref(&self) -> &str {
+                &self.0
+            }
+        }
+        impl Drop for VolatileSecretString {
+            fn drop(&mut self) {
+                unsafe {
+                    crate::vault::volatile_zeroize(self.0.as_bytes_mut());
+                }
+            }
+        }
+
+        // 1. Validate payload strictly and reject quarantined credentials up front.
+        payload.validate()?;
+        if credential_name.starts_with("QUARANTINED_") {
+            return Err(format!(
+                "Security Circuit-Breaker: Credential '{}' is in QUARANTINED state and permanently blocked from use.",
+                credential_name
+            ));
+        }
+
+        // 2. Construct fixed canonical endpoint & request internally (no caller URL/method/headers).
+        let url = payload.canonical_endpoint_url()?;
+        let mut req = OperationRequest::new(
+            caller,
+            credential_name,
+            OperationType::GitHubCreateIssue,
+            &url,
+        );
+        req.repository = Some(payload.canonical_repository());
+        ApprovalManager::validate_request_payload_consistency(&req, payload)?;
+
+        // 3. Mandatory production attestation (hardcoded `true`, no fallback).
+        let session_fp = ApprovalManager::authenticate_session_fingerprint_with_policy(
+            session_manager,
+            candidate_session_id,
+            &req,
+            validation_ctx,
+            true,
+        )?;
+
+        // 4. Outbound secret detection: BLOCK on any detected secret (never silently redact).
+        let scanner = crate::SecretGuardEngine::new();
+        if scanner.scan_and_sanitize(&payload.title).has_secret {
+            return Err(
+                "Security Fail-Closed: Detected secret material in GitHub issue title. Request blocked."
+                    .to_string(),
+            );
+        }
+        if scanner.scan_and_sanitize(&payload.body).has_secret {
+            return Err(
+                "Security Fail-Closed: Detected secret material in GitHub issue body. Request blocked."
+                    .to_string(),
+            );
+        }
+
+        // 5. Evaluate policy and require single-use payload-bound v3 approval when required.
+        let raw_decision = match self.policy_engine.read() {
+            Ok(engine) => engine.evaluate(&req),
+            Err(_) => {
+                return Err("Security Fail-Closed: Policy engine lock poisoned.".to_string());
+            }
+        };
+
+        let final_decision = match raw_decision {
+            AuthorizationDecision::RequireHumanApproval { prompt, risk_level } => match approval {
+                Some(tok) => {
+                    match self.approval_manager.consume_payload_approval(
+                        &req,
+                        Some(&session_fp),
+                        payload,
+                        tok,
+                    ) {
+                        Ok(()) => AuthorizationDecision::AllowDelegated,
+                        Err(err) => AuthorizationDecision::Deny {
+                            reason: format!("Approval rejected: {}", err),
+                        },
+                    }
+                }
+                None => AuthorizationDecision::RequireHumanApproval { prompt, risk_level },
+            },
+            other => other,
+        };
+
+        // 6. Fail-closed secretless decision gate: strictly AllowDelegated only (never AllowRaw).
+        let decision_gate = Self::enforce_secretless_create_issue_decision(final_decision.clone());
+        let audit_seq = self.record_and_persist(&req, &final_decision)?;
+        decision_gate?;
+
+        // 7. Retrieve credential strictly in-memory inside VolatileSecretString (zeroized on drop).
+        let secret_value: VolatileSecretString = if let Some(test_secret) = secret_override_for_test
+        {
+            VolatileSecretString(test_secret.to_string())
+        } else {
+            let vault = crate::vault::load_vault(None)
+                .map_err(|e| format!("Security Broker failed to load vault: {}", e))?;
+            let raw = vault.secrets.get(credential_name).cloned().ok_or_else(|| {
+                format!(
+                    "Security Broker: Credential '{}' not found in vault.",
+                    credential_name
+                )
+            })?;
+            VolatileSecretString(raw)
+        };
+
+        if secret_value.starts_with("[QUARANTINED_BLOCKED") {
+            return Err(format!(
+                "Security Circuit-Breaker: Credential '{}' is in QUARANTINED state and permanently blocked from use.",
+                credential_name
+            ));
+        }
+        if secret_value.contains('\r') || secret_value.contains('\n') || secret_value.contains('\0')
+        {
+            return Err(
+                "Security Violation: Secret credential contains invalid newline or null characters (Header Injection Prevention)."
+                    .to_string(),
+            );
+        }
+
+        // 8. Serialize strictly allowlisted v1 JSON payload (no labels/assignees).
+        let json_body = serde_json::to_vec(&serde_json::json!({
+            "title": payload.title,
+            "body": payload.body,
+        }))
+        .map_err(|e| format!("Failed to serialize GitHub issue payload: {}", e))?;
+
+        let payload_sha256 = payload.canonical_payload_digest();
+        let record_outcome =
+            |outcome: &crate::audit::ExecutionOutcomeRecord| -> Result<u64, String> {
+                let rec = AuditLedger::append_execution_outcome_atomic(&req, outcome, None)?;
+                let seq = rec.sequence_number;
+                if let Ok(mut ledger) = self.audit_ledger.lock() {
+                    ledger.records.push(rec);
+                }
+                Ok(seq)
+            };
+
+        // 9. Execute protected transport.
+        let (status_code, raw_body) = match transport(&url, &secret_value, &json_body) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                    pre_execution_sequence: audit_seq,
+                    payload_sha256,
+                    http_status: None,
+                    issue_number: None,
+                    html_url: None,
+                    scrubbed_tokens_count: 0,
+                    succeeded: false,
+                    error_class: Some("transport_error".to_string()),
+                });
+                return Err(err);
+            }
+        };
+        if raw_body.len() > MAX_GITHUB_ISSUE_RESPONSE_BYTES {
+            let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                pre_execution_sequence: audit_seq,
+                payload_sha256,
+                http_status: Some(status_code),
+                issue_number: None,
+                html_url: None,
+                scrubbed_tokens_count: 0,
+                succeeded: false,
+                error_class: Some("response_oversized".to_string()),
+            });
+            return Err(format!(
+                "Security Violation: GitHub issue response exceeded {} bytes.",
+                MAX_GITHUB_ISSUE_RESPONSE_BYTES
+            ));
+        }
+
+        // 10. Scrub response against exact secret and scanner patterns.
+        let body_text = String::from_utf8_lossy(&raw_body);
+        let (scrubbed_body, scrubbed_tokens_count) =
+            Self::scrub_secret_text(&body_text, &secret_value);
+
+        if !(200..300).contains(&status_code) {
+            let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                pre_execution_sequence: audit_seq,
+                payload_sha256,
+                http_status: Some(status_code),
+                issue_number: None,
+                html_url: None,
+                scrubbed_tokens_count,
+                succeeded: false,
+                error_class: Some("http_error".to_string()),
+            });
+            let excerpt: String = scrubbed_body.chars().take(256).collect();
+            return Err(format!(
+                "GitHub create_issue failed with HTTP {}: {}",
+                status_code, excerpt
+            ));
+        }
+
+        // 11. Strict JSON projection (allowlisted fields only).
+        let parsed: serde_json::Value = match serde_json::from_str(&scrubbed_body) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                    pre_execution_sequence: audit_seq,
+                    payload_sha256,
+                    http_status: Some(status_code),
+                    issue_number: None,
+                    html_url: None,
+                    scrubbed_tokens_count,
+                    succeeded: false,
+                    error_class: Some("malformed_json".to_string()),
+                });
+                return Err(
+                    "Security Fail-Closed: Malformed JSON response from GitHub API.".to_string(),
+                );
+            }
+        };
+        let issue_number = match parsed.get("number").and_then(serde_json::Value::as_u64) {
+            Some(n) => n,
+            None => {
+                let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                    pre_execution_sequence: audit_seq,
+                    payload_sha256,
+                    http_status: Some(status_code),
+                    issue_number: None,
+                    html_url: None,
+                    scrubbed_tokens_count,
+                    succeeded: false,
+                    error_class: Some("missing_issue_number".to_string()),
+                });
+                return Err(
+                    "Security Fail-Closed: GitHub issue response missing integer 'number'."
+                        .to_string(),
+                );
+            }
+        };
+        let html_url = match parsed.get("html_url").and_then(serde_json::Value::as_str) {
+            Some(u) => u.to_string(),
+            None => {
+                let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                    pre_execution_sequence: audit_seq,
+                    payload_sha256,
+                    http_status: Some(status_code),
+                    issue_number: Some(issue_number),
+                    html_url: None,
+                    scrubbed_tokens_count,
+                    succeeded: false,
+                    error_class: Some("missing_html_url".to_string()),
+                });
+                return Err(
+                    "Security Fail-Closed: GitHub issue response missing string 'html_url'."
+                        .to_string(),
+                );
+            }
+        };
+        let state = match parsed.get("state").and_then(serde_json::Value::as_str) {
+            Some(s) => s.to_string(),
+            None => {
+                let _ = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+                    pre_execution_sequence: audit_seq,
+                    payload_sha256,
+                    http_status: Some(status_code),
+                    issue_number: Some(issue_number),
+                    html_url: Some(html_url),
+                    scrubbed_tokens_count,
+                    succeeded: false,
+                    error_class: Some("missing_state".to_string()),
+                });
+                return Err(
+                    "Security Fail-Closed: GitHub issue response missing string 'state'."
+                        .to_string(),
+                );
+            }
+        };
+
+        // 12. Persist post-execution outcome audit record.
+        // CRITICAL: Never automatically retry if remote 2xx succeeded and outcome audit fails,
+        // because the issue may already exist on GitHub.
+        let outcome_audit_sequence = record_outcome(&crate::audit::ExecutionOutcomeRecord {
+            pre_execution_sequence: audit_seq,
+            payload_sha256,
+            http_status: Some(status_code),
+            issue_number: Some(issue_number),
+            html_url: Some(html_url.clone()),
+            scrubbed_tokens_count,
+            succeeded: true,
+            error_class: None,
+        })
+        .map_err(|e| {
+            format!(
+                "OUTCOME_AUDIT_FAILED: Remote GitHub issue creation may have already succeeded (HTTP {}, issue #{}), but post-execution audit persistence failed ({}). Do NOT retry automatically to avoid duplicate issues.",
+                status_code, issue_number, e
+            )
+        })?;
+
+        Ok(GitHubCreateIssueResponse {
+            status_code,
+            issue_number,
+            html_url,
+            state,
+            scrubbed_tokens_count,
+            audit_sequence: audit_seq,
+            outcome_audit_sequence,
+        })
     }
 
     /// Safely executes an HTTP operation on behalf of the caller without returning raw tokens
@@ -2095,5 +3284,1142 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    fn sample_issue_req_and_payload() -> (OperationRequest, GitHubCreateIssuePayload) {
+        let id = IdentityContext::mock(
+            "claude",
+            RequesterType::AutonomousAgent,
+            Some("org/repo"),
+            None,
+        );
+        let payload = GitHubCreateIssuePayload {
+            owner: "Org".to_string(),
+            repo: "Repo".to_string(),
+            title: "Bug: crash on empty config".to_string(),
+            body: "Steps to reproduce...".to_string(),
+        };
+        let url = payload.canonical_endpoint_url().expect("valid url");
+        let req = OperationRequest::new(id, "GITHUB_TOKEN", OperationType::GitHubCreateIssue, &url);
+        (req, payload)
+    }
+
+    #[test]
+    fn test_v3_fingerprint_determinism_and_v2_separation() {
+        let (req, payload) = sample_issue_req_and_payload();
+        let fp1 = ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &payload);
+        let fp2 = ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &payload);
+        assert_eq!(fp1, fp2);
+
+        // Canonical lowercase owner/repo produces identical v3 fingerprint
+        let mut upper_payload = payload.clone();
+        upper_payload.owner = "ORG".to_string();
+        upper_payload.repo = "REPO".to_string();
+        let fp_upper =
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &upper_payload);
+        assert_eq!(fp1, fp_upper);
+
+        // v3 is distinct from v2 domain tag
+        let v2_fp = ApprovalManager::compute_request_fingerprint(&req);
+        assert_ne!(fp1, v2_fp);
+        assert_eq!(v2_fp.len(), 64);
+        assert_eq!(fp1.len(), 64);
+    }
+
+    #[test]
+    fn test_v3_fingerprint_binds_payload_repo_identity_session_and_capability() {
+        let (req, payload) = sample_issue_req_and_payload();
+        let base = ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &payload);
+
+        // Title change
+        let mut p_title = payload.clone();
+        p_title.title = "Bug: crash on missing config".to_string();
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &p_title)
+        );
+
+        // Body change
+        let mut p_body = payload.clone();
+        p_body.body = "Injected exfiltration body".to_string();
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &p_body)
+        );
+
+        // Repository change
+        let mut p_repo = payload.clone();
+        p_repo.repo = "other-repo".to_string();
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-1"), &p_repo)
+        );
+
+        // Session change
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("sess-2"), &payload)
+        );
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req, None, &payload)
+        );
+
+        // Identity change
+        let mut req_id = req.clone();
+        req_id.requester.pid += 1;
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req_id, Some("sess-1"), &payload)
+        );
+
+        // Capability change
+        let mut req_cap = req.clone();
+        req_cap.operation = OperationType::HttpPost;
+        assert_ne!(
+            base,
+            ApprovalManager::compute_request_fingerprint_v3(&req_cap, Some("sess-1"), &payload)
+        );
+    }
+
+    #[test]
+    fn test_v3_fingerprint_field_boundary_ambiguity_resistance() {
+        let (req, _) = sample_issue_req_and_payload();
+        let a = GitHubCreateIssuePayload {
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            title: "ab".to_string(),
+            body: "c".to_string(),
+        };
+        let b = GitHubCreateIssuePayload {
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            title: "a".to_string(),
+            body: "bc".to_string(),
+        };
+        assert_ne!(a.canonical_payload_digest(), b.canonical_payload_digest());
+        assert_ne!(
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("s"), &a),
+            ApprovalManager::compute_request_fingerprint_v3(&req, Some("s"), &b)
+        );
+    }
+
+    #[test]
+    fn test_github_create_issue_payload_validation_limits() {
+        let (_, mut payload) = sample_issue_req_and_payload();
+        assert!(payload.validate().is_ok());
+
+        // Path traversal / delimiter injection rejected
+        payload.owner = "../evil".to_string();
+        assert!(payload.validate().is_err());
+        payload.owner = "org".to_string();
+        payload.repo = "repo?extra=1".to_string();
+        assert!(payload.validate().is_err());
+        payload.repo = "repo".to_string();
+
+        // Title limits (empty, 256 allowed, 257 rejected)
+        payload.title = "   ".to_string();
+        assert!(payload.validate().is_err());
+        payload.title = "a".repeat(MAX_GITHUB_ISSUE_TITLE_CHARS);
+        assert!(payload.validate().is_ok());
+        payload.title = "a".repeat(MAX_GITHUB_ISSUE_TITLE_CHARS + 1);
+        assert!(payload.validate().is_err());
+        payload.title = "valid title".to_string();
+
+        // Body limits (64 KiB allowed, 64 KiB + 1 rejected)
+        payload.body = "x".repeat(MAX_GITHUB_ISSUE_BODY_BYTES);
+        assert!(payload.validate().is_ok());
+        payload.body = "x".repeat(MAX_GITHUB_ISSUE_BODY_BYTES + 1);
+        assert!(payload.validate().is_err());
+    }
+
+    #[test]
+    fn test_v3_payload_approval_single_use_and_swap_rejection() {
+        let _env_guard = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("sg_v3_approval_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prev_dir = std::env::var("SECRETGUARD_DIR").ok();
+        let prev_key = std::env::var("SECRETGUARD_KEY").ok();
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        std::env::set_var("SECRETGUARD_KEY", "test-approval-signing-key-v3");
+
+        let mgr = ApprovalManager::default();
+        let (req, payload) = sample_issue_req_and_payload();
+        let challenge = mgr
+            .issue_payload_challenge(&req, Some("sess-1"), &payload, Some(60))
+            .expect("issue payload challenge");
+        assert!(!challenge.prompt.contains("GITHUB_TOKEN="));
+        assert!(challenge.prompt.contains("github:create_issue"));
+        assert!(challenge.prompt.contains("payload_sha256="));
+
+        let token = mgr
+            .approve_challenge(&challenge)
+            .expect("approve challenge");
+
+        // Swapped payload must be rejected WITHOUT consuming the valid nonce
+        let mut swapped = payload.clone();
+        swapped.body = "malicious replacement".to_string();
+        let err = mgr
+            .consume_payload_approval(&req, Some("sess-1"), &swapped, &token)
+            .expect_err("swapped payload must fail");
+        assert!(err.contains("does not match"));
+
+        // Exact payload succeeds once
+        mgr.consume_payload_approval(&req, Some("sess-1"), &payload, &token)
+            .expect("exact payload should succeed once");
+
+        // Replay must fail
+        let replay_err = mgr
+            .consume_payload_approval(&req, Some("sess-1"), &payload, &token)
+            .expect_err("replay must fail");
+        assert!(replay_err.contains("replay"));
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_KEY", v),
+            None => std::env::remove_var("SECRETGUARD_KEY"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slice1_1_request_payload_consistency_rejects_mismatches() {
+        let mgr = ApprovalManager::default();
+        let (req, payload) = sample_issue_req_and_payload();
+        let token = ApprovalToken {
+            nonce: "00".repeat(16),
+            request_fingerprint: "00".repeat(32),
+            expires_at_epoch_secs: ApprovalManager::now_secs().saturating_add(60),
+            signature: "00".repeat(32),
+        };
+
+        // Operation mismatch
+        let mut bad_op = req.clone();
+        bad_op.operation = OperationType::HttpPost;
+        assert!(mgr
+            .issue_payload_challenge(&bad_op, Some("s"), &payload, Some(60))
+            .is_err());
+        assert!(mgr
+            .consume_payload_approval(&bad_op, Some("s"), &payload, &token)
+            .is_err());
+
+        // Endpoint mismatch
+        let mut bad_url = req.clone();
+        bad_url.target_resource = "https://api.github.com/repos/other/repo/issues".to_string();
+        assert!(mgr
+            .issue_payload_challenge(&bad_url, Some("s"), &payload, Some(60))
+            .is_err());
+        assert!(mgr
+            .consume_payload_approval(&bad_url, Some("s"), &payload, &token)
+            .is_err());
+
+        // Repository mismatch
+        let mut bad_repo = req.clone();
+        bad_repo.repository = Some("other/repo".to_string());
+        assert!(mgr
+            .issue_payload_challenge(&bad_repo, Some("s"), &payload, Some(60))
+            .is_err());
+        assert!(mgr
+            .consume_payload_approval(&bad_repo, Some("s"), &payload, &token)
+            .is_err());
+
+        // Missing repository
+        let mut missing_repo = req;
+        missing_repo.repository = None;
+        assert!(mgr
+            .issue_payload_challenge(&missing_repo, Some("s"), &payload, Some(60))
+            .is_err());
+        assert!(mgr
+            .consume_payload_approval(&missing_repo, Some("s"), &payload, &token)
+            .is_err());
+    }
+
+    #[test]
+    fn test_slice1_1_title_rejects_control_chars_body_preserves_markdown() {
+        let (_, mut payload) = sample_issue_req_and_payload();
+        for bad_title in [
+            "bad\ntitle",
+            "bad\rtitle",
+            "bad\0title",
+            "bad\x1b[31mtitle",
+            "bad\u{0085}title",
+            "bad\u{009b}title",
+        ] {
+            payload.title = bad_title.to_string();
+            assert!(
+                payload.validate().is_err(),
+                "Expected control char in title to be rejected: {:?}",
+                bad_title
+            );
+        }
+
+        // Legitimate Markdown formatting in body must remain allowed
+        payload.title = "Valid markdown issue".to_string();
+        payload.body =
+            "# Heading\n\n- item 1\r\n\t- indented\n```rust\nfn main() {}\n```".to_string();
+        assert!(payload.validate().is_ok());
+    }
+
+    #[test]
+    fn test_slice1_1_authenticated_session_contract_and_no_allow_raw() {
+        let _env_guard = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("sg_slice1_1_auth_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prev_dir = std::env::var("SECRETGUARD_DIR").ok();
+        let prev_key = std::env::var("SECRETGUARD_KEY").ok();
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        std::env::set_var("SECRETGUARD_KEY", "test-approval-signing-key-slice1-1");
+
+        let (req, payload) = sample_issue_req_and_payload();
+        let session_mgr = crate::agent_session::AgentSessionManager::default();
+        let agent_ident =
+            crate::agent_session::AgentIdentity::from_identity_context(&req.requester);
+        let session = session_mgr
+            .create_session(agent_ident.clone(), temp_dir.clone())
+            .expect("create session");
+        let other_session = session_mgr
+            .create_session(agent_ident, temp_dir.clone())
+            .expect("create other session");
+        let val_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid),
+            verify_live_process: false,
+            ..Default::default()
+        };
+
+        let approval_mgr = ApprovalManager::default();
+
+        // Missing or unknown session fails closed
+        assert!(approval_mgr
+            .issue_authenticated_payload_challenge(
+                &session_mgr,
+                None,
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .is_err());
+        assert!(approval_mgr
+            .issue_authenticated_payload_challenge(
+                &session_mgr,
+                Some("sess_forged_unknown"),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .is_err());
+
+        // Valid session issues challenge; substituted valid session fails consumption
+        let challenge = approval_mgr
+            .issue_authenticated_payload_challenge(
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .expect("issue authenticated challenge");
+        let token = approval_mgr
+            .approve_challenge(&challenge)
+            .expect("approve challenge");
+
+        let swap_sess_err = approval_mgr
+            .consume_authenticated_payload_approval(
+                &session_mgr,
+                Some(other_session.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token,
+            )
+            .expect_err("substituted session must fail");
+        assert!(swap_sess_err.contains("does not match"));
+
+        // Exact authenticated session succeeds once
+        approval_mgr
+            .consume_authenticated_payload_approval(
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token,
+            )
+            .expect("exact authenticated session succeeds");
+
+        // Secretless contract rejects AllowRaw even for HumanInteractive / Tier3Privileged callers
+        assert!(SecurityBroker::enforce_secretless_create_issue_decision(
+            AuthorizationDecision::AllowDelegated
+        )
+        .is_ok());
+        assert!(SecurityBroker::enforce_secretless_create_issue_decision(
+            AuthorizationDecision::AllowRaw
+        )
+        .is_err());
+        assert!(SecurityBroker::enforce_secretless_create_issue_decision(
+            AuthorizationDecision::RequireHumanApproval {
+                prompt: "approve?".to_string(),
+                risk_level: "MEDIUM".to_string(),
+            }
+        )
+        .is_err());
+        assert!(SecurityBroker::enforce_secretless_create_issue_decision(
+            AuthorizationDecision::Deny {
+                reason: "denied".to_string(),
+            }
+        )
+        .is_err());
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_KEY", v),
+            None => std::env::remove_var("SECRETGUARD_KEY"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slice1_2_session_binding_digest_is_full_256_bit_and_distinct_from_display_tag() {
+        let digest = ApprovalManager::compute_session_binding_digest("sess_abc123");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(
+            digest,
+            crate::agent_session::fingerprint_session_id("sess_abc123")
+        );
+        assert_eq!(
+            digest,
+            ApprovalManager::compute_session_binding_digest("sess_abc123")
+        );
+        assert_ne!(
+            digest,
+            ApprovalManager::compute_session_binding_digest("sess_abc124")
+        );
+    }
+
+    #[test]
+    fn test_slice1_2_peer_pid_substitution_and_missing_peer_pid_fail_closed() {
+        let (req, _) = sample_issue_req_and_payload();
+        let temp_dir = std::env::temp_dir().join(format!("sg_slice1_2_pid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let session_mgr = crate::agent_session::AgentSessionManager::default();
+        let agent_ident =
+            crate::agent_session::AgentIdentity::from_identity_context(&req.requester);
+        let session = session_mgr
+            .create_session(agent_ident, temp_dir.clone())
+            .expect("create session");
+
+        // Missing kernel-verified observed_peer_pid must fail closed
+        let missing_pid_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: None,
+            verify_live_process: false,
+            ..Default::default()
+        };
+        let err = ApprovalManager::authenticate_session_fingerprint(
+            &session_mgr,
+            Some(session.session_id()),
+            &req,
+            &missing_pid_ctx,
+        )
+        .expect_err("missing observed_peer_pid must fail closed");
+        assert!(err.contains("observed_peer_pid"));
+
+        // Substituted peer PID (differs from req.requester.pid) must fail closed and NEVER be overwritten
+        let spoof_pid_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid.wrapping_add(1)),
+            verify_live_process: false,
+            ..Default::default()
+        };
+        let err = ApprovalManager::authenticate_session_fingerprint(
+            &session_mgr,
+            Some(session.session_id()),
+            &req,
+            &spoof_pid_ctx,
+        )
+        .expect_err("mismatched observed_peer_pid must fail closed");
+        assert!(err.contains("does not match requester PID"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slice1_2_binary_hash_mismatch_and_production_attestation_fail_closed() {
+        let (mut req, _) = sample_issue_req_and_payload();
+        req.requester.binary_hash = Some("aa".repeat(32));
+        let temp_dir =
+            std::env::temp_dir().join(format!("sg_slice1_2_hash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let session_mgr = crate::agent_session::AgentSessionManager::default();
+        let mut agent_ident =
+            crate::agent_session::AgentIdentity::from_identity_context(&req.requester);
+        agent_ident.binary_hash = Some("aa".repeat(32));
+        let session = session_mgr
+            .create_session(agent_ident, temp_dir.clone())
+            .expect("create session");
+
+        // Mismatch between observed_binary_hash and req.requester.binary_hash
+        let obs_vs_req_mismatch = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid),
+            observed_binary_hash: Some("bb".repeat(32)),
+            verify_live_process: false,
+            ..Default::default()
+        };
+        let err = ApprovalManager::authenticate_session_fingerprint(
+            &session_mgr,
+            Some(session.session_id()),
+            &req,
+            &obs_vs_req_mismatch,
+        )
+        .expect_err("observed vs requester hash mismatch must fail");
+        assert!(err.contains("binary hash"));
+
+        // Mismatch against stored session identity hash
+        let mut req_wrong_hash = req.clone();
+        req_wrong_hash.requester.binary_hash = Some("cc".repeat(32));
+        let stored_mismatch_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid),
+            observed_binary_hash: Some("cc".repeat(32)),
+            verify_live_process: false,
+            ..Default::default()
+        };
+        assert!(ApprovalManager::authenticate_session_fingerprint(
+            &session_mgr,
+            Some(session.session_id()),
+            &req_wrong_hash,
+            &stored_mismatch_ctx,
+        )
+        .is_err());
+
+        // Production attestation rejects missing verify_live_process or missing binary hash
+        let valid_dev_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid),
+            observed_binary_hash: Some("aa".repeat(32)),
+            verify_live_process: false,
+            ..Default::default()
+        };
+        assert!(
+            ApprovalManager::authenticate_session_fingerprint_with_policy(
+                &session_mgr,
+                Some(session.session_id()),
+                &req,
+                &valid_dev_ctx,
+                true,
+            )
+            .is_err()
+        );
+
+        let missing_hash_prod_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid),
+            observed_binary_hash: None,
+            verify_live_process: true,
+            ..Default::default()
+        };
+        assert!(
+            ApprovalManager::authenticate_session_fingerprint_with_policy(
+                &session_mgr,
+                Some(session.session_id()),
+                &req,
+                &missing_hash_prod_ctx,
+                true,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slice1_2_revoked_and_expired_sessions_and_cross_session_replay_preserves_nonce() {
+        let _env_guard = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("sg_slice1_2_lifecycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prev_dir = std::env::var("SECRETGUARD_DIR").ok();
+        let prev_key = std::env::var("SECRETGUARD_KEY").ok();
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        std::env::set_var("SECRETGUARD_KEY", "test-approval-signing-key-slice1-2");
+
+        let (req, payload) = sample_issue_req_and_payload();
+        let agent_ident =
+            crate::agent_session::AgentIdentity::from_identity_context(&req.requester);
+        let val_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(req.requester.pid),
+            verify_live_process: false,
+            ..Default::default()
+        };
+        let approval_mgr = ApprovalManager::default();
+
+        // 1. Cross-session replay: session B cannot consume session A's token AND does NOT burn A's nonce
+        let session_mgr = crate::agent_session::AgentSessionManager::default();
+        let sess_a = session_mgr
+            .create_session(agent_ident.clone(), temp_dir.clone())
+            .expect("create session A");
+        let sess_b = session_mgr
+            .create_session(agent_ident.clone(), temp_dir.clone())
+            .expect("create session B");
+        let challenge_a = approval_mgr
+            .issue_authenticated_payload_challenge(
+                &session_mgr,
+                Some(sess_a.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .expect("issue challenge A");
+        let token_a = approval_mgr
+            .approve_challenge(&challenge_a)
+            .expect("approve challenge A");
+
+        let err_b = approval_mgr
+            .consume_authenticated_payload_approval(
+                &session_mgr,
+                Some(sess_b.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token_a,
+            )
+            .expect_err("session B must not consume session A's approval");
+        assert!(err_b.contains("does not match"));
+
+        // Nonce was NOT burned by session B's rejected attempt, so session A succeeds once
+        approval_mgr
+            .consume_authenticated_payload_approval(
+                &session_mgr,
+                Some(sess_a.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token_a,
+            )
+            .expect("session A must still be able to consume its own unused approval");
+
+        // Second use by session A fails as replay
+        assert!(approval_mgr
+            .consume_authenticated_payload_approval(
+                &session_mgr,
+                Some(sess_a.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token_a,
+            )
+            .is_err());
+
+        // 2. Revoked session fails closed on BOTH challenge issuance and approval consumption
+        let sess_r = session_mgr
+            .create_session(agent_ident.clone(), temp_dir.clone())
+            .expect("create session R");
+        let challenge_r = approval_mgr
+            .issue_authenticated_payload_challenge(
+                &session_mgr,
+                Some(sess_r.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .expect("issue challenge R");
+        let token_r = approval_mgr
+            .approve_challenge(&challenge_r)
+            .expect("approve challenge R");
+        let _ = session_mgr.revoke_session(sess_r.session_id(), "test revocation");
+        assert!(approval_mgr
+            .issue_authenticated_payload_challenge(
+                &session_mgr,
+                Some(sess_r.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .is_err());
+        assert!(approval_mgr
+            .consume_authenticated_payload_approval(
+                &session_mgr,
+                Some(sess_r.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token_r,
+            )
+            .is_err());
+
+        // 3. Expired session fails closed on BOTH challenge issuance and approval consumption
+        let short_limits = crate::agent_session::SessionLimits {
+            max_lifetime: std::time::Duration::from_millis(10),
+            idle_ttl: std::time::Duration::from_millis(10),
+            ..Default::default()
+        };
+        let exp_mgr = crate::agent_session::AgentSessionManager::new(short_limits);
+        let sess_e = exp_mgr
+            .create_session(agent_ident, temp_dir.clone())
+            .expect("create expiring session");
+        let challenge_e = approval_mgr
+            .issue_authenticated_payload_challenge(
+                &exp_mgr,
+                Some(sess_e.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .expect("issue challenge E");
+        let token_e = approval_mgr
+            .approve_challenge(&challenge_e)
+            .expect("approve challenge E");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(approval_mgr
+            .issue_authenticated_payload_challenge(
+                &exp_mgr,
+                Some(sess_e.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                Some(60),
+            )
+            .is_err());
+        assert!(approval_mgr
+            .consume_authenticated_payload_approval(
+                &exp_mgr,
+                Some(sess_e.session_id()),
+                &val_ctx,
+                &req,
+                &payload,
+                &token_e,
+            )
+            .is_err());
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_KEY", v),
+            None => std::env::remove_var("SECRETGUARD_KEY"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn setup_slice2_live_agent() -> (
+        IdentityContext,
+        crate::agent_session::AgentSessionManager,
+        crate::agent_session::AgentSession,
+        crate::agent_session::SessionValidationContext,
+        std::path::PathBuf,
+    ) {
+        let temp_dir = std::env::temp_dir().join(format!("sg_slice2_exec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let my_pid = std::process::id();
+        let mut caller = IdentityContext::from_pid(my_pid).expect("real current process identity");
+        caller.requester_type = RequesterType::AutonomousAgent;
+        caller.trust_tier = crate::identity::TrustTier::Tier1Restricted;
+        caller.git_repo = Some("org/repo".to_string());
+        if caller.binary_hash.is_none() {
+            caller.binary_hash = Some("aa".repeat(32));
+        }
+
+        let agent_ident = crate::agent_session::AgentIdentity::from_identity_context(&caller);
+        let session_mgr = crate::agent_session::AgentSessionManager::default();
+        let session = session_mgr
+            .create_session(agent_ident, temp_dir.clone())
+            .expect("create live session");
+        let val_ctx = crate::agent_session::SessionValidationContext {
+            observed_peer_pid: Some(caller.pid),
+            observed_binary_hash: caller.binary_hash.clone(),
+            verify_live_process: true,
+            ..Default::default()
+        };
+        (caller, session_mgr, session, val_ctx, temp_dir)
+    }
+
+    #[test]
+    fn test_slice2_end_to_end_secretless_projection_scrub_and_replay() {
+        let _env_guard = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (caller, session_mgr, session, val_ctx, temp_dir) = setup_slice2_live_agent();
+        let prev_dir = std::env::var("SECRETGUARD_DIR").ok();
+        let prev_key = std::env::var("SECRETGUARD_KEY").ok();
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        std::env::set_var("SECRETGUARD_KEY", "test-slice2-signing-key");
+
+        let payload = GitHubCreateIssuePayload {
+            owner: "Org".to_string(),
+            repo: "Repo".to_string(),
+            title: "Track broker hardening".to_string(),
+            body: "No secrets here.\n- Step 1\n- Step 2".to_string(),
+        };
+        let url = payload.canonical_endpoint_url().expect("canonical url");
+        let mut req = OperationRequest::new(
+            caller.clone(),
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            &url,
+        );
+        req.repository = Some(payload.canonical_repository());
+
+        let broker = SecurityBroker::try_new().expect("init broker");
+        let session_fp = ApprovalManager::authenticate_session_fingerprint_with_policy(
+            &session_mgr,
+            Some(session.session_id()),
+            &req,
+            &val_ctx,
+            true,
+        )
+        .expect("production session auth");
+        let challenge = broker
+            .approval_manager
+            .issue_payload_challenge(&req, Some(&session_fp), &payload, Some(60))
+            .expect("issue challenge");
+        let token = broker
+            .approval_manager
+            .approve_challenge(&challenge)
+            .expect("approve challenge");
+
+        let fake_secret = format!("sg_mock_{}", "0".repeat(20));
+        let fake_secret = fake_secret.as_str();
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let resp = broker
+            .execute_github_create_issue_inner(
+                caller.clone(),
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                "GITHUB_TOKEN",
+                &payload,
+                Some(&token),
+                Some(fake_secret),
+                |dest_url, secret, body| {
+                    called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(dest_url, "https://api.github.com/repos/org/repo/issues");
+                    assert_eq!(secret, fake_secret);
+                    let parsed_body: serde_json::Value =
+                        serde_json::from_slice(body).expect("valid json body");
+                    assert_eq!(parsed_body["title"], "Track broker hardening");
+                    assert!(parsed_body.get("labels").is_none());
+                    assert!(parsed_body.get("assignees").is_none());
+                    let api_json = serde_json::json!({
+                        "number": 42,
+                        "html_url": "https://github.com/org/repo/issues/42",
+                        "state": "open",
+                        "echo": fake_secret,
+                        "extra_unprojected_field": "drop_me"
+                    });
+                    Ok((201, serde_json::to_vec(&api_json).unwrap()))
+                },
+            )
+            .expect("approved secretless create_issue succeeds");
+
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(resp.status_code, 201);
+        assert_eq!(resp.issue_number, 42);
+        assert_eq!(resp.html_url, "https://github.com/org/repo/issues/42");
+        assert_eq!(resp.state, "open");
+        assert!(resp.scrubbed_tokens_count >= 1);
+        assert!(resp.audit_sequence >= 1);
+        assert!(resp.outcome_audit_sequence > resp.audit_sequence);
+
+        // Verify post-execution outcome record in hash-chained ledger contains no raw secret
+        let ledger = AuditLedger::load(None).expect("load ledger");
+        ledger
+            .verify_integrity()
+            .expect("ledger chain must remain valid");
+        let outcome_rec = ledger
+            .records
+            .iter()
+            .find(|r| r.sequence_number == resp.outcome_audit_sequence)
+            .expect("outcome record present");
+        assert!(outcome_rec.decision.starts_with("EXECUTION_OUTCOME:"));
+        assert!(outcome_rec
+            .decision
+            .contains(&format!("pre_seq={}", resp.audit_sequence)));
+        assert!(outcome_rec.decision.contains("outcome=succeeded"));
+        assert!(outcome_rec.decision.contains("status=201"));
+        assert!(outcome_rec.decision.contains("issue=42"));
+        assert!(outcome_rec
+            .decision
+            .contains(&payload.canonical_payload_digest()));
+        assert!(!outcome_rec.decision.contains(fake_secret));
+
+        // Replay must fail closed without invoking transport
+        let replay_called = std::sync::atomic::AtomicBool::new(false);
+        assert!(broker
+            .execute_github_create_issue_inner(
+                caller,
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                "GITHUB_TOKEN",
+                &payload,
+                Some(&token),
+                Some(fake_secret),
+                |_, _, _| {
+                    replay_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok((201, b"{}".to_vec()))
+                },
+            )
+            .is_err());
+        assert!(!replay_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_KEY", v),
+            None => std::env::remove_var("SECRETGUARD_KEY"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slice2_blocks_outbound_secrets_missing_attestation_and_oversized_response() {
+        let _env_guard = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (caller, session_mgr, session, val_ctx, temp_dir) = setup_slice2_live_agent();
+        let prev_dir = std::env::var("SECRETGUARD_DIR").ok();
+        let prev_key = std::env::var("SECRETGUARD_KEY").ok();
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        std::env::set_var("SECRETGUARD_KEY", "test-slice2-blocks-key");
+
+        let broker = SecurityBroker::try_new().expect("init broker");
+        let transport_called = std::sync::atomic::AtomicBool::new(false);
+
+        // 1. Outbound secret in body is BLOCKED (never silently redacted)
+        let synthetic_tail: String = (0u8..36)
+            .map(|i| {
+                let mut pool = Vec::with_capacity(62);
+                pool.extend(b'0'..=b'9');
+                pool.extend(b'A'..=b'Z');
+                pool.extend(b'a'..=b'z');
+                pool[(i as usize * 7) % pool.len()] as char
+            })
+            .collect();
+        let synthetic_ghp = format!("{}{}", "ghp_", synthetic_tail);
+        let secret_payload = GitHubCreateIssuePayload {
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            title: "Benign title".to_string(),
+            body: format!("Oops leaked {}", synthetic_ghp),
+        };
+        let err = broker
+            .execute_github_create_issue_inner(
+                caller.clone(),
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                "GITHUB_TOKEN",
+                &secret_payload,
+                None,
+                Some("dummy"),
+                |_, _, _| {
+                    transport_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok((201, b"{}".to_vec()))
+                },
+            )
+            .expect_err("outbound secret in body must be blocked");
+        assert!(err.contains("Detected secret material"));
+        assert!(!transport_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Non-production validation context (verify_live_process = false) is always rejected
+        let mut dev_ctx = val_ctx.clone();
+        dev_ctx.verify_live_process = false;
+        let clean_payload = GitHubCreateIssuePayload {
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            title: "Clean title".to_string(),
+            body: "Clean body".to_string(),
+        };
+        let err = broker
+            .execute_github_create_issue_inner(
+                caller.clone(),
+                &session_mgr,
+                Some(session.session_id()),
+                &dev_ctx,
+                "GITHUB_TOKEN",
+                &clean_payload,
+                None,
+                Some("dummy"),
+                |_, _, _| {
+                    transport_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok((201, b"{}".to_vec()))
+                },
+            )
+            .expect_err("executor must enforce verify_live_process = true");
+        assert!(err.contains("verify_live_process"));
+        assert!(!transport_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 3. Oversized (> 256 KiB) response fails closed
+        let url = clean_payload.canonical_endpoint_url().unwrap();
+        let mut req = OperationRequest::new(
+            caller.clone(),
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            &url,
+        );
+        req.repository = Some(clean_payload.canonical_repository());
+        let session_fp = ApprovalManager::authenticate_session_fingerprint_with_policy(
+            &session_mgr,
+            Some(session.session_id()),
+            &req,
+            &val_ctx,
+            true,
+        )
+        .unwrap();
+        let challenge = broker
+            .approval_manager
+            .issue_payload_challenge(&req, Some(&session_fp), &clean_payload, Some(60))
+            .unwrap();
+        let token = broker
+            .approval_manager
+            .approve_challenge(&challenge)
+            .unwrap();
+        let oversized = vec![b'x'; MAX_GITHUB_ISSUE_RESPONSE_BYTES + 1];
+        let err = broker
+            .execute_github_create_issue_inner(
+                caller.clone(),
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                "GITHUB_TOKEN",
+                &clean_payload,
+                Some(&token),
+                Some("dummy_secret_val"),
+                |_, _, _| Ok((201, oversized)),
+            )
+            .expect_err("oversized response must fail closed");
+        assert!(err.contains("exceeded"));
+
+        // 4. Temp config guard deletes file on drop
+        let cfg_path = {
+            let guard = ZeroizingTempConfigFile::create(b"header = \"Authorization: token x\"\n")
+                .expect("create temp config");
+            assert!(guard.path().exists());
+            guard.path().to_path_buf()
+        };
+        assert!(!cfg_path.exists());
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_KEY", v),
+            None => std::env::remove_var("SECRETGUARD_KEY"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slice3_outcome_audit_failure_after_remote_success_is_explicit_and_no_retry() {
+        let _env_guard = crate::vault::TERMINAL_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (caller, session_mgr, session, val_ctx, temp_dir) = setup_slice2_live_agent();
+        let prev_dir = std::env::var("SECRETGUARD_DIR").ok();
+        let prev_key = std::env::var("SECRETGUARD_KEY").ok();
+        std::env::set_var("SECRETGUARD_DIR", &temp_dir);
+        std::env::set_var("SECRETGUARD_KEY", "test-slice3-audit-fail-key");
+
+        let payload = GitHubCreateIssuePayload {
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            title: "Audit failure test".to_string(),
+            body: "Checking explicit post-execution audit failure state.".to_string(),
+        };
+        let url = payload.canonical_endpoint_url().unwrap();
+        let mut req = OperationRequest::new(
+            caller.clone(),
+            "GITHUB_TOKEN",
+            OperationType::GitHubCreateIssue,
+            &url,
+        );
+        req.repository = Some(payload.canonical_repository());
+
+        let broker = SecurityBroker::try_new().expect("init broker");
+        let session_fp = ApprovalManager::authenticate_session_fingerprint_with_policy(
+            &session_mgr,
+            Some(session.session_id()),
+            &req,
+            &val_ctx,
+            true,
+        )
+        .unwrap();
+        let challenge = broker
+            .approval_manager
+            .issue_payload_challenge(&req, Some(&session_fp), &payload, Some(60))
+            .unwrap();
+        let token = broker
+            .approval_manager
+            .approve_challenge(&challenge)
+            .unwrap();
+
+        let dispatch_count = std::sync::atomic::AtomicUsize::new(0);
+        let err = broker
+            .execute_github_create_issue_inner(
+                caller,
+                &session_mgr,
+                Some(session.session_id()),
+                &val_ctx,
+                "GITHUB_TOKEN",
+                &payload,
+                Some(&token),
+                Some("dummy_secret_val"),
+                |_, _, _| {
+                    dispatch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Corrupt audit ledger file after remote 2xx succeeds so outcome append fails
+                    let audit_path = AuditLedger::get_default_path();
+                    let _ = std::fs::write(&audit_path, b"corrupted_json_not_a_ledger");
+                    let ok_json = serde_json::json!({
+                        "number": 99,
+                        "html_url": "https://github.com/org/repo/issues/99",
+                        "state": "open"
+                    });
+                    Ok((201, serde_json::to_vec(&ok_json).unwrap()))
+                },
+            )
+            .expect_err("outcome audit failure must not report full success");
+
+        assert!(err.contains("OUTCOME_AUDIT_FAILED"));
+        assert!(err.contains("may have already succeeded"));
+        assert_eq!(dispatch_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SECRETGUARD_DIR", v),
+            None => std::env::remove_var("SECRETGUARD_DIR"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("SECRETGUARD_KEY", v),
+            None => std::env::remove_var("SECRETGUARD_KEY"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
