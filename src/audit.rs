@@ -144,6 +144,79 @@ pub fn clear_test_audit_key() {
 }
 
 /// Immutable, hash-chained record representing a security authorization event
+/// Structured, non-secret post-execution outcome metadata for delegated broker operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionOutcomeRecord {
+    pub pre_execution_sequence: u64,
+    pub payload_sha256: String,
+    pub http_status: Option<u16>,
+    pub issue_number: Option<u64>,
+    pub html_url: Option<String>,
+    pub scrubbed_tokens_count: usize,
+    pub succeeded: bool,
+    pub error_class: Option<String>,
+}
+
+impl ExecutionOutcomeRecord {
+    fn format_sanitized_summary(&self, engine: &crate::SecretGuardEngine) -> String {
+        let safe_url = self
+            .html_url
+            .as_deref()
+            .map(|u| {
+                let cleaned: String = u.chars().filter(|c| !c.is_control()).take(256).collect();
+                engine.scan_and_sanitize(&cleaned).sanitized_text
+            })
+            .unwrap_or_else(|| "none".to_string());
+        let safe_err = self
+            .error_class
+            .as_deref()
+            .map(|e| {
+                let cleaned: String = e
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .take(64)
+                    .collect();
+                if cleaned.is_empty() {
+                    "unknown_error".to_string()
+                } else {
+                    cleaned
+                }
+            })
+            .unwrap_or_else(|| "none".to_string());
+        let safe_digest: String = self
+            .payload_sha256
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(64)
+            .collect();
+        let status_str = self
+            .http_status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let issue_str = self
+            .issue_number
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let outcome = if self.succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        };
+
+        format!(
+            "EXECUTION_OUTCOME:pre_seq={}|outcome={}|status={}|issue={}|url={}|payload_sha256={}|scrubbed={}|err={}",
+            self.pre_execution_sequence,
+            outcome,
+            status_str,
+            issue_str,
+            safe_url,
+            safe_digest,
+            self.scrubbed_tokens_count,
+            safe_err
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditRecord {
     pub sequence_number: u64,
@@ -918,6 +991,95 @@ impl AuditLedger {
         let mut ledger = Self::load_locked(&path)?;
         let rec = ledger
             .record_decision(req, decision)
+            .map_err(|e| e.to_string())?
+            .clone();
+        ledger.save_locked(&path).map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    /// Records a sanitized post-execution outcome into the in-memory hash-chained ledger.
+    pub fn record_execution_outcome(
+        &mut self,
+        req: &OperationRequest,
+        outcome: &ExecutionOutcomeRecord,
+    ) -> Result<&AuditRecord, std::io::Error> {
+        let seq = (self.records.len() as u64) + 1;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let prev_hash = self
+            .records
+            .last()
+            .map(|r| r.record_hash.clone())
+            .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
+
+        let engine = crate::SecretGuardEngine::new();
+        let sanitized_requester = engine
+            .scan_and_sanitize(&req.requester.executable_name)
+            .sanitized_text;
+        let sanitized_cred = engine
+            .scan_and_sanitize(&req.credential_name)
+            .sanitized_text;
+        let sanitized_op = engine
+            .scan_and_sanitize(req.operation.as_str())
+            .sanitized_text;
+        let diag_target = req.safe_diagnostic_resource();
+        let sanitized_target = sanitize_audit_target(&diag_target);
+        let outcome_str = outcome.format_sanitized_summary(&engine);
+        let sanitized_decision = engine.scan_and_sanitize(&outcome_str).sanitized_text;
+
+        let hash = AuditRecord::compute_hash(
+            seq,
+            timestamp,
+            req.requester.pid,
+            &sanitized_requester,
+            req.requester.requester_type,
+            &sanitized_cred,
+            &sanitized_op,
+            &sanitized_target,
+            &sanitized_decision,
+            &prev_hash,
+        )?;
+
+        let record = AuditRecord {
+            sequence_number: seq,
+            timestamp_epoch_secs: timestamp,
+            requester_pid: req.requester.pid,
+            requester_name: sanitized_requester,
+            requester_type: req.requester.requester_type,
+            credential_name: sanitized_cred,
+            operation: sanitized_op,
+            target_resource: sanitized_target,
+            decision: sanitized_decision,
+            prev_record_hash: prev_hash,
+            record_hash: hash,
+        };
+        self.records.push(record);
+        self.records
+            .last()
+            .ok_or_else(|| std::io::Error::other("Audit record insertion failed"))
+    }
+
+    /// Appends a sanitized post-execution outcome atomically under the in-process + kernel lock.
+    pub fn append_execution_outcome_atomic(
+        req: &OperationRequest,
+        outcome: &ExecutionOutcomeRecord,
+        custom_path: Option<&Path>,
+    ) -> Result<AuditRecord, String> {
+        let _inproc = lock_inproc_audit();
+
+        let path = custom_path
+            .map(PathBuf::from)
+            .unwrap_or_else(Self::get_default_path);
+        let path = crate::vault::resolve_canonical_security_path(&path).unwrap_or(path);
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let _kernel_lock = AuditKernelLock::acquire_exclusive(parent)?;
+
+        let mut ledger = Self::load_locked(&path)?;
+        let rec = ledger
+            .record_execution_outcome(req, outcome)
             .map_err(|e| e.to_string())?
             .clone();
         ledger.save_locked(&path).map_err(|e| e.to_string())?;
