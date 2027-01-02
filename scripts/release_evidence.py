@@ -12,7 +12,7 @@ SBOM Format Decision (CycloneDX 1.5 JSON vs. SPDX):
   3. Broad ecosystem compatibility (GitHub Dependency Graph, Trivy, Grype, OSV-Scanner).
 
 Non-Circular Hash DAG:
-  Layer 1: 4 target archives + SBOM (`secretguard-<tag>.cdx.json`)
+  Layer 1: 6 target archives + SBOM (`secretguard-<tag>.cdx.json`)
   Layer 2: `release-manifest.json` (hashes Layer 1; explicitly excludes itself & `SHA256SUMS`)
   Layer 3: `SHA256SUMS` (hashes Layer 1 + Layer 2; explicitly excludes itself)
   Layer 4: GitHub OIDC SLSA provenance attestations over Layer 1, Layer 2, and Layer 3
@@ -34,7 +34,9 @@ EXPECTED_ARTIFACTS: tuple[tuple[str, str, str, str], ...] = (
     ("secretguard-aarch64-apple-darwin.tar.gz", "aarch64-apple-darwin", "macos", "aarch64"),
     ("secretguard-x86_64-apple-darwin.tar.gz", "x86_64-apple-darwin", "macos", "x86_64"),
     ("secretguard-x86_64-unknown-linux-gnu.tar.gz", "x86_64-unknown-linux-gnu", "linux", "x86_64"),
+    ("secretguard-aarch64-unknown-linux-gnu.tar.gz", "aarch64-unknown-linux-gnu", "linux", "aarch64"),
     ("secretguard-x86_64-pc-windows-msvc.zip", "x86_64-pc-windows-msvc", "windows", "x86_64"),
+    ("secretguard-aarch64-pc-windows-msvc.zip", "aarch64-pc-windows-msvc", "windows", "aarch64"),
 )
 
 MANIFEST_FILENAME = "release-manifest.json"
@@ -498,7 +500,7 @@ def verify_minisign_signature(file_path: str, sig_path: str, pubkey_b64: str) ->
 
 
 def expected_release_asset_set(release_tag: str, include_minisig: bool = False) -> set[str]:
-    """Return the exact expected GitHub Release asset set (11 files, or 12 with SHA256SUMS.minisig)."""
+    """Return the exact expected GitHub Release asset set (15 files, or 16 with SHA256SUMS.minisig)."""
     archives = [item[0] for item in EXPECTED_ARTIFACTS]
     sidecars = [f"{name}.sha256" for name in archives]
     items = archives + sidecars + [sbom_filename_for_tag(release_tag), MANIFEST_FILENAME, CHECKSUMS_FILENAME]
