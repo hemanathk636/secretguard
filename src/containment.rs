@@ -3611,6 +3611,57 @@ mod tests {
     #[cfg(target_os = "linux")]
     static LINUX_FD_SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Returns `true` ONLY when a user-namespace setup error is demonstrably caused by a
+    /// host kernel policy restriction (`kernel.apparmor_restrict_unprivileged_userns == 1` or
+    /// `kernel.unprivileged_userns_clone == 0`). Never masks unexpected failures or regressions
+    /// on hosts where unprivileged user namespaces are allowed.
+    #[cfg(target_os = "linux")]
+    fn is_confirmed_host_userns_restriction(test_name: &str, err: &str) -> bool {
+        let is_userns_policy_err = (err.contains("'unshare_user_ns'")
+            || err.contains("'write_setgroups'"))
+            && (err.contains("(errno 1)") || err.contains("(errno 13)"));
+
+        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let apparmor_restrict =
+            std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .ok()
+                .map(|s| s.trim().to_string());
+        let userns_clone = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            .ok()
+            .map(|s| s.trim().to_string());
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+
+        let host_policy_confirmed =
+            apparmor_restrict.as_deref() == Some("1") || userns_clone.as_deref() == Some("0");
+
+        eprintln!(
+            "Linux containment diagnostics [{}]: err={:?}, kernel={}, euid={}, egid={}, dumpable={}, apparmor_restrict_unprivileged_userns={:?}, unprivileged_userns_clone={:?}, host_policy_confirmed={}",
+            test_name,
+            err,
+            osrelease,
+            euid,
+            egid,
+            dumpable,
+            apparmor_restrict,
+            userns_clone,
+            host_policy_confirmed
+        );
+
+        if is_userns_policy_err && host_policy_confirmed {
+            eprintln!(
+                "ENV-RESTRICTED SKIP [{}]: host kernel policy restricts unprivileged user namespaces; run on a native Linux host with user namespaces permitted for full enforcement verification.",
+                test_name
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn test_linux_probe_preserves_parent_state_and_namespaces() {
@@ -4164,7 +4215,7 @@ mod tests {
             ws = ws.display(),
             sec = secret_dir.display()
         );
-        let rep = run_confined_with_network(
+        let rep = match run_confined_with_network(
             Path::new("/bin/sh"),
             &["-c", &ns_script],
             &ll_policy,
@@ -4172,8 +4223,19 @@ mod tests {
             &[],
             None,
             Some(&[("PATH", "/usr/bin:/bin")]),
-        )
-        .expect("confined netns exec");
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&base);
+                if is_confirmed_host_userns_restriction(
+                    "test_linux_netns_isolated_namespace_and_egress_blocked",
+                    &err,
+                ) {
+                    return;
+                }
+                panic!("confined netns exec: {:?}", err);
+            }
+        };
         assert_eq!(rep.exit_code, 0);
         assert!(rep.user_ns_active);
         assert!(rep.net_ns_active);
@@ -4367,7 +4429,7 @@ with open({out_path:?}, "w") as f:
             unauth_fd = unauth_sv[1],
             ws = ws.display()
         );
-        let rep = run_confined_with_network(
+        let rep = match run_confined_with_network(
             Path::new("/bin/sh"),
             &["-c", &script],
             &ll_policy,
@@ -4375,8 +4437,25 @@ with open({out_path:?}, "w") as f:
             &[broker_sv[1]],
             Some(broker_sv[1]),
             Some(&[("PATH", "/usr/bin:/bin")]),
-        )
-        .expect("broker socketpair should survive execve");
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                unsafe {
+                    libc::close(broker_sv[0]);
+                    libc::close(broker_sv[1]);
+                    libc::close(unauth_sv[0]);
+                    libc::close(unauth_sv[1]);
+                }
+                let _ = std::fs::remove_dir_all(&base);
+                if is_confirmed_host_userns_restriction(
+                    "test_linux_netns_stdio_and_broker_socket_fd_security",
+                    &err,
+                ) {
+                    return;
+                }
+                panic!("broker socketpair should survive execve: {:?}", err);
+            }
+        };
         assert_eq!(rep.exit_code, 0);
 
         // Parent's FD_CLOEXEC flag on broker_sv[1] must remain set (child cleared only its own table entry).
@@ -4917,7 +4996,7 @@ with open({out:?}, "w") as f:
             secret = secret_dir.join("key.txt").to_string_lossy(),
             out = ws.join("full_probe.txt").to_string_lossy()
         );
-        let agent_rep = run_confined_full(
+        let agent_rep = match run_confined_full(
             Path::new("/usr/bin/python3"),
             &["-c", &py_probe],
             &ll_policy,
@@ -4927,8 +5006,19 @@ with open({out:?}, "w") as f:
             &[],
             None,
             Some(&[("PATH", "/usr/bin:/bin")]),
-        )
-        .expect("AgentRuntime full containment exec");
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&base);
+                if is_confirmed_host_userns_restriction(
+                    "test_linux_full_containment_enforced_and_escape_syscalls_blocked",
+                    &err,
+                ) {
+                    return;
+                }
+                panic!("AgentRuntime full containment exec: {:?}", err);
+            }
+        };
         assert_eq!(agent_rep.exit_code, 0);
         assert_eq!(agent_rep.active_tier, ContainmentTier::Enforced);
         assert!(agent_rep.landlock_fs_active);
