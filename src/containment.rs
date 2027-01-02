@@ -2784,16 +2784,45 @@ mod linux_impl {
         })
     }
 
-    /// Shared zero-allocation `/proc/self/fd` directory walk helper using an already-opened `dfd`.
-    unsafe fn close_via_proc_fd(dfd: libc::c_int, sorted_keep_fds: &[i32]) -> Result<(), i32> {
-        #[repr(C)]
-        struct Dirent64Header {
-            _d_ino: u64,
-            _d_off: i64,
-            d_reclen: u16,
-            _d_type: u8,
-        }
+    // Linux `struct linux_dirent64` layout (unaligned in byte buffer):
+    //   0..8   u64 d_ino
+    //   8..16  i64 d_off
+    //   16..18 u16 d_reclen
+    //   18..19 u8  d_type
+    //   19..   char d_name[]  (NUL-terminated)
+    // Do NOT use `std::mem::size_of` on a `#[repr(C)]` header struct, which pads to 24 bytes
+    // and silently skips entries whose `d_reclen` is 24 (`.`, `..`, and FDs 0..9999).
+    const DIRENT64_RECLEN_OFFSET: usize = 16;
+    const DIRENT64_NAME_OFFSET: usize = 19;
 
+    /// Validates and slices one `linux_dirent64` record from `buf[pos..]`.
+    /// Pure, zero-allocation, async-signal-safe, and fail-closed (`Err(EIO)` on any malformed entry).
+    pub(super) fn parse_dirent64_record(buf: &[u8]) -> Result<(usize, &[u8]), i32> {
+        if buf.len() < DIRENT64_NAME_OFFSET + 1 {
+            return Err(libc::EIO);
+        }
+        let reclen =
+            u16::from_ne_bytes([buf[DIRENT64_RECLEN_OFFSET], buf[DIRENT64_RECLEN_OFFSET + 1]])
+                as usize;
+        if reclen < DIRENT64_NAME_OFFSET + 1 || reclen > buf.len() {
+            return Err(libc::EIO);
+        }
+        let name_bytes = &buf[DIRENT64_NAME_OFFSET..reclen];
+        let mut nul_rel = 0usize;
+        while nul_rel < name_bytes.len() && name_bytes[nul_rel] != 0 {
+            nul_rel += 1;
+        }
+        if nul_rel == name_bytes.len() {
+            return Err(libc::EIO);
+        }
+        Ok((reclen, &name_bytes[..nul_rel]))
+    }
+
+    /// Shared zero-allocation `/proc/self/fd` directory walk helper using an already-opened `dfd`.
+    pub(super) unsafe fn close_via_proc_fd(
+        dfd: libc::c_int,
+        sorted_keep_fds: &[i32],
+    ) -> Result<(), i32> {
         let mut buf = [0u8; 4096];
         loop {
             let nread = libc::syscall(
@@ -2812,21 +2841,11 @@ mod linux_impl {
             if nread == 0 {
                 break;
             }
+            let total = nread as usize;
             let mut pos = 0usize;
-            while pos < nread as usize {
-                let hdr = &*(buf.as_ptr().add(pos) as *const Dirent64Header);
-                let reclen = hdr.d_reclen as usize;
-                if reclen < std::mem::size_of::<Dirent64Header>() + 1
-                    || pos + reclen > nread as usize
-                {
-                    break;
-                }
-                let name_start = pos + std::mem::size_of::<Dirent64Header>();
-                let mut name_end = name_start;
-                while name_end < pos + reclen && buf[name_end] != 0 {
-                    name_end += 1;
-                }
-                if let Some(fd) = parse_fd_name_ascii(&buf[name_start..name_end]) {
+            while pos < total {
+                let (reclen, name) = parse_dirent64_record(&buf[pos..total])?;
+                if let Some(fd) = parse_fd_name_ascii(name) {
                     if fd > 2 && fd != dfd && !sorted_keep_fds.contains(&fd) {
                         libc::close(fd);
                     }
@@ -5286,5 +5305,136 @@ with open({out:?}, "w") as f:
         assert_eq!(parent_core_rl.rlim_cur, after_core_rl.rlim_cur);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_close_via_proc_fd_closes_unlisted_and_preserves_keep_fds() {
+        // Run inside a disposable forked child so parent descriptors are never disturbed.
+        let mut status_pipe = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(status_pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                libc::close(status_pipe[0]);
+                // Create two pipes: keep_fd survives; drop_fd must be closed by close_via_proc_fd.
+                let mut p_keep = [0 as libc::c_int; 2];
+                let mut p_drop = [0 as libc::c_int; 2];
+                if libc::pipe2(p_keep.as_mut_ptr(), libc::O_CLOEXEC) != 0
+                    || libc::pipe2(p_drop.as_mut_ptr(), libc::O_CLOEXEC) != 0
+                {
+                    libc::_exit(10);
+                }
+                let keep_fd = p_keep[0];
+                let drop_fd = p_drop[0];
+                libc::close(p_keep[1]);
+                libc::close(p_drop[1]);
+
+                let dfd = libc::open(
+                    c"/proc/self/fd".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                );
+                if dfd < 0 {
+                    libc::_exit(11);
+                }
+                let mut keep = [keep_fd, status_pipe[1]];
+                keep.sort_unstable();
+                let res = linux_impl::close_via_proc_fd(dfd, &keep);
+                let dfd_still_open = libc::fcntl(dfd, libc::F_GETFD) != -1;
+                libc::close(dfd);
+
+                let keep_still_open = libc::fcntl(keep_fd, libc::F_GETFD) != -1;
+                let drop_closed = libc::fcntl(drop_fd, libc::F_GETFD) == -1
+                    && *libc::__errno_location() == libc::EBADF;
+                let mut code: u8 = 0;
+                if res.is_err() {
+                    code |= 1;
+                }
+                if !dfd_still_open {
+                    code |= 2;
+                }
+                if !keep_still_open {
+                    code |= 4;
+                }
+                if !drop_closed {
+                    code |= 8;
+                }
+                let _ = libc::write(status_pipe[1], &code as *const u8 as *const libc::c_void, 1);
+                libc::_exit(0);
+            }
+        }
+
+        unsafe { libc::close(status_pipe[1]) };
+        let mut code: u8 = 0xff;
+        let n = loop {
+            let r =
+                unsafe { libc::read(status_pipe[0], &mut code as *mut u8 as *mut libc::c_void, 1) };
+            if r < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+                continue;
+            }
+            break r;
+        };
+        unsafe { libc::close(status_pipe[0]) };
+
+        let mut wstatus: libc::c_int = 0;
+        let wp = unsafe { libc::waitpid(pid, &mut wstatus, 0) };
+        assert_eq!(wp, pid);
+        assert!(libc::WIFEXITED(wstatus) && libc::WEXITSTATUS(wstatus) == 0);
+        assert_eq!(n, 1, "child must report bitmask");
+        assert_eq!(
+            code, 0,
+            "close_via_proc_fd failed check bitmask (1=err,2=dfd_closed,4=keep_lost,8=drop_leaked): {code:#b}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_parse_dirent64_record_rejects_malformed_and_parses_24_byte_entries() {
+        fn make_record(reclen: u16, name: &[u8]) -> Vec<u8> {
+            let mut rec = vec![0u8; 24.max(name.len() + 19)];
+            rec[16..18].copy_from_slice(&reclen.to_ne_bytes());
+            rec[19..19 + name.len()].copy_from_slice(name);
+            rec
+        }
+
+        // Valid 24-byte entries (`.`, `3`, `9999`) must parse cleanly.
+        for name in [b".".as_slice(), b"3".as_slice(), b"9999".as_slice()] {
+            let mut rec = make_record(24, name);
+            rec[19 + name.len()] = 0;
+            let (len, parsed) =
+                linux_impl::parse_dirent64_record(&rec).expect("valid 24-byte dirent64");
+            assert_eq!(len, 24);
+            assert_eq!(parsed, name);
+        }
+
+        // Truncated header (< 20 bytes).
+        assert_eq!(
+            linux_impl::parse_dirent64_record(&[0u8; 19]),
+            Err(libc::EIO)
+        );
+        // reclen == 0.
+        assert_eq!(
+            linux_impl::parse_dirent64_record(&make_record(0, b"3\0")),
+            Err(libc::EIO)
+        );
+        // reclen < 20.
+        assert_eq!(
+            linux_impl::parse_dirent64_record(&make_record(19, b"3\0")),
+            Err(libc::EIO)
+        );
+        // reclen exceeds buffer length.
+        assert_eq!(
+            linux_impl::parse_dirent64_record(&make_record(32, b"3\0")),
+            Err(libc::EIO)
+        );
+        // Missing NUL terminator within record boundary.
+        let mut no_nul = vec![b'9'; 24];
+        no_nul[16..18].copy_from_slice(&24u16.to_ne_bytes());
+        assert_eq!(linux_impl::parse_dirent64_record(&no_nul), Err(libc::EIO));
     }
 }
