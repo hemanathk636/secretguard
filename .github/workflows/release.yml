@@ -132,10 +132,20 @@ jobs:
             bin: secretguard
             archive: secretguard-x86_64-unknown-linux-gnu.tar.gz
 
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: secretguard
+            archive: secretguard-aarch64-unknown-linux-gnu.tar.gz
+
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: secretguard.exe
             archive: secretguard-x86_64-pc-windows-msvc.zip
+
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bin: secretguard.exe
+            archive: secretguard-aarch64-pc-windows-msvc.zip
 
     steps:
       - name: Checkout repository
@@ -282,10 +292,22 @@ jobs:
           name: release-x86_64-unknown-linux-gnu
           path: release-assets
 
+      - name: Download aarch64-unknown-linux-gnu artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: release-assets
+
       - name: Download x86_64-pc-windows-msvc artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-x86_64-pc-windows-msvc
+          path: release-assets
+
+      - name: Download aarch64-pc-windows-msvc artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-aarch64-pc-windows-msvc
           path: release-assets
 
       - name: Verify all artifact checksums, reproducibility parity and SLSA provenance before publishing
@@ -301,7 +323,9 @@ jobs:
             "secretguard-aarch64-apple-darwin.tar.gz"
             "secretguard-x86_64-apple-darwin.tar.gz"
             "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-aarch64-unknown-linux-gnu.tar.gz"
             "secretguard-x86_64-pc-windows-msvc.zip"
+            "secretguard-aarch64-pc-windows-msvc.zip"
           )
           for archive in "${EXPECTED_ARCHIVES[@]}"; do
             [ -f "$archive" ] && [ -f "${archive}.sha256" ]
@@ -372,8 +396,12 @@ jobs:
             release-assets/secretguard-x86_64-apple-darwin.tar.gz.sha256
             release-assets/secretguard-x86_64-unknown-linux-gnu.tar.gz
             release-assets/secretguard-x86_64-unknown-linux-gnu.tar.gz.sha256
+            release-assets/secretguard-aarch64-unknown-linux-gnu.tar.gz
+            release-assets/secretguard-aarch64-unknown-linux-gnu.tar.gz.sha256
             release-assets/secretguard-x86_64-pc-windows-msvc.zip
             release-assets/secretguard-x86_64-pc-windows-msvc.zip.sha256
+            release-assets/secretguard-aarch64-pc-windows-msvc.zip
+            release-assets/secretguard-aarch64-pc-windows-msvc.zip.sha256
             release-assets/secretguard-${{ github.ref_name }}.cdx.json
             release-assets/release-manifest.json
             release-assets/SHA256SUMS
@@ -394,7 +422,9 @@ jobs:
             "secretguard-aarch64-apple-darwin.tar.gz"
             "secretguard-x86_64-apple-darwin.tar.gz"
             "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-aarch64-unknown-linux-gnu.tar.gz"
             "secretguard-x86_64-pc-windows-msvc.zip"
+            "secretguard-aarch64-pc-windows-msvc.zip"
           )
           for archive in "${EXPECTED_ARCHIVES[@]}"; do
             [ -f "$archive" ] && [ -f "${archive}.sha256" ]
@@ -489,7 +519,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq minisign
 
-      - name: Verify draft release, offline Minisign signature, exact 12-file asset set & OIDC provenance
+      - name: Verify draft release, offline Minisign signature, exact 16-file asset set & OIDC provenance
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -511,7 +541,9 @@ jobs:
             "secretguard-aarch64-apple-darwin.tar.gz"
             "secretguard-x86_64-apple-darwin.tar.gz"
             "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-aarch64-unknown-linux-gnu.tar.gz"
             "secretguard-x86_64-pc-windows-msvc.zip"
+            "secretguard-aarch64-pc-windows-msvc.zip"
           )
           for archive in "${EXPECTED_ARCHIVES[@]}"; do
             [ -f "$archive" ] && [ -f "${archive}.sha256" ]
@@ -600,7 +632,9 @@ jobs:
             "secretguard-aarch64-apple-darwin.tar.gz"
             "secretguard-x86_64-apple-darwin.tar.gz"
             "secretguard-x86_64-unknown-linux-gnu.tar.gz"
+            "secretguard-aarch64-unknown-linux-gnu.tar.gz"
             "secretguard-x86_64-pc-windows-msvc.zip"
+            "secretguard-aarch64-pc-windows-msvc.zip"
           )
           for archive in "${EXPECTED_ARCHIVES[@]}"; do
             sha256sum -c "${archive}.sha256"

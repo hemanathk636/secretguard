@@ -326,7 +326,7 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
     def test_exact_release_asset_set_enforcement(self):
         with tempfile.TemporaryDirectory() as tmp:
             _generate_all(tmp)
-            # Add the 4 .sha256 sidecars to form the exact 11-file release set
+            # Add the 6 .sha256 sidecars to form the exact 15-file release set
             for fname, _, _, _ in re_mod.EXPECTED_ARTIFACTS:
                 digest = re_mod.sha256_file(os.path.join(tmp, fname))
                 with open(os.path.join(tmp, f"{fname}.sha256"), "w", encoding="utf-8") as f:
@@ -428,7 +428,7 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                 )
             self.assertIn("not configured", str(ctx2.exception))
 
-    def test_valid_12_file_release_and_minisign_negative_cases(self):
+    def test_valid_16_file_release_and_minisign_negative_cases(self):
         priv, key_id, pub_b64, key_id_hex = self._generate_disposable_minisign_keypair()
         with tempfile.TemporaryDirectory() as tmp:
             _generate_all(tmp)
@@ -449,7 +449,7 @@ class TestReleaseEvidenceSecurity(unittest.TestCase):
                 )
             self.assertIn("SHA256SUMS.minisig", str(ctx_missing.exception))
 
-            # Sign SHA256SUMS with disposable key -> valid 12-file release passes
+            # Sign SHA256SUMS with disposable key -> valid 16-file release passes
             self._sign_minisign_disposable(priv, key_id, sums_path, sig_path)
             with tempfile.TemporaryDirectory() as cfg_dir:
                 trust_cfg = os.path.join(cfg_dir, "trust.json")
@@ -797,6 +797,102 @@ class TestStructuredSecurityReports(unittest.TestCase):
                 re_mod.generate_security_reports(
                     out, TEST_VERSION, TEST_TAG, TEST_COMMIT, audit_json=pem_path
                 )
+
+
+class TestSixTargetArm64Contract(unittest.TestCase):
+    EXPECTED_TARGETS = (
+        ("secretguard-aarch64-apple-darwin.tar.gz", "aarch64-apple-darwin", "macos", "aarch64"),
+        ("secretguard-x86_64-apple-darwin.tar.gz", "x86_64-apple-darwin", "macos", "x86_64"),
+        ("secretguard-x86_64-unknown-linux-gnu.tar.gz", "x86_64-unknown-linux-gnu", "linux", "x86_64"),
+        ("secretguard-aarch64-unknown-linux-gnu.tar.gz", "aarch64-unknown-linux-gnu", "linux", "aarch64"),
+        ("secretguard-x86_64-pc-windows-msvc.zip", "x86_64-pc-windows-msvc", "windows", "x86_64"),
+        ("secretguard-aarch64-pc-windows-msvc.zip", "aarch64-pc-windows-msvc", "windows", "aarch64"),
+    )
+
+    def test_expected_artifacts_six_targets_exact_mapping(self):
+        self.assertEqual(len(re_mod.EXPECTED_ARTIFACTS), 6)
+        self.assertEqual(set(re_mod.EXPECTED_ARTIFACTS), set(self.EXPECTED_TARGETS))
+        # Ensure unique archive names and unique target triples.
+        self.assertEqual(len({a[0] for a in re_mod.EXPECTED_ARTIFACTS}), 6)
+        self.assertEqual(len({a[1] for a in re_mod.EXPECTED_ARTIFACTS}), 6)
+
+    def test_incomplete_four_target_and_missing_arm64_releases_rejected(self):
+        cases = (
+            ("secretguard-aarch64-unknown-linux-gnu.tar.gz",),
+            ("secretguard-aarch64-pc-windows-msvc.zip",),
+            (
+                "secretguard-aarch64-unknown-linux-gnu.tar.gz",
+                "secretguard-aarch64-pc-windows-msvc.zip",
+            ),
+        )
+        for missing_names in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                _generate_all(tmp)
+                for fname, _, _, _ in re_mod.EXPECTED_ARTIFACTS:
+                    with open(os.path.join(tmp, f"{fname}.sha256"), "w", encoding="utf-8") as f:
+                        f.write(f"{re_mod.sha256_file(os.path.join(tmp, fname))}  {fname}\n")
+                for missing_name in missing_names:
+                    os.remove(os.path.join(tmp, missing_name))
+                    os.remove(os.path.join(tmp, f"{missing_name}.sha256"))
+                with self.assertRaises(ValueError):
+                    re_mod.verify_release_evidence(
+                        tmp,
+                        TEST_VERSION,
+                        TEST_TAG,
+                        TEST_COMMIT,
+                        cargo_lock_path=REAL_CARGO_LOCK,
+                        require_exact_assets=True,
+                    )
+
+    def test_unexpected_extra_archive_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _generate_all(tmp)
+            for fname, _, _, _ in re_mod.EXPECTED_ARTIFACTS:
+                with open(os.path.join(tmp, f"{fname}.sha256"), "w", encoding="utf-8") as f:
+                    f.write(f"{re_mod.sha256_file(os.path.join(tmp, fname))}  {fname}\n")
+            with open(os.path.join(tmp, "secretguard-riscv64-unknown-linux-gnu.tar.gz"), "wb") as f:
+                f.write(b"unexpected")
+            with self.assertRaises(ValueError):
+                re_mod.verify_release_evidence(
+                    tmp,
+                    TEST_VERSION,
+                    TEST_TAG,
+                    TEST_COMMIT,
+                    cargo_lock_path=REAL_CARGO_LOCK,
+                    require_exact_assets=True,
+                )
+
+    def test_release_workflow_declares_six_targets_native_arm64_and_preserves_trust_chain(self):
+        wf_path = os.path.join(REPO_ROOT, ".github", "workflows", "release.yml")
+        with open(wf_path, "r", encoding="utf-8") as f:
+            wf = f.read()
+        self.assertIn("os: ubuntu-24.04-arm", wf)
+        self.assertIn("os: windows-11-arm", wf)
+        self.assertIn("target: aarch64-unknown-linux-gnu", wf)
+        self.assertIn("target: aarch64-pc-windows-msvc", wf)
+        self.assertIn("name: release-aarch64-unknown-linux-gnu", wf)
+        self.assertIn("name: release-aarch64-pc-windows-msvc", wf)
+        self.assertIn("exact 16-file asset set", wf)
+        self.assertNotIn("exact 12-file asset set", wf)
+        self.assertEqual(wf.count("--deny-self-hosted-runners"), 7)
+        self.assertEqual(wf.count("minisign -Vm SHA256SUMS"), 2)
+        for archive, _, _, _ in self.EXPECTED_TARGETS:
+            expected_count = 8 if archive == "secretguard-x86_64-unknown-linux-gnu.tar.gz" else 7
+            self.assertEqual(
+                wf.count(archive), expected_count, f"{archive} count drifted in release.yml"
+            )
+
+    def test_installers_do_not_prematurely_enable_unpublished_arm64(self):
+        install_sh = os.path.join(REPO_ROOT, "install.sh")
+        install_ps1 = os.path.join(REPO_ROOT, "install.ps1")
+        with open(install_sh, "r", encoding="utf-8") as f:
+            sh = f.read()
+        with open(install_ps1, "r", encoding="utf-8") as f:
+            ps1 = f.read()
+        self.assertNotIn('TARGET="aarch64-unknown-linux-gnu"', sh)
+        self.assertIn("no aarch64-unknown-linux-gnu release binary is currently published", sh)
+        self.assertNotIn("secretguard-aarch64-pc-windows-msvc.zip", ps1)
+        self.assertIn("Windows ARM64 is not currently published", ps1)
 
 
 if __name__ == "__main__":
