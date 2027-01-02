@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod completions;
 pub mod compliance;
 pub mod config;
+pub mod containment;
 pub mod dashboard;
 pub mod docker;
 pub mod encoding;
