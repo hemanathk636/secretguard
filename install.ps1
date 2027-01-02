@@ -28,7 +28,68 @@ if ($OsArch -match '^(?i)(Arm64|ARM64)$' -or $env:PROCESSOR_ARCHITECTURE -eq 'AR
     exit 1
 }
 
-# 1. Resolve and validate release tag (fail closed; no silent v1.0.0 fallback)
+# 1. Validate trust root and mandatory verification prerequisites BEFORE downloading release archives
+if (-not [string]::IsNullOrWhiteSpace($env:SECRETGUARD_MINISIGN_PUBKEY)) {
+    Write-Error "SECURITY ERROR: SECRETGUARD_MINISIGN_PUBKEY environment override is prohibited; installers enforce the pinned production trust root only."
+    exit 1
+}
+if ([string]::IsNullOrWhiteSpace($PinnedMinisignPubkey)) {
+    Write-Error "SECURITY ERROR: Production Minisign public key is not configured in install.ps1 (`$PinnedMinisignPubkey is empty). Refusing single-layer verification and env overrides; failing closed."
+    exit 1
+}
+
+$MissingPrereqs = @()
+$BrokenPrereqs = @()
+$MinisignCmd = Get-Command minisign -ErrorAction SilentlyContinue
+if (-not $MinisignCmd) {
+    $MissingPrereqs += "minisign"
+} else {
+    try {
+        & $MinisignCmd.Source -v *> $null
+        if ($LASTEXITCODE -ne 0) { $BrokenPrereqs += "minisign ($($MinisignCmd.Source))" }
+    } catch {
+        $BrokenPrereqs += "minisign ($($MinisignCmd.Source))"
+    }
+}
+$GhCmd = Get-Command gh -ErrorAction SilentlyContinue
+if (-not $GhCmd) {
+    $MissingPrereqs += "gh"
+} else {
+    try {
+        & $GhCmd.Source --version *> $null
+        if ($LASTEXITCODE -ne 0) { $BrokenPrereqs += "gh ($($GhCmd.Source))" }
+    } catch {
+        $BrokenPrereqs += "gh ($($GhCmd.Source))"
+    }
+}
+if ($MissingPrereqs.Count -gt 0 -or $BrokenPrereqs.Count -gt 0) {
+    $Parts = @()
+    if ($MissingPrereqs.Count -gt 0) {
+        $Parts += "Missing required verification tool(s): $($MissingPrereqs -join ', ')."
+    }
+    if ($BrokenPrereqs.Count -gt 0) {
+        $Parts += "Required verification tool(s) not executable/usable: $($BrokenPrereqs -join ', ')."
+    }
+    $Parts += "Both 'minisign' (offline signature) and 'gh' (OIDC SLSA provenance) are mandatory (failing closed; no downgrade)."
+    if ($MissingPrereqs.Count -gt 0) {
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            if ($MissingPrereqs -contains "gh") { $Parts += "Install gh (winget): winget install GitHub.cli" }
+        }
+        if (Get-Command scoop -ErrorAction SilentlyContinue) {
+            $Parts += "Install via Scoop: scoop install $($MissingPrereqs -join ' ')"
+        }
+        if ($MissingPrereqs -contains "minisign") {
+            $Parts += "minisign: https://jedisct1.github.io/minisign/"
+        }
+        if ($MissingPrereqs -contains "gh") {
+            $Parts += "gh CLI: https://cli.github.com/"
+        }
+    }
+    Write-Error ("SECURITY ERROR: " + ($Parts -join " "))
+    exit 1
+}
+
+# 2. Resolve and validate release tag (fail closed; no silent v1.0.0 fallback)
 $Tag = $env:SECRETGUARD_VERSION
 if ([string]::IsNullOrWhiteSpace($Tag)) {
     try {
@@ -76,21 +137,7 @@ try {
     }
     Write-Host "✅ Checksum verified: $ActualHash" -ForegroundColor DarkGray
 
-    # 3. Mandatory Dual-Layer Authenticity Verification (Minisign + GitHub OIDC SLSA Provenance)
-    #    Both layers are required; missing key config, env overrides, or missing tools fail closed (no downgrade).
-    if (-not [string]::IsNullOrWhiteSpace($env:SECRETGUARD_MINISIGN_PUBKEY)) {
-        throw "SECURITY ERROR: SECRETGUARD_MINISIGN_PUBKEY environment override is prohibited; installers enforce the pinned production trust root only."
-    }
-    if ([string]::IsNullOrWhiteSpace($PinnedMinisignPubkey)) {
-        throw "SECURITY ERROR: Production Minisign public key is not configured in install.ps1 (`$PinnedMinisignPubkey is empty). Refusing single-layer verification and env overrides; failing closed."
-    }
-    if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
-        throw "SECURITY ERROR: 'minisign' CLI is required for mandatory offline signature verification. Failing closed."
-    }
-    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
-        throw "SECURITY ERROR: GitHub CLI ('gh') is required for mandatory OIDC SLSA provenance verification. Failing closed."
-    }
-
+    # 3. Dual-layer trust root and verification tools were checked before download.
     Write-Host "🔏 Verifying offline Minisign signature on SHA256SUMS against pinned public key..." -ForegroundColor Gray
     Invoke-WebRequest -Uri $SumsUrl -OutFile $TempSums -UseBasicParsing
     Invoke-WebRequest -Uri $MinisigUrl -OutFile $TempMinisig -UseBasicParsing
@@ -130,7 +177,18 @@ try {
     if (-not $ExtractedBin) {
         throw "Binary secretguard.exe not found at archive root in verified archive."
     }
-    Copy-Item -Path $ExtractedBin.FullName -Destination $ExePath -Force
+    $StageExe = Join-Path $InstallDir (".secretguard.exe.tmp." + [System.Guid]::NewGuid().ToString("N"))
+    try {
+        Copy-Item -Path $ExtractedBin.FullName -Destination $StageExe -Force
+        if (-not (Test-Path $StageExe) -or (Get-Item $StageExe).Length -le 0) {
+            throw "Staged binary copy is missing or empty."
+        }
+        Move-Item -Path $StageExe -Destination $ExePath -Force
+    } finally {
+        if (Test-Path $StageExe) {
+            Remove-Item -Path $StageExe -Force -ErrorAction SilentlyContinue
+        }
+    }
 } catch {
     Write-Error $_.Exception.Message
     exit 1
@@ -140,12 +198,52 @@ try {
     }
 }
 
-if (-not $env:SECRETGUARD_SKIP_PATH_UPDATE) {
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($UserPath -notlike "*$InstallDir*") {
-        Write-Host "🔧 Adding $InstallDir to User PATH..." -ForegroundColor Gray
-        [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
-        $env:PATH = "$env:PATH;$InstallDir"
+if ($env:SECRETGUARD_SKIP_PATH_UPDATE -ne "1") {
+    $PathMutex = New-Object System.Threading.Mutex($false, "Local\SecretGuardPathUpdate")
+    $HasLock = $false
+    try {
+        $HasLock = $PathMutex.WaitOne(10000)
+        if (-not $HasLock) {
+            throw "Timed out waiting for PATH update mutex; add '$InstallDir' to User PATH manually."
+        }
+        $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+        if (-not $EnvKey) {
+            throw "Unable to open HKCU\Environment for PATH update; add '$InstallDir' to User PATH manually."
+        }
+        try {
+            $RawKind = if ($EnvKey.GetValueNames() -contains "Path") {
+                $EnvKey.GetValueKind("Path")
+            } else {
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+            $UserPath = [string]$EnvKey.GetValue(
+                "Path",
+                "",
+                [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+            )
+            $NormTarget = [Environment]::ExpandEnvironmentVariables($InstallDir).Trim().Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+            $ExistingEntries = @()
+            if (-not [string]::IsNullOrEmpty($UserPath)) {
+                $ExistingEntries = @(
+                    $UserPath -split ';' |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                        ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).Trim().Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+                )
+            }
+            if ($ExistingEntries -notcontains $NormTarget) {
+                Write-Host "🔧 Adding $InstallDir to User PATH..." -ForegroundColor Gray
+                $UpdatedPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$($UserPath.TrimEnd(';'));$InstallDir" }
+                $EnvKey.SetValue("Path", $UpdatedPath, $RawKind)
+                $env:PATH = "$env:PATH;$InstallDir"
+            }
+        } finally {
+            $EnvKey.Close()
+        }
+    } finally {
+        if ($HasLock) {
+            $PathMutex.ReleaseMutex()
+        }
+        $PathMutex.Dispose()
     }
 }
 

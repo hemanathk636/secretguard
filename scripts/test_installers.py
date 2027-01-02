@@ -674,6 +674,214 @@ class TestUnixScriptHardeningContracts(unittest.TestCase):
         self.assertIn("TARBALL_RE=", content)
         self.assertIn("gh attestation verify", content)
 
+    def test_stage1a_install_sh_ux_contracts(self):
+        with open(INSTALL_SH, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("--no-hook", content)
+        self.assertIn("SECRETGUARD_SKIP_HOOK", content)
+        self.assertIn("MISSING_PREREQS", content)
+        self.assertIn("BROKEN_PREREQS", content)
+        self.assertIn("Unknown option", content)
+        self.assertIn("Non-interactive environment detected", content)
+        self.assertIn("Refusing to modify symlinked shell config", content)
+        self.assertIn('INSTALL_DIR=\\"\\$HOME/.local/bin\\"', content)
+
+    def test_stage1a_install_ps1_ux_and_exact_path_matching(self):
+        with open(INSTALL_PS1, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("$MissingPrereqs", content)
+        self.assertIn("$BrokenPrereqs", content)
+        self.assertIn("Local\\SecretGuardPathUpdate", content)
+        self.assertIn("DoNotExpandEnvironmentNames", content)
+        self.assertIn("ExpandEnvironmentVariables", content)
+        self.assertIn("SECRETGUARD_SKIP_PATH_UPDATE -ne \"1\"", content)
+        self.assertIn("Move-Item -Path $StageExe -Destination $ExePath -Force", content)
+        self.assertNotIn('-notlike "*$InstallDir*"', content)
+        self.assertIn("$ExistingEntries -notcontains $NormTarget", content)
+        self.assertIn("ToLowerInvariant()", content)
+
+
+@unittest.skipUnless(sys.platform.startswith("win") and shutil.which("powershell.exe"), "Windows PowerShell required")
+class TestInstallPs1Stage1ABehavior(unittest.TestCase):
+    def test_powershell_parser_clean(self):
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                f"$err = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('{INSTALL_PS1}', [ref]$null, [ref]$err); if ($err.Count -gt 0) {{ $err | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+    def test_missing_both_and_broken_tool_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_bin = os.path.join(tmp, "bin")
+            inst_dir = os.path.join(tmp, "inst")
+            os.makedirs(mock_bin)
+            env = os.environ.copy()
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            ps_dir = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0")
+            env["PATH"] = f"{mock_bin};{sys_root}\\System32;{ps_dir}"
+            env["PSModulePath"] = os.path.join(ps_dir, "Modules")
+            env["SECRETGUARD_INSTALL_DIR"] = inst_dir
+            env["SECRETGUARD_SKIP_PATH_UPDATE"] = "1"
+            for k in ("SECRETGUARD_VERSION", "SECRETGUARD_MINISIGN_PUBKEY"):
+                env.pop(k, None)
+
+            # Both missing -> single error naming both minisign and gh
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL_PS1],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            out = (proc.stderr or "") + (proc.stdout or "")
+            self.assertIn("minisign", out)
+            self.assertIn("gh", out)
+
+            # Broken minisign shim -> reports not executable/usable
+            _write_cmd_shim(mock_bin, "minisign", "exit 1\n")
+            _write_cmd_shim(mock_bin, "gh", "exit 0\n")
+            proc2 = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL_PS1],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(proc2.returncode, 0)
+            out2 = (proc2.stderr or "") + (proc2.stdout or "")
+            self.assertIn("not executable/usable", out2)
+            self.assertIn("minisign", out2)
+
+    def test_exact_path_normalization_logic_isolated(self):
+        script = r"""
+$ErrorActionPreference = "Stop"
+function Test-HasEntry([string]$UserPath, [string]$InstallDir) {
+    $NormTarget = [Environment]::ExpandEnvironmentVariables($InstallDir).Trim().Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+    $ExistingEntries = @()
+    if (-not [string]::IsNullOrEmpty($UserPath)) {
+        $ExistingEntries = @(
+            $UserPath -split ';' |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).Trim().Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+        )
+    }
+    return ($ExistingEntries -contains $NormTarget)
+}
+$target = "$env:USERPROFILE\.secretguard\bin"
+if (Test-HasEntry "C:\Users\other\.secretguard\bin2;;" $target) { throw "prefix collision matched" }
+if (-not (Test-HasEntry "%USERPROFILE%/.secretguard/bin/;;" $target)) { throw "expanded slash/trailing match failed" }
+if (-not (Test-HasEntry ($target.ToUpper() + "\") $target)) { throw "case/trailing match failed" }
+Write-Output "PATH_NORM_OK"
+"""
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("PATH_NORM_OK", proc.stdout)
+
+
+@unittest.skipUnless(not sys.platform.startswith("win") and shutil.which("bash"), "POSIX bash required")
+class TestInstallShStage1ABehavior(unittest.TestCase):
+    def test_help_and_unknown_flag_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_sh = os.path.join(tmp, "install.sh")
+            with open(INSTALL_SH, "rb") as f:
+                data = f.read().replace(b"\r\n", b"\n")
+            with open(clean_sh, "wb") as f:
+                f.write(data)
+            os.chmod(clean_sh, 0o755)
+
+            p_help = subprocess.run(["bash", clean_sh, "--help"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(p_help.returncode, 0)
+            self.assertIn("--no-hook", p_help.stdout)
+
+            p_bad = subprocess.run(["bash", clean_sh, "--no-hooks"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(p_bad.returncode, 2)
+            self.assertIn("Unknown option", p_bad.stderr)
+
+    def test_missing_both_broken_tool_and_nonexistent_user_dir_no_hook(self):
+        archive = _unix_tarball_name()
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_sh = os.path.join(tmp, "install.sh")
+            with open(INSTALL_SH, "r", encoding="utf-8") as f:
+                src = f.read().replace("\r\n", "\n")
+            patched = re.sub(
+                r'^PINNED_MINISIGN_PUBKEY="[^"]*"',
+                f'PINNED_MINISIGN_PUBKEY="{DUMMY_PUBKEY}"',
+                src,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            with open(clean_sh, "w", encoding="utf-8", newline="\n") as f:
+                f.write(patched)
+            os.chmod(clean_sh, 0o755)
+
+            empty_bin = os.path.join(tmp, "empty_bin")
+            os.makedirs(empty_bin)
+            # Symlink minimal core utils needed by install.sh, omitting minisign & gh
+            for tool in ("bash", "uname", "tr", "dirname", "basename", "grep", "sed", "head", "awk", "mktemp", "rm", "curl", "tar", "gzip", "mkdir", "chmod", "mv", "sha256sum", "shasum", "tail", "wc"):
+                found = shutil.which(tool)
+                if found:
+                    dst = os.path.join(empty_bin, tool)
+                    if not os.path.exists(dst):
+                        os.symlink(found, dst)
+
+            fake_home = os.path.join(tmp, "home")
+            os.makedirs(fake_home)
+            inst_dir = os.path.join(fake_home, ".local", "bin")
+            serve = os.path.join(tmp, "srv")
+            _build_unix_tar_fixture(os.path.join(serve, "v1.2.3"), archive)
+            with open(os.path.join(serve, "latest.json"), "w", encoding="utf-8") as f:
+                json.dump({"tag_name": "v1.2.3"}, f)
+
+            with _LocalReleaseServer(serve) as base_url:
+                base_env = {
+                    "PATH": empty_bin,
+                    "HOME": fake_home,
+                    "SHELL": "/bin/bash",
+                    "INSTALL_DIR": inst_dir,
+                    "SECRETGUARD_RELEASE_BASE_URL": base_url,
+                    "SECRETGUARD_RELEASE_API_URL": f"{base_url}/latest.json",
+                }
+                # Missing both minisign and gh
+                p_miss = subprocess.run(["bash", clean_sh], env=base_env, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(p_miss.returncode, 0)
+                self.assertIn("minisign", p_miss.stderr)
+                self.assertIn("gh", p_miss.stderr)
+
+                # Broken minisign
+                _write_sh_shim(empty_bin, "minisign", "exit 1\n")
+                _write_sh_shim(empty_bin, "gh", "exit 0\n")
+                p_brk = subprocess.run(["bash", clean_sh], env=base_env, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(p_brk.returncode, 0)
+                self.assertIn("not executable/usable", p_brk.stderr)
+
+                # Valid shims + nonexistent ~/.local/bin + --no-hook + non-interactive
+                _write_sh_shim(empty_bin, "minisign", "exit 0\n")
+                p_ok = subprocess.run(["bash", clean_sh, "--no-hook"], env=base_env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(p_ok.returncode, 0, p_ok.stderr + p_ok.stdout)
+                self.assertTrue(os.path.isfile(os.path.join(inst_dir, "secretguard")))
+                self.assertFalse(os.path.exists(os.path.join(fake_home, ".bashrc")))
+                self.assertFalse(os.path.exists(os.path.join(fake_home, ".zshrc")))
+
+                # SECRETGUARD_SKIP_HOOK=1 also leaves rc untouched
+                env_skip = dict(base_env)
+                env_skip["SECRETGUARD_SKIP_HOOK"] = "1"
+                p_skip = subprocess.run(["bash", clean_sh], env=env_skip, capture_output=True, text=True, timeout=20)
+                self.assertEqual(p_skip.returncode, 0, p_skip.stderr + p_skip.stdout)
+                self.assertFalse(os.path.exists(os.path.join(fake_home, ".bashrc")))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

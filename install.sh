@@ -13,6 +13,24 @@ PINNED_MINISIGN_PUBKEY="RWR9nJa5GRNW+h85gEWR3JAF0aIYjrHLdirLg71W1gQkUIzylgYdEF3Z
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 RELEASE_API_URL="${SECRETGUARD_RELEASE_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
 RELEASE_BASE_URL="${SECRETGUARD_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download}"
+SKIP_HOOK="${SECRETGUARD_SKIP_HOOK:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --no-hook) SKIP_HOOK="1" ;;
+    --help|-h)
+      echo "Usage: install.sh [--no-hook]"
+      echo "  --no-hook                Skip modifying shell rc files (~/.zshrc, ~/.bashrc)."
+      echo "  SECRETGUARD_SKIP_HOOK=1  Same as --no-hook."
+      echo "  INSTALL_DIR=<path>       Override install dir (default: /usr/local/bin; non-root: \$HOME/.local/bin)."
+      exit 0
+      ;;
+    *)
+      echo "❌ Error: Unknown option '$arg'. Use --help for usage." >&2
+      exit 2
+      ;;
+  esac
+done
 
 echo "🛡️ Installing SecretGuard..."
 
@@ -44,6 +62,58 @@ case "$OS" in
     exit 1
     ;;
 esac
+
+# 2. Mandatory Dual-Layer Authenticity & Provenance Verification (Minisign + GitHub OIDC)
+#    Validate trust root and required tooling BEFORE downloading release archives.
+if [ -n "${SECRETGUARD_MINISIGN_PUBKEY:-}" ]; then
+  echo "❌ Security Error: SECRETGUARD_MINISIGN_PUBKEY environment override is prohibited; installers enforce the pinned production trust root only." >&2
+  exit 1
+fi
+if [ -z "${PINNED_MINISIGN_PUBKEY:-}" ]; then
+  echo "❌ Security Error: Production Minisign public key is not configured in install.sh (PINNED_MINISIGN_PUBKEY is empty)." >&2
+  echo "   Single-layer verification and env overrides are prohibited; failing closed." >&2
+  exit 1
+fi
+
+MISSING_PREREQS=()
+BROKEN_PREREQS=()
+if ! MINISIGN_PATH="$(command -v minisign 2>/dev/null)"; then
+  MISSING_PREREQS+=("minisign")
+elif [ ! -x "$MINISIGN_PATH" ] || ! minisign -v >/dev/null 2>&1; then
+  BROKEN_PREREQS+=("minisign ($MINISIGN_PATH)")
+fi
+if ! GH_PATH="$(command -v gh 2>/dev/null)"; then
+  MISSING_PREREQS+=("gh")
+elif [ ! -x "$GH_PATH" ] || ! gh --version >/dev/null 2>&1; then
+  BROKEN_PREREQS+=("gh ($GH_PATH)")
+fi
+if [ "${#MISSING_PREREQS[@]}" -gt 0 ] || [ "${#BROKEN_PREREQS[@]}" -gt 0 ]; then
+  if [ "${#MISSING_PREREQS[@]}" -gt 0 ]; then
+    echo "❌ Security Error: Missing required verification tool(s): ${MISSING_PREREQS[*]} (failing closed; no downgrade)." >&2
+  fi
+  if [ "${#BROKEN_PREREQS[@]}" -gt 0 ]; then
+    echo "❌ Security Error: Required verification tool(s) found but not executable/usable: ${BROKEN_PREREQS[*]} (failing closed)." >&2
+  fi
+  echo "   Both 'minisign' (offline signature) and 'gh' (OIDC SLSA provenance) are mandatory." >&2
+  if [ "${#MISSING_PREREQS[@]}" -gt 0 ]; then
+    if command -v brew >/dev/null 2>&1; then
+      echo "   Install with Homebrew: brew install ${MISSING_PREREQS[*]}" >&2
+    elif [ "$OS" = "linux" ] && command -v apt-get >/dev/null 2>&1; then
+      if [[ " ${MISSING_PREREQS[*]} " == *" minisign "* ]]; then
+        echo "   Install minisign (apt): sudo apt-get install -y minisign" >&2
+      fi
+      if [[ " ${MISSING_PREREQS[*]} " == *" gh "* ]]; then
+        echo "   Install gh CLI:         https://cli.github.com/" >&2
+      fi
+    elif [ "$OS" = "linux" ] && command -v dnf >/dev/null 2>&1; then
+      echo "   Install with dnf: sudo dnf install -y ${MISSING_PREREQS[*]}" >&2
+    else
+      echo "   Install missing tool(s) (${MISSING_PREREQS[*]}) via your package manager (gh: https://cli.github.com/, minisign: https://jedisct1.github.io/minisign/)." >&2
+    fi
+  fi
+  echo "   Alternative (verified tap): brew install hemanathk636/tap/secretguard" >&2
+  exit 1
+fi
 
 curl_fetch() {
   local url="$1"
@@ -118,32 +188,7 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
   exit 1
 fi
 
-# 2. Mandatory Dual-Layer Authenticity & Provenance Verification (Minisign + GitHub OIDC)
-#    Both layers are required; missing key config, env overrides, or missing tools fail closed (no downgrade).
-if [ -n "${SECRETGUARD_MINISIGN_PUBKEY:-}" ]; then
-  echo "❌ Security Error: SECRETGUARD_MINISIGN_PUBKEY environment override is prohibited; installers enforce the pinned production trust root only." >&2
-  exit 1
-fi
-if [ -z "${PINNED_MINISIGN_PUBKEY:-}" ]; then
-  echo "❌ Security Error: Production Minisign public key is not configured in install.sh (PINNED_MINISIGN_PUBKEY is empty)." >&2
-  echo "   Single-layer verification and env overrides are prohibited; failing closed." >&2
-  exit 1
-fi
-
-if ! command -v minisign >/dev/null 2>&1; then
-  echo "❌ Security Error: 'minisign' CLI is required for mandatory signature verification. Failing closed." >&2
-  echo "   Install prerequisites: brew install minisign gh  (or apt/dnf equivalents on Linux)" >&2
-  echo "   Verify and install from GitHub Releases or use: brew install hemanathk636/tap/secretguard" >&2
-  exit 1
-fi
-
-if ! command -v gh >/dev/null 2>&1; then
-  echo "❌ Security Error: GitHub CLI ('gh') is required for mandatory OIDC SLSA provenance verification. Failing closed." >&2
-  echo "   Install prerequisites: brew install minisign gh  (or https://cli.github.com/)" >&2
-  echo "   Verify and install from GitHub Releases or use: brew install hemanathk636/tap/secretguard" >&2
-  exit 1
-fi
-
+# Dual-layer trust root and prerequisites were verified before download.
 echo "🔏 Verifying offline Minisign signature on SHA256SUMS against pinned public key..."
 curl_fetch "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS" || {
   echo "❌ Security Error: Failed to download SHA256SUMS. Unsigned release rejected." >&2
@@ -182,25 +227,61 @@ echo "✅ GitHub build provenance attestation verified."
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 
-if [ -w "$INSTALL_DIR" ]; then
-  mv "${TMP_DIR}/secretguard" "$INSTALL_DIR/secretguard"
-else
-  echo "Installing to $INSTALL_DIR requires sudo permissions:"
-  sudo mv "${TMP_DIR}/secretguard" "$INSTALL_DIR/secretguard"
+if [ ! -d "$INSTALL_DIR" ]; then
+  mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 fi
 
-chmod +x "$INSTALL_DIR/secretguard"
+if [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; then
+  mv "${TMP_DIR}/secretguard" "$INSTALL_DIR/secretguard"
+  chmod +x "$INSTALL_DIR/secretguard"
+else
+  echo "Note: $INSTALL_DIR is not writable without elevation."
+  echo "      To install without sudo, re-run with: INSTALL_DIR=\"\$HOME/.local/bin\""
+  echo "Installing to $INSTALL_DIR requires sudo permissions:"
+  sudo mkdir -p "$INSTALL_DIR"
+  sudo mv "${TMP_DIR}/secretguard" "$INSTALL_DIR/secretguard"
+  sudo chmod +x "$INSTALL_DIR/secretguard"
+fi
+
 echo "✅ Installed secretguard binary to $INSTALL_DIR/secretguard"
 
-if [ -n "${ZSH_VERSION:-}" ] || [ -f "$HOME/.zshrc" ]; then
-  if ! grep -q "secretguard hook zsh" "$HOME/.zshrc" 2>/dev/null; then
-    echo 'eval "$(secretguard hook zsh)"' >> "$HOME/.zshrc"
-    echo "✅ Added SecretGuard hook to ~/.zshrc"
+HOOK_SHELL=""
+RC_FILE=""
+_SHELL="${SHELL:-}"
+case "${_SHELL##*/}" in
+  zsh)
+    HOOK_SHELL="zsh"
+    RC_FILE="$HOME/.zshrc"
+    ;;
+  bash)
+    HOOK_SHELL="bash"
+    RC_FILE="$HOME/.bashrc"
+    ;;
+esac
+
+if [ "$SKIP_HOOK" = "1" ]; then
+  echo "ℹ️ Skipping shell hook modification (--no-hook / SECRETGUARD_SKIP_HOOK=1)."
+elif [ ! -t 0 ] && [ "${SECRETGUARD_FORCE_HOOK:-0}" != "1" ]; then
+  echo "ℹ️ Non-interactive environment detected; skipping automatic shell rc modification."
+  if [ -n "$HOOK_SHELL" ] && [ -n "$RC_FILE" ]; then
+    echo "   To enable shell protection manually, add to ${RC_FILE}:"
+    echo "     eval \"\$(secretguard hook ${HOOK_SHELL})\""
   fi
-elif [ -n "${BASH_VERSION:-}" ] || [ -f "$HOME/.bashrc" ]; then
-  if ! grep -q "secretguard hook bash" "$HOME/.bashrc" 2>/dev/null; then
-    echo 'eval "$(secretguard hook bash)"' >> "$HOME/.bashrc"
-    echo "✅ Added SecretGuard hook to ~/.bashrc"
+elif [ -n "$HOOK_SHELL" ] && [ -n "$RC_FILE" ]; then
+  if [ -L "$RC_FILE" ]; then
+    echo "⚠️ Refusing to modify symlinked shell config ${RC_FILE}. Add manually:"
+    echo "     eval \"\$(secretguard hook ${HOOK_SHELL})\""
+  elif [ -e "$RC_FILE" ] && { [ ! -r "$RC_FILE" ] || [ ! -w "$RC_FILE" ]; }; then
+    echo "⚠️ Shell config ${RC_FILE} is not readable/writable; skipping hook modification. Add manually:"
+    echo "     eval \"\$(secretguard hook ${HOOK_SHELL})\""
+  elif [ -f "$RC_FILE" ] && grep -qF "secretguard hook ${HOOK_SHELL}" "$RC_FILE"; then
+    echo "ℹ️ SecretGuard hook already present in ${RC_FILE} (preserved)."
+  else
+    if [ -s "$RC_FILE" ] && [ "$(tail -c 1 "$RC_FILE" | wc -l)" -eq 0 ]; then
+      printf '\n' >> "$RC_FILE"
+    fi
+    printf 'eval "$(secretguard hook %s)"\n' "$HOOK_SHELL" >> "$RC_FILE"
+    echo "✅ Added SecretGuard hook to ${RC_FILE}"
   fi
 fi
 
